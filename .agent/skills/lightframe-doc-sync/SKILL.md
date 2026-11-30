@@ -24,6 +24,13 @@ agent instructions.
 - Compliance gate: `.agent/workflows/check-compliance.md`
 - Skill-specific guidance: `.agent/skills/*/SKILL.md`
 - Product overview: `README.md`
+- Current reference navigation: `docs/README.md`
+- Runtime and product behavior: `docs/architecture.md`, `docs/product.md`
+- Architectural decisions: `docs/adr/`. Preserve rationale and link superseding records
+- Release policy and procedure: `docs/LIFECYCLE.md`
+- Effective permissions: `.agent/access-matrix.md`. Distinguish configuration from planned task 52
+- Filesystem trust boundary: `.agent/architecture/folder-session-authority.md`
+- Roadmap status: `.agent/roadmap/README.md`. Retain historical audit/specification context
 
 ## Output Contract
 

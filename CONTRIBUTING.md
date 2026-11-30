@@ -1,13 +1,18 @@
 # Contributing to LightFrame
 
-First off, thank you for considering contributing to LightFrame! It's people like you that make open-source software such a great community.
+LightFrame is a Windows-first Tauri desktop application. Start with the
+[documentation index](docs/README.md) for product, architecture, security, and release references.
 
 ## Development Setup
 
-1. Make sure you have [Node.js](https://nodejs.org/), [pnpm](https://pnpm.io/), and [Rust](https://www.rust-lang.org/) installed.
+1. Install Node.js 24, pnpm 10.33.2 (pinned in `package.json`), Rust stable, and your platform's Tauri prerequisites.
 2. Fork and clone the repository.
-3. Run `pnpm install` to install frontend dependencies.
+3. Run `pnpm install --frozen-lockfile` to install pinned frontend dependencies and Git hooks.
 4. Run `pnpm tauri dev` to launch the development environment.
+
+`pnpm dev` serves frontend assets on port 1420. It does not provide a browser implementation of
+the native runtime. `pnpm run build` typechecks and builds `dist/`, while `pnpm tauri build`
+also builds the Rust application and installer bundles. See [architecture](docs/architecture.md).
 
 ## Code Standards
 
@@ -46,42 +51,54 @@ source evidence and SHA-256. Do not infer image or ICC permissions from a reposi
 Preview regenerable build caches in the current checkout:
 
 ```powershell
-pnpm run clean:preview
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cleanup-generated.ps1
 ```
 
 Add `-AllWorktrees` to include every registered Git worktree of this repository. The cleanup
-allowlist is limited to `src-tauri/target`, `dist`, `dist-ssr`, and `node_modules/.vite`; it checks
+allowlist is limited to `src-tauri/target`, `dist`, `dist-ssr`, `node_modules/.vite`, and
+checkout-owned `.agent/scratch`. It checks
 containment, Git ignore rules, tracked files, and junctions or symlinks before any removal.
 
 After reviewing the preview, stop development servers, builds, and tests in the selected checkouts,
-then run `pnpm run clean:apply` with the same options. Use `-WhatIf` with `clean:apply` for an
+then repeat with `-Apply` and the same options. `pnpm run clean:preview` and `pnpm run clean:apply`
+remain convenience aliases. Use `-WhatIf` with `-Apply` for an
 additional preview. The next build regenerates these files and may take longer. The script leaves
 project sources, Git commits, installed dependencies, `.agent/runtime`, `.codex` files, logs,
 application databases, photos, and global temporary folders intact.
 
 Run `pnpm run test:cleanup` to check cleanup behavior in disposable Git fixtures.
 
+Use `.agent/scratch/` for disposable test data, diagnostics, and local release results. Keep durable
+recovery evidence in `.agent/runtime/`. Storage closeout is part of done: record inventory and
+cleanup outcome after verification and stop checkout jobs before removal. Run
+`node scripts/storage-inventory.mjs` for read-only worktree/recovery inventory and
+`node scripts/release-retention.mjs owner/repository` for updater-aware hosted retention review.
+No pnpm installation is needed for those Node commands. Orphans and incomplete inventories are held
+for investigation. See [lifecycle policy](docs/LIFECYCLE.md) and the
+[Windows local workflow](.agent/workflows/local-deployment.md) for evidence, release closeout, and
+exact-task post-merge removal. Retrospective hosted asset removal requires explicit authorization.
+
 ## Submitting a Pull Request
 
-1. Create a new branch: `git checkout -b feature/your-feature-name`
-2. Commit your changes with Conventional Commit messages.
-3. Push to your fork and submit a PR against the `main` branch.
-4. Run `pnpm run ci:local` if the change is broad, then ensure all CI checks (GitHub Actions) pass.
+1. Create a scoped feature branch in your clone/fork and preserve unrelated changes.
+   Agent-assisted implementation follows [AGENTS.md](AGENTS.md), including a clean source
+   checkout, an isolated `codex/<task-slug>` worktree and `scripts/agent-task.mjs start`.
+2. Run focused checks and the scope gate before review: `ci:frontend`, `ci:rust`, or `ci:local`
+   for broad/high-risk work. Agent tasks freeze and review the same candidate and require an
+   independent reviewer. Passing checks alone are not approval.
+3. Commit with Conventional Commits and submit a PR against `main` after review. Agent workers
+   never deliver their own changes. The orchestrator needs explicit user delivery authorization.
+4. Verify actual GitHub checks for the PR's current head SHA. `ci:local` does not run hosted
+   advisory scans or the separate Windows packaged-startup smoke job. Merge requires its own
+   explicit instruction for agents. Follow recorded post-merge cleanup in `AGENTS.md`.
 
 ## Releasing a New Version
 
-LightFrame uses GitHub Actions to automatically build and publish Windows installers. When it is time to release a new version, follow these steps:
+Follow [the lifecycle and release policy](docs/LIFECYCLE.md#maintainer-release-procedure) for
+the version PR, exact-commit CI verification, trigger tag, generated draft tag, artifact review,
+and deliberate publication. The current release workflow builds draft Windows installers.
+Task 56's same-SHA/tag/lockfile gates and task 57's supply-chain/Windows trust requirements remain
+open. Do not infer those guarantees from a successful build.
 
-1. **Bump Version Numbers**: Create a new branch and update the version number (e.g., from `0.1.0` to `0.2.0`) in the following three files:
-   - `package.json`
-   - `src-tauri/Cargo.toml`
-   - `src-tauri/tauri.conf.json`
-2. **Merge to Main**: Commit these changes, open a Pull Request, and merge it into the `main` branch.
-3. **Trigger the Release**: Pull the latest `main` branch locally, then tag and push:
-   ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-4. **Update Release Notes**: Add the user-facing summary and notable changes to the draft GitHub release before publishing it.
-5. **Publish the Draft**: The GitHub Action will automatically spin up, read the version from `tauri.conf.json`, and compile the `.msi` and `.exe` installers. **Note:** It will attach these installers to a **Draft** release on GitHub to give you time to write release notes. You must navigate to the GitHub Releases page and click "Publish release" to make the installer visible to the public.
-   - _Alternatively, publish via CLI:_ `gh release edit app-v0.2.0 --draft=false`
+For local installers and the separate packaged-startup smoke, see
+[local desktop packaging](.agent/workflows/local-deployment.md).

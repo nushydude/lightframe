@@ -280,17 +280,16 @@ fn safe_index_path(path: &Path) -> bool {
             Ok(metadata) => metadata,
             Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
         };
-        if metadata.file_type().is_symlink() {
-            return false;
-        }
+        let is_symlink = metadata.file_type().is_symlink();
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
-                return false;
-            }
+            !is_symlink && metadata.file_attributes() & 0x400 == 0
         }
-        true
+        #[cfg(not(windows))]
+        {
+            !is_symlink
+        }
     })
 }
 

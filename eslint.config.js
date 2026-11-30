@@ -11,6 +11,7 @@ export default tseslint.config(
     ignores: [
       '.fallow/**',
       '.agent/runtime/**',
+      '.agent/scratch/**',
       '.worktrees/**',
       'coverage/**',
       'dist/**',

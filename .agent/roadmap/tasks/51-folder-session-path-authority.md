@@ -4,8 +4,9 @@
 
 - Priority: P0
 - Type: Tauri IPC security architecture
-- Status: Planned prerequisite
-- October boundary: This task remains the authority for backend-owned folder sessions, opaque resource grants, and user authorization. Tasks that add sidecar writes, transfers, drafts, or local control must depend on or reuse these grants; they must not add raw renderer-provided path authority.
+- Status: Implemented foundation — PR #237. Performance follow-up PR #241
+- Current evidence (2026-11-30, `a2c59ad`, 8.7.24): PR #237 merged as `f478f82`. PR #241 merged as `36666dc` and restores responsive folder/photo loading. Backend-owned sessions, native approvals and opaque grants are registered in `src-tauri/src/authority/` and `lib.rs`. Frontend services carry session/image references. The [current authority contract](../../architecture/folder-session-authority.md) governs exact behavior. The remaining specification retains original design/acceptance context. Reuse the delivered code when extending this boundary.
+- Continuing boundary: This task remains the authority for backend-owned folder sessions, opaque resource grants, and user authorization. Tasks that add sidecar writes, transfers, drafts, or local control must depend on or reuse these grants. They must not add raw renderer-provided path authority.
 - Dependencies: task 50 may run independently; no code dependency
 - Expected branch: `codex/folder-session-path-authority`
 - Required final gate: `pnpm run ci:local`

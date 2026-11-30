@@ -5,7 +5,7 @@
 - Priority: P0
 - Type: dependency security and malicious-file resilience
 - Status: Implemented; reverify
-- Current evidence (rechecked 2026-11-14 at `431f9f5`, after the October 22 snapshot at `cb06f9c`): PR #212 predates the October baseline; current `Cargo.lock` resolves `quick-xml 0.41.0`, `Cargo.toml` pins remediated `little_exif` revision `1ca486b`, and the named advisory ignores are absent. Verify these facts on selected `origin/main`; do not rewrite this historical specification as a current vulnerability.
+- Current evidence (rechecked 2026-11-30 at `a2c59ad`, 8.7.24): remediation commit `c771740` is dated 2026-07-26. Later dependency-advisory PR #212 is not that commit's merge. Current `Cargo.lock` resolves only `quick-xml 0.41.0`, `Cargo.toml` pins remediated `little_exif` revision `1ca486b`, and CI has no named advisory ignores. The specification below preserves historical implementation context. The current source establishes the remediated dependency state. Recheck source and advisory results before any new dependency delivery.
 - Dependencies: none
 - Expected branch: `codex/remove-vulnerable-quick-xml`
 - Required final gate: `pnpm run ci:local`

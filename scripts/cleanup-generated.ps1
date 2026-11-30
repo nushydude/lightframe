@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Keep this allowlist narrow: no source, dependencies, logs, app data, or global temp folders.
-$generatedPaths = @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite')
+$generatedPaths = @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite', '.agent/scratch')
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
 function Invoke-RepositoryGit {

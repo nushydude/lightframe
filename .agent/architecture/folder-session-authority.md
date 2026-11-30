@@ -125,7 +125,7 @@ changed roots/aliases and superseded opens. Expired/root-changed sessions clear 
 | `clear_generated_image_cache`, `retry_native_codecs`                                          | Fixed managed cache; main                                                            | Generated cache maintenance only                                               |
 | `configure_media_executor`, `cancel_media_request`                                            | Bounded scheduler controls, no filesystem path                                       | Configure/cancel work                                                          |
 | `acquire_slideshow_display_inhibition`, `release_slideshow_display_inhibition`                | No filesystem/process path                                                           | Display power control                                                          |
-| `check_update_channel`                                                                        | Fixed backend update endpoints                                                       | Signed updater metadata                                                        |
+| `check_update_channel`                                                                        | Fixed backend HTTPS update endpoints                                                 | Updater metadata. Artifact signatures checked during installation              |
 | `update_recent_folders_jump_list`                                                             | Main; native-approved root history, backend-derived labels, fixed current executable | Escaped folder argument only, never renderer executable                        |
 
 Legacy raw scan/index/is-directory/full-curation/transfer/editor/edit commands are not registered.
@@ -136,8 +136,11 @@ Task 52 owns broader asset scope and capability separation. Non-production app i
 installed shortcut repair and Jump List writes so native smoke can use isolated application data.
 
 Focused verification: `cargo test --manifest-path src-tauri/Cargo.toml authority::` plus frontend
-session/navigation/watcher/projector/action tests; final gate: `pnpm run ci:local`. Native smoke uses
-synthetic images and a distinct app identifier; never the installed application's settings.
+session/navigation/watcher/projector/action tests. Final gate: `pnpm run ci:local`. Manual authority
+smoke should use synthetic images and a distinct app identifier, separate from installed settings.
+The standard `scripts/smoke/windows-launch-smoke.ps1` is a startup-only check that temporarily
+seeds the installed app's settings and restores them in `finally`. Isolated authority smoke requires
+the separate identifier and synthetic images described above.
 On Windows, file-symlink fixtures explicitly report unavailability when Developer Mode/symlink
 privilege is absent; junction escape cases still execute. Unix file-symlink cases must pass where
 that platform is available. Do not describe a privilege-skipped fixture as locally exercised.
