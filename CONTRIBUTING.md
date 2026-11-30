@@ -46,20 +46,32 @@ source evidence and SHA-256. Do not infer image or ICC permissions from a reposi
 Preview regenerable build caches in the current checkout:
 
 ```powershell
-pnpm run clean:preview
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cleanup-generated.ps1
 ```
 
 Add `-AllWorktrees` to include every registered Git worktree of this repository. The cleanup
-allowlist is limited to `src-tauri/target`, `dist`, `dist-ssr`, and `node_modules/.vite`; it checks
+allowlist is limited to `src-tauri/target`, `dist`, `dist-ssr`, `node_modules/.vite`, and
+checkout-owned `.agent/scratch`. It checks
 containment, Git ignore rules, tracked files, and junctions or symlinks before any removal.
 
 After reviewing the preview, stop development servers, builds, and tests in the selected checkouts,
-then run `pnpm run clean:apply` with the same options. Use `-WhatIf` with `clean:apply` for an
+then repeat with `-Apply` and the same options. `pnpm run clean:preview` and `pnpm run clean:apply`
+remain convenience aliases. Use `-WhatIf` with `-Apply` for an
 additional preview. The next build regenerates these files and may take longer. The script leaves
 project sources, Git commits, installed dependencies, `.agent/runtime`, `.codex` files, logs,
 application databases, photos, and global temporary folders intact.
 
 Run `pnpm run test:cleanup` to check cleanup behavior in disposable Git fixtures.
+
+Use `.agent/scratch/` for disposable test data, diagnostics, and local release results. Keep durable
+recovery evidence in `.agent/runtime/`. Storage closeout is part of done: record inventory and
+cleanup outcome after verification and stop checkout jobs before removal. Run
+`node scripts/storage-inventory.mjs` for read-only worktree/recovery inventory and
+`node scripts/release-retention.mjs owner/repository` for updater-aware hosted retention review.
+No pnpm installation is needed for those Node commands. Orphans and incomplete inventories are held
+for investigation. See [lifecycle policy](docs/LIFECYCLE.md) and the
+[Windows local workflow](.agent/workflows/local-deployment.md) for evidence, release closeout, and
+exact-task post-merge removal. Retrospective hosted asset removal requires explicit authorization.
 
 ## Submitting a Pull Request
 

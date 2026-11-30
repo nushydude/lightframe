@@ -63,11 +63,23 @@ When the user asks to implement, fix, refactor, or build a task:
 
 ## Disposable checkout cleanup
 
+- Definition of done includes storage closeout under `docs/LIFECYCLE.md`: task-owned
+  `.agent/scratch/`, focused and scope-gate evidence, independent review, inventory and cleanup outcome.
+  Keep durable recovery evidence in `.agent/runtime/`, outside the eventual worktree close target.
+- Use `node scripts/storage-inventory.mjs` for read-only registered/orphan/pending inventory.
+  Preserve orphans for ownership investigation. Use only recorded exact-task close after merge.
+- After publication checks, local build/bundle outputs are disposable. Use
+  `node scripts/release-retention.mjs owner/repository` for read-only hosted retention review.
+  Hosted candidate removal needs separate authorization and protection of both updater channels.
+
 - After a completed test or validation task in a disposable worktree, inspect generated caches with
-  `pnpm run clean:preview` and remove them with `pnpm run clean:apply` once no build, test, or
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cleanup-generated.ps1` and repeat
+  with `-Apply` once no build, test, or
   development server uses that checkout. Keep cleanup scoped to that agent's completed disposable
   checkout; use `-AllWorktrees` only when the user requests repository-wide cleanup and other
   checkout jobs are stopped.
+- `pnpm run clean:preview` and `pnpm run clean:apply` remain convenience aliases. Direct PowerShell
+  is the dependency-free entry point when pnpm is unavailable or its wrapper fails.
 - Do not delete whole worktrees, commits, `.codex` files, `.agent/runtime`, application data,
   dependencies, photos, logs, or unrelated global temporary folders as part of cache cleanup.
 

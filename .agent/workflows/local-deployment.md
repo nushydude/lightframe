@@ -1,96 +1,35 @@
 ---
-description: Automated local deployment lifecycle for AI agents (Fallback/Credit Exhaustion)
+description: Windows local verification, release evidence, and storage closeout
 ---
 
-# Local Deployment Workflow (Agent Guide)
+# Windows local release workflow
 
-This workflow describes the step-by-step process for an AI agent to handle the entire deployment
-lifecycle locally when GitHub Action credits are exhausted or when local verification is required.
+Use a clean isolated task worktree and the lifecycle in `AGENTS.md`. Install pinned pnpm 10.33.2,
+Node and Rust, then `pnpm install --frozen-lockfile`. Use `.agent/scratch/` for disposable results.
+Keep candidate/check/reviewer/failure evidence in `.agent/runtime/` outside the eventual close target.
 
-## 🚩 Pre-requisites
+1. Run focused checks, `pnpm run test:cleanup`, and `pnpm run ci:local`. Obtain independent review
+   of the frozen candidate. Record exact failures and obtain release approval after verification.
+2. For Windows executable verification, run `pnpm tauri build --no-bundle --ci`, then
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke/windows-launch-smoke.ps1 -ExePath src-tauri/target/release/lightframe.exe`.
+   For local installer inspection use `pnpm tauri build --ci`. Signing needs the established release
+   credentials. Do not copy credentials into scratch or logs.
+3. Commit/push/PR, tag creation, publication, and merge require the authorization specified in
+   `AGENTS.md`. Use the existing GitHub Windows release workflow, which creates a draft. Review
+   exact tagged SHA, CI, version/updater evidence and draft assets before authorized publication.
+   Checksums, SBOM, provenance and Windows trust remain roadmap requirements where not implemented.
+4. After publication verify public downloads and both live updater manifests. Run the read-only
+   `node scripts/release-retention.mjs owner/repository`. Record protected installer owners and
+   uncertainties. Obsolete release candidates require separate explicit removal authorization.
+5. Stop checkout jobs. Record `node scripts/storage-inventory.mjs`, then run
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cleanup-generated.ps1` for preview
+   and repeat with `-Apply` for the selected checkout (pnpm cleanup aliases remain available).
+   Local target/bundle and scratch outputs are
+   disposable after evidence is retained. Hosted runners expire without an extra artifact archive.
+6. After confirmed merge use the exact recorded owner's `agent-task.mjs close --slug <slug> --merged`,
+   verify removal, and fast-forward clean primary `main`. Preserve branches and any pending leftovers.
+   Retain recovery evidence and report blockers.
 
-- Docker Desktop is running.
-- `.act.secrets` is populated in the root directory.
-- `act` is installed and the architecture fix is applied to `./scripts/run-act-workflow.sh`.
-
-## 🛠 Token Optimization (Agent Directive)
-
-- Use `--silent` flags where available to reduce terminal output.
-- When verifying URLs, open the browser tool once and only check for key success indicators (don't
-  refresh repeatedly).
-- Trust the exit codes of scripts; if they return 0, assume success unless visual verification is
-  explicitly required.
-
-## 🔄 Deployment Lifecycle
-
-### 1. Preview Deployment (Iterative)
-
-Before merging, deploy the feature branch to a Vercel preview URL for verification. An agent should
-repeat this step after any fixes until the deployment is successful and the URL is verified.
-
-// turbo
-
-```bash
-./scripts/run-act-workflow.sh deploy-preview workflow_dispatch -q
-```
-
-1.  **Run the command.**
-2.  **Extract the Preview URL** from the logs (look for `Deployed to: https://...`).
-3.  **Verify the URL**: Use the browser tool to check the deployment status. If it fails, fix the
-    code and repeat this step.
-
-### 2. Merge to Main
-
-Once verified, merge the feature branch into `main` locally.
-
-```bash
-git checkout main
-git merge <feature-branch>
-git push origin main
-```
-
-### 3. Automated Version Bump
-
-Run the versioning logic locally. This will create a local commit and a new branch/PR on GitHub.
-
-// turbo
-
-```bash
-./scripts/run-act-workflow.sh bump-version-on-merge workflow_dispatch -q -- --silent
-```
-
-### 4. Unaliased Production Verification
-
-Deploy the latest `main` (now including the version bump) to an unaliased production environment for
-final verification Using the staging database.
-
-// turbo
-
-```bash
-./scripts/run-act-workflow.sh deploy-unaliased-production workflow_dispatch -q -- --silent
-```
-
-### 5. Staging (UAT) Sync
-
-Sync the `main` branch to the `test` branch to update the UAT environment (`staging.lightframe.app`).
-
-// turbo
-
-```bash
-./scripts/run-act-workflow.sh sync-test-and-deploy-staging workflow_dispatch -q -- --silent
-```
-
-### 6. Promote to Production (Final Promotion)
-
-When all verification is complete, promote the unaliased build to the live production domain
-(`lightframe.app`).
-
-// turbo
-
-```bash
-./scripts/run-act-workflow.sh promote-to-production workflow_dispatch -q -- --silent
-```
-
-## 🏁 Completion
-
-The agent should verify the final production URL and summarize the release version.
+The default cleanup is preview. `-Apply` is explicit and local. Do not use `-AllWorktrees` unless
+repository-wide cleanup was requested and all checkout jobs have stopped. See `docs/LIFECYCLE.md`
+for protected data and the definition of done.
