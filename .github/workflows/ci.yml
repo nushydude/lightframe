@@ -133,7 +133,7 @@ jobs:
 
       - name: Verify cleanup boundaries in disposable Windows fixtures
         shell: powershell
-        run: ./scripts/test-cleanup-generated.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-cleanup-generated.ps1
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
