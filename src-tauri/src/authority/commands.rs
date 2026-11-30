@@ -28,15 +28,11 @@ fn operation(
         destination: None,
         editor: None,
     };
-    operation.validate()?;
+    operation.paths()?;
     Ok(operation)
 }
 fn source(operation: &Operation) -> Result<String, String> {
-    Ok(operation
-        .authority
-        .image(&operation.window, &operation.session_id, &operation.image_ids[0], operation.write)?
-        .to_string_lossy()
-        .into_owned())
+    Ok(operation.paths()?[0].to_string_lossy().into_owned())
 }
 fn native_selection(
     app: &AppHandle,
@@ -71,20 +67,36 @@ fn open_selected(
     let selected = dunce::canonicalize(path).map_err(|_| "AUTHORITY_PATH_UNAVAILABLE")?;
     let root =
         if folder { selected.as_path() } else { selected.parent().ok_or("AUTHORITY_NOT_IMAGE")? };
-    let cached = app
-        .path()
-        .app_cache_dir()
-        .ok()
-        .map(|cache| {
-            crate::folder_index::read_folder_images(&crate::folder_index::index_root(&cache), root)
-        })
-        .unwrap_or_default();
-    let candidates = if !folder || !cached.is_empty() {
-        Some(cached.into_iter().map(|image| PathBuf::from(image.path)).collect())
-    } else {
-        None
+    // Enumerated metadata is cheaper than canonicalizing/statting every cached
+    // candidate. Single-file ingress issues only the selection; the existing
+    // background refresh discovers siblings without delaying its first paint.
+    let candidates = (!folder).then(Vec::new);
+    let snapshot = match state.open_at(window, &selected, folder, candidates, generation) {
+        Err(error) if folder && error == "AUTHORITY_PATH_UNAVAILABLE" => {
+            let cached = app
+                .path()
+                .app_cache_dir()
+                .ok()
+                .map(|cache| {
+                    crate::folder_index::read_folder_images(
+                        &crate::folder_index::index_root(&cache),
+                        root,
+                    )
+                })
+                .unwrap_or_default();
+            if cached.is_empty() {
+                return Err(error);
+            }
+            state.open_at(
+                window,
+                &selected,
+                true,
+                Some(cached.into_iter().map(|image| PathBuf::from(image.path)).collect()),
+                generation,
+            )?
+        }
+        result => result?,
     };
-    let snapshot = state.open_at(window, &selected, folder, candidates, generation)?;
     super::history::record_opened_root(app, &snapshot);
     Ok(snapshot)
 }
@@ -180,7 +192,7 @@ pub fn close_folder_session(
     result
 }
 #[tauri::command]
-pub fn take_startup_session(
+pub async fn take_startup_session(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Authority>,
@@ -188,26 +200,25 @@ pub fn take_startup_session(
     if !state.take_startup(window.label())? {
         return Ok(None);
     }
-    let mut arguments = std::env::args_os().skip(1);
-    let Some(first) = arguments.next() else { return Ok(None) };
-    let path = if first == "--folder" || first == "-f" {
-        arguments.next().map(PathBuf::from)
-    } else if !first.to_string_lossy().starts_with('-') {
-        Some(PathBuf::from(first))
-    } else {
-        None
+    let path = {
+        let mut arguments = std::env::args_os().skip(1);
+        let Some(first) = arguments.next() else { return Ok(None) };
+        if first == "--folder" || first == "-f" {
+            arguments.next().map(PathBuf::from)
+        } else if !first.to_string_lossy().starts_with('-') {
+            Some(PathBuf::from(first))
+        } else {
+            None
+        }
     };
-    path.map(|path| {
-        open_selected(
-            &app,
-            &state,
-            window.label(),
-            &path,
-            path.is_dir(),
-            state.begin_open(window.label())?,
-        )
+    let Some(path) = path else { return Ok(None) };
+    let generation = state.begin_open(window.label())?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_selected(&app, &state, window.label(), &path, path.is_dir(), generation).map(Some)
     })
-    .transpose()
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn consume_drop_session(
@@ -375,13 +386,13 @@ pub async fn get_thumbnail(
 ) -> Result<GeneratedImageAsset, String> {
     let op = operation(&state, &window, &session_id, vec![image_id], false)?;
     let path = source(&op)?;
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    let modified = metadata.modified().ok().map(|time| format!("{time:?}"));
-    super::scope(
-        op,
-        legacy::get_thumbnail(app, executor, request, path, Some(metadata.len()), modified),
-    )
-    .await
+    let admission = op.clone();
+    let (size, modified) =
+        tauri::async_runtime::spawn_blocking(move || admission.thumbnail_identity())
+            .await
+            .map_err(|error| error.to_string())??;
+    super::scope(op, legacy::get_thumbnail(app, executor, request, path, Some(size), modified))
+        .await
 }
 #[tauri::command]
 pub async fn copy_image_to_clipboard(
@@ -604,16 +615,14 @@ pub async fn read_curation_metadata_for_paths(
     image_ids: Vec<String>,
 ) -> Result<HashMap<String, crate::curation::ImageCuration>, String> {
     let op = operation(&state, &window, &session_id, image_ids, false)?;
-    let paths = op
-        .image_ids
-        .iter()
-        .map(|image| {
-            state
-                .image(window.label(), &session_id, image, false)
-                .map(|p| p.to_string_lossy().into_owned())
+    tauri::async_runtime::spawn_blocking(move || {
+        op.run_curation_read(|paths| {
+            let config_dir = legacy::curation_config_dir(&app)?;
+            crate::curation::read_curation_metadata_for_paths(&config_dir, &paths)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    super::scope(op, legacy::read_curation_metadata_for_paths(app, paths)).await
+    })
+    .await
+    .map_err(|error| format!("Curation read worker failed: {error}"))?
 }
 #[tauri::command]
 pub async fn write_image_curation(
@@ -651,14 +660,13 @@ pub async fn write_image_curation_batch(
         updates.iter().map(|u| u.image_id.clone()).collect(),
         true,
     )?;
+    let paths = op.paths()?;
     let updates = updates
         .into_iter()
-        .map(|update| {
+        .zip(paths)
+        .map(|(update, path)| {
             Ok(crate::curation::ImageCurationUpdate {
-                file_path: state
-                    .image(window.label(), &session_id, &update.image_id, true)?
-                    .to_string_lossy()
-                    .into_owned(),
+                file_path: path.to_string_lossy().into_owned(),
                 favorite: update.favorite,
                 rating: update.rating,
             })

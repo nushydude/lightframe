@@ -568,6 +568,10 @@ export function useImageNavigation() {
           preferredIndex: index >= 0 ? index : 0,
           preferredPath: filePath,
         });
+        void useCurationStore
+          .getState()
+          .loadCuration(folderImages.map((image) => image.path))
+          .catch(() => undefined);
         setMarkedPaths(
           getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
         );
@@ -775,57 +779,66 @@ export function useImageNavigation() {
     await openFolder();
   }, [openFolder]);
 
-  const refreshFolderFromDisk = useCallback(async () => {
-    const snapshot = getFolderRefreshSnapshot();
-    if (!snapshot) {
-      setError('No folder is currently open to refresh');
-      return;
-    }
-
-    const loadGeneration = beginLoadGeneration();
-
-    try {
-      setFolderScanning(true);
-
-      let refreshedImages = await measurePerformanceSpan('folderScan', () =>
-        refreshFolderIndex(snapshot.activeFolderPath)
-      );
-      if (!isCurrentGeneration(loadGeneration)) return;
-
-      refreshedImages = applyActiveSortOrder(refreshedImages, snapshot.activeFolderPath);
-      if (!isCurrentGeneration(loadGeneration)) return;
-
-      const invalidatedPaths = collectFullRefreshInvalidatedPaths(
-        snapshot.previousImagesByPath,
-        refreshedImages
-      );
-      invalidateFolderRefreshAssets(invalidatedPaths, snapshot.previousImagePath);
-
-      applyFolderImages(refreshedImages, {
-        emptyMessage: 'No supported images found in the current folder',
-        preferredIndex: snapshot.previousIndex,
-        preferredPath: snapshot.previousImagePath,
-        preserveLiveSelection: true,
-      });
-    } catch (err) {
-      if (isCurrentGeneration(loadGeneration)) {
-        console.error('Failed to refresh folder:', err);
-        useViewerStore.getState().reset();
-        setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
+  const refreshFolderFromDisk = useCallback(
+    async (loadDiscoveredCuration = false) => {
+      const snapshot = getFolderRefreshSnapshot();
+      if (!snapshot) {
+        setError('No folder is currently open to refresh');
+        return;
       }
-    } finally {
-      if (isCurrentGeneration(loadGeneration)) {
-        setFolderScanning(false);
+
+      const loadGeneration = beginLoadGeneration();
+
+      try {
+        setFolderScanning(true);
+
+        let refreshedImages = await measurePerformanceSpan('folderScan', () =>
+          refreshFolderIndex(snapshot.activeFolderPath)
+        );
+        if (!isCurrentGeneration(loadGeneration)) return;
+
+        refreshedImages = applyActiveSortOrder(refreshedImages, snapshot.activeFolderPath);
+        if (!isCurrentGeneration(loadGeneration)) return;
+
+        const invalidatedPaths = collectFullRefreshInvalidatedPaths(
+          snapshot.previousImagesByPath,
+          refreshedImages
+        );
+        invalidateFolderRefreshAssets(invalidatedPaths, snapshot.previousImagePath);
+
+        applyFolderImages(refreshedImages, {
+          emptyMessage: 'No supported images found in the current folder',
+          preferredIndex: snapshot.previousIndex,
+          preferredPath: snapshot.previousImagePath,
+          preserveLiveSelection: true,
+        });
+        if (loadDiscoveredCuration) {
+          void useCurationStore
+            .getState()
+            .loadCuration(refreshedImages.map((image) => image.path))
+            .catch(() => undefined);
+        }
+      } catch (err) {
+        if (isCurrentGeneration(loadGeneration)) {
+          console.error('Failed to refresh folder:', err);
+          useViewerStore.getState().reset();
+          setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
+        }
+      } finally {
+        if (isCurrentGeneration(loadGeneration)) {
+          setFolderScanning(false);
+        }
       }
-    }
-  }, [
-    beginLoadGeneration,
-    isCurrentGeneration,
-    setError,
-    setFolderScanning,
-    applyActiveSortOrder,
-    applyFolderImages,
-  ]);
+    },
+    [
+      beginLoadGeneration,
+      isCurrentGeneration,
+      setError,
+      setFolderScanning,
+      applyActiveSortOrder,
+      applyFolderImages,
+    ]
+  );
 
   /** Rescan current folder and preserve selection when possible */
   const refreshFolder = useCallback(async () => {
@@ -834,7 +847,7 @@ export function useImageNavigation() {
 
   useEffect(() => {
     const refresh = () => {
-      void refreshFolderFromDisk();
+      void refreshFolderFromDisk(true);
     };
     window.addEventListener('lightframe-refresh-session', refresh);
     return () => window.removeEventListener('lightframe-refresh-session', refresh);

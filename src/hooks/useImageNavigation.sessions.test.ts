@@ -1,7 +1,12 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { useImageNavigation } from './useImageNavigation';
+import {
+  beginSessionIngress,
+  installOpenedSession,
+  useImageNavigation,
+} from './useImageNavigation';
+import { useCurationStore } from '../state/curationStore';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
@@ -107,6 +112,68 @@ describe('authorized image navigation', () => {
     const { result } = renderHook(useImageNavigation);
     await act(() => result.current.openFilePicker());
     expect(invoke).toHaveBeenCalledWith('open_file_session', { filePath: undefined });
+  });
+  it('loads sibling ratings after selected-only file ingress and keeps the selected image', async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'open_file_session')
+        return { ...snapshot(['b']), selectedImageId: 'b', needsRefresh: true };
+      if (command === 'refresh_folder_session') return snapshot();
+      if (command === 'read_curation_metadata_for_paths') {
+        const ids = (args as { imageIds: string[] }).imageIds;
+        return ids.includes('c')
+          ? {
+              'C:/Images/c.png': {
+                path: 'C:/Images/c.png',
+                rating: 5,
+                favorite: true,
+                updated_at: 1,
+              },
+            }
+          : {};
+      }
+      return undefined;
+    });
+    const { result } = renderHook(useImageNavigation);
+    await act(() => result.current.openImage('C:/Images/b.png'));
+    await waitFor(() =>
+      expect(useCurationStore.getState().curationByPath['C:/Images/c.png']?.rating).toBe(5)
+    );
+    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(invoke).toHaveBeenCalledWith('read_curation_metadata_for_paths', {
+      sessionId: 'session',
+      imageIds: ['a', 'b', 'c'],
+    });
+  });
+  it('loads discovered sibling curation after trusted startup ingress refresh', async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'refresh_folder_session') return snapshot();
+      if (command === 'read_curation_metadata_for_paths') {
+        const ids = (args as { imageIds: string[] }).imageIds;
+        return ids.includes('c')
+          ? {
+              'C:/Images/c.png': {
+                path: 'C:/Images/c.png',
+                rating: 4,
+                favorite: true,
+                updated_at: 1,
+              },
+            }
+          : {};
+      }
+      return undefined;
+    });
+    renderHook(useImageNavigation);
+    await act(() =>
+      installOpenedSession(
+        { ...snapshot(['b']), selectedImageId: 'b', needsRefresh: true },
+        beginSessionIngress()
+      )
+    );
+    await waitFor(() => expect(useViewerStore.getState().allImages).toHaveLength(3));
+    await waitFor(() =>
+      expect(useCurationStore.getState().curationByPath['C:/Images/c.png']?.rating).toBe(4)
+    );
+    expect(useViewerStore.getState().currentImageId).toBe('b');
   });
   it('canceling native selection retains the current session', async () => {
     const { result } = renderHook(useImageNavigation);

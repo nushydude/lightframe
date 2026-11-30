@@ -22,6 +22,95 @@ fn operation(state: &Authority, snapshot: &Snapshot, write: bool) -> Operation {
 }
 
 #[test]
+fn live_scan_avoids_per_entry_canonicalization_but_cached_candidates_are_verified() {
+    let root = tempdir().unwrap();
+    let candidates: Vec<_> =
+        (0..1000).map(|index| image(root.path(), &format!("photo{index}.png"))).collect();
+    for index in 0..1000 {
+        image(root.path(), &format!("ignored{index}.txt"));
+    }
+    let state = Authority::default();
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    let live = open(&state, root.path());
+    let live_calls = CANONICAL_CALLS.with(|calls| calls.get());
+    assert_eq!(live.images.len(), 1000);
+    assert!(live_calls <= 3, "ordinary live enumeration used {live_calls} canonical calls");
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    let cached = state.open_candidates("main", root.path(), true, Some(candidates)).unwrap();
+    assert_eq!(cached.images.len(), live.images.len());
+    assert!(CANONICAL_CALLS.with(|calls| calls.get()) >= 1000);
+    assert_eq!(
+        cached.images.iter().map(|image| &image.image).collect::<Vec<_>>(),
+        live.images.iter().map(|image| &image.image).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn admission_resolves_only_issued_ids_and_curation_reads_do_not_probe_photos() {
+    let root = tempdir().unwrap();
+    let photo = image(root.path(), "photo.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let op = operation(&state, &snapshot, false);
+    fs::remove_file(&photo).unwrap();
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    assert_eq!(op.paths().unwrap(), vec![photo.clone()]);
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 0);
+    op.run_curation_read(|paths| {
+        assert_eq!(paths, vec![photo.to_string_lossy().into_owned()]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 1);
+    assert!(op.run::<()>(|| panic!("missing source reached photo IO")).is_err());
+    let mut forged = op.clone();
+    forged.image_ids[0] = "forged".into();
+    assert!(forged.paths().is_err());
+    assert!(forged.run_curation_read::<()>(|_| panic!("forged image reached store")).is_err());
+    let mut denied = op.clone();
+    denied.window = "other".into();
+    assert!(denied.paths().is_err());
+    state.close("main", &snapshot.session_id).unwrap();
+    assert!(op.run_curation_read::<()>(|_| panic!("revoked session reached store")).is_err());
+}
+
+#[test]
+fn batch_worker_checks_root_once_and_each_source_before_io() {
+    let root = tempdir().unwrap();
+    image(root.path(), "first.png");
+    image(root.path(), "second.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let mut op = operation(&state, &snapshot, false);
+    op.image_ids = snapshot.images.iter().map(|image| image.image_id.clone()).collect();
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    op.run(|| Ok(())).unwrap();
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 3);
+}
+
+#[test]
+fn thumbnail_admission_identity_tracks_mutations_but_worker_still_checks_sidecars() {
+    let root = tempdir().unwrap();
+    let photo = image(root.path(), "photo.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let op = operation(&state, &snapshot, false);
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    let first = op.thumbnail_identity().unwrap();
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 2);
+    fs::write(&photo, b"changed bytes with a new length").unwrap();
+    assert_ne!(first, op.thumbnail_identity().unwrap());
+    // A directory at a sidecar name is denied by full worker validation, even
+    // though admission intentionally checks only the source's identity.
+    fs::create_dir(root.path().join("photo.txt")).unwrap();
+    assert!(op.thumbnail_identity().is_ok());
+    assert!(op
+        .run::<()>(|| panic!("invalid sidecar reached thumbnail IO"))
+        .unwrap_err()
+        .contains("SIDECAR_DENIED"));
+}
+
+#[test]
 fn session_enumerates_only_supported_files_and_uses_random_opaque_ids() {
     let root = tempdir().unwrap();
     image(root.path(), "photo.png");
@@ -353,6 +442,10 @@ fn real_directory_alias_escapes_and_retargeted_source_and_destination_are_reject
     image(root.path(), "inside.png");
     let alias = root.path().join("escape");
     directory_alias(&alias, outside.path());
+    let entry =
+        fs::read_dir(root.path()).unwrap().flatten().find(|entry| entry.path() == alias).unwrap();
+    assert!(!ordinary_entry(&entry.metadata().unwrap()));
+    assert!(live_entry(&entry, &path_key(&dunce::canonicalize(root.path()).unwrap())).is_none());
     let state = Authority::default();
     let snapshot = state
         .open_candidates("main", root.path(), true, Some(vec![alias.join("outside.png")]))
@@ -372,6 +465,53 @@ fn real_directory_alias_escapes_and_retargeted_source_and_destination_are_reject
     fs::remove_dir(&source).unwrap();
     directory_alias(&source, outside.path());
     assert!(state.image("main", &opened.session_id, &opened.images[0].image_id, false).is_err());
+    assert!(operation(&state, &opened, false)
+        .run_curation_read::<()>(|_| panic!("changed root reached curation store"))
+        .unwrap_err()
+        .contains("ROOT_CHANGED"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_scan_canonicalizes_file_aliases_before_extension_and_containment_checks() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let target = image(root.path(), "inside.png");
+    let secret = image(outside.path(), "outside.png");
+    std::os::unix::fs::symlink(&target, root.path().join("alias.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret, root.path().join("escape.jpg")).unwrap();
+    let snapshot = open(&Authority::default(), root.path());
+    assert_eq!(snapshot.images.len(), 1);
+    assert_eq!(snapshot.images[0].image.path, target.to_string_lossy());
+}
+
+#[cfg(windows)]
+#[test]
+fn live_scan_windows_file_reparse_points_use_canonical_fallback() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let target = image(root.path(), "inside.png");
+    let secret = image(outside.path(), "outside.png");
+    let alias = root.path().join("alias.txt");
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &alias) {
+        if error.raw_os_error() == Some(1314)
+            || error.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            eprintln!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
+            return;
+        }
+        panic!("file symlink fixture failed: {error}");
+    }
+    std::os::windows::fs::symlink_file(&secret, root.path().join("escape.jpg")).unwrap();
+    let entry =
+        fs::read_dir(root.path()).unwrap().flatten().find(|entry| entry.path() == alias).unwrap();
+    assert!(!ordinary_entry(&entry.metadata().unwrap()));
+    let snapshot = open(&Authority::default(), root.path());
+    assert_eq!(snapshot.images.len(), 1);
+    assert_eq!(
+        snapshot.images[0].image.path,
+        dunce::canonicalize(target).unwrap().to_string_lossy()
+    );
 }
 
 #[cfg(unix)]
