@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { imageReference, type ImageReference, type ResourceGrant } from '../services/folderSession';
 import { saveCroppedCopy, saveScaledCopy, type CropRect } from '../services/tauriCommands';
 
 type EditQueueJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
@@ -10,7 +11,9 @@ interface EditQueueJobBase {
   id: string;
   kind: EditQueueJobKind;
   sourcePath: string;
+  sourceReference: ImageReference;
   outputPath: string;
+  outputGrant: ResourceGrant;
   status: EditQueueJobStatus;
   createdAt: number;
   startedAt?: number;
@@ -35,8 +38,14 @@ export interface CroppedCopyQueueJob extends EditQueueJobBase {
 export type EditQueueJob = ScaledCopyQueueJob | CroppedCopyQueueJob;
 
 type EditQueueJobInput =
-  | Omit<ScaledCopyQueueJob, 'id' | 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'error'>
-  | Omit<CroppedCopyQueueJob, 'id' | 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'error'>;
+  | Omit<
+      ScaledCopyQueueJob,
+      'id' | 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'error' | 'sourceReference'
+    >
+  | Omit<
+      CroppedCopyQueueJob,
+      'id' | 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'error' | 'sourceReference'
+    >;
 
 interface EditQueueSummary {
   totalCount: number;
@@ -91,6 +100,7 @@ const STATUS_COUNT_KEYS: Record<EditQueueJobStatus, EditQueueSummaryCountKey> = 
 function createJob(input: EditQueueJobInput): EditQueueJob {
   return {
     ...input,
+    sourceReference: imageReference(input.sourcePath),
     id: `edit-job-${nextJobNumber++}`,
     status: 'queued',
     createdAt: Date.now(),
@@ -201,8 +211,8 @@ function findNextQueuedJobIndex(jobs: EditQueueJob[], startIndex: number): numbe
 async function runJob(job: EditQueueJob): Promise<void> {
   if (job.kind === 'scaled-copy') {
     await saveScaledCopy(
-      job.sourcePath,
-      job.outputPath,
+      job.sourceReference,
+      job.outputGrant,
       job.width,
       job.height,
       job.smoothing,
@@ -211,7 +221,7 @@ async function runJob(job: EditQueueJob): Promise<void> {
     return;
   }
 
-  await saveCroppedCopy(job.sourcePath, job.cropRect, job.outputPath, job.rotationDegrees);
+  await saveCroppedCopy(job.sourceReference, job.cropRect, job.outputGrant, job.rotationDegrees);
 }
 
 export const useEditQueueStore = create<EditQueueState>((set, get) => {
@@ -313,7 +323,12 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
         return { ok: false, error: getDuplicateOutputPathError(input.outputPath) };
       }
 
-      const job = createJob(input);
+      let job: EditQueueJob;
+      try {
+        job = createJob(input);
+      } catch (error) {
+        return { ok: false, error: getJobErrorMessage(error) };
+      }
       set((state) => ({
         jobs: [...state.jobs, job],
         jobsVersion: state.jobsVersion + 1,

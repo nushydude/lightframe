@@ -1,0 +1,639 @@
+//! Renderer paths are display data. Only native user selections create authority.
+//! Sessions are main-owned, with read-only access for the fixed secondary window.
+pub mod commands;
+pub mod history;
+#[cfg(test)]
+mod tests;
+use crate::commands::{image_file_from_path, is_supported_image_path, ImageFile};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, RwLock,
+    },
+    time::{Duration, Instant},
+};
+
+const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_GRANTS: usize = 64;
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn error(code: &str) -> String {
+    format!("AUTHORITY_{code}")
+}
+pub fn main_only(window: &str) -> Result<(), String> {
+    if window == "main" {
+        Ok(())
+    } else {
+        Err(error("WINDOW_DENIED"))
+    }
+}
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        // Preserve native UTF-16, including unpaired surrogates, while folding
+        // case. PathBuf comparisons supply Windows separator/component rules.
+        let mut folded = Vec::new();
+        for character in char::decode_utf16(path.as_os_str().encode_wide()) {
+            match character {
+                Ok(character) => {
+                    for lowercase in character.to_lowercase() {
+                        folded.extend_from_slice(lowercase.encode_utf16(&mut [0; 2]));
+                    }
+                }
+                Err(error) => folded.push(error.unpaired_surrogate()),
+            }
+        }
+        PathBuf::from(OsString::from_wide(&folded))
+    }
+    #[cfg(not(windows))]
+    {
+        // A Unix backslash is a filename character, not a separator. Retain
+        // native bytes rather than lossy Unicode or Windows-style rewriting.
+        path.to_path_buf()
+    }
+}
+pub(crate) fn contained(root: &Path, path: &Path) -> bool {
+    path_key(path).starts_with(path_key(root))
+}
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    dunce::canonicalize(path).map_err(|_| error("PATH_UNAVAILABLE"))
+}
+fn directory(path: &Path) -> Result<PathBuf, String> {
+    let path = canonical(path)?;
+    if !path.is_dir() {
+        return Err(error("NOT_DIRECTORY"));
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionImage {
+    #[serde(flatten)]
+    pub image: ImageFile,
+    pub image_id: String,
+    pub session_id: String,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub session_id: String,
+    pub folder_path: String,
+    pub images: Vec<SessionImage>,
+    pub selected_image_id: Option<String>,
+    pub needs_refresh: bool,
+}
+struct Session {
+    id: String,
+    root: PathBuf,
+    images: HashMap<String, ImageRecord>,
+    created: Instant,
+    used: Instant,
+    selected: Option<String>,
+    complete: bool,
+    lifetime: Duration,
+    open_generation: u64,
+}
+struct ImageRecord {
+    path: PathBuf,
+    source_metadata: ImageFile,
+}
+#[derive(Clone)]
+enum GrantKind {
+    Directory,
+    Output(String),
+    Editor,
+}
+struct Grant {
+    path: PathBuf,
+    kind: GrantKind,
+    created: Instant,
+    fingerprint: Option<(u64, Option<std::time::SystemTime>)>,
+    lifetime: Duration,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantSnapshot {
+    pub grant_id: String,
+    pub path: String,
+}
+#[derive(Clone, Default)]
+pub struct Authority {
+    inner: Arc<Mutex<Registry>>,
+    operation: Arc<RwLock<()>>,
+    open_generation: Arc<AtomicU64>,
+    native_busy: Arc<AtomicBool>,
+}
+pub struct NativeDialogGuard(Arc<AtomicBool>);
+impl Drop for NativeDialogGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+#[derive(Default)]
+struct Registry {
+    session: Option<Session>,
+    grants: HashMap<String, Grant>,
+    pending_drop: Option<NativeDrop>,
+    startup_taken: bool,
+}
+pub struct NativeDrop {
+    pub path: PathBuf,
+    pub generation: u64,
+}
+impl Authority {
+    pub fn ensure(&self, window: &str, session_id: &str, write: bool) -> Result<(), String> {
+        let mut registry = self.lock()?;
+        active(&mut registry, window, session_id, write)?;
+        Ok(())
+    }
+    pub fn write_approved_output(
+        &self,
+        window: &str,
+        grant: &str,
+        name: &str,
+        content: &[u8],
+    ) -> Result<(), String> {
+        let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let target = self.destination(window, grant, Some(name), false)?;
+        fs::write(target, content).map_err(|error| error.to_string())
+    }
+    pub fn begin_native(&self, window: &str) -> Result<NativeDialogGuard, String> {
+        main_only(window)?;
+        self.native_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| error("NATIVE_BUSY"))?;
+        Ok(NativeDialogGuard(self.native_busy.clone()))
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, Registry>, String> {
+        self.inner.lock().map_err(|_| error("UNAVAILABLE"))
+    }
+    #[cfg(test)]
+    pub fn open(&self, window: &str, selected: &Path, folder: bool) -> Result<Snapshot, String> {
+        self.open_candidates(window, selected, folder, None)
+    }
+    #[cfg(test)]
+    pub fn open_candidates(
+        &self,
+        window: &str,
+        selected: &Path,
+        folder: bool,
+        candidates: Option<Vec<PathBuf>>,
+    ) -> Result<Snapshot, String> {
+        let generation = self.begin_open(window)?;
+        self.open_at(window, selected, folder, candidates, generation)
+    }
+    pub fn begin_open(&self, window: &str) -> Result<u64, String> {
+        main_only(window)?;
+        Ok(self.open_generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+    pub fn open_at(
+        &self,
+        window: &str,
+        selected: &Path,
+        folder: bool,
+        candidates: Option<Vec<PathBuf>>,
+        generation: u64,
+    ) -> Result<Snapshot, String> {
+        main_only(window)?;
+        let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+        if self.open_generation.load(Ordering::SeqCst) != generation {
+            return Err(error("OPEN_SUPERSEDED"));
+        }
+        let selected = canonical(selected)?;
+        if !folder && (!selected.is_file() || !is_supported_image_path(&selected)) {
+            return Err(error("NOT_IMAGE"));
+        }
+        let root = directory(if folder {
+            &selected
+        } else {
+            selected.parent().ok_or_else(|| error("NOT_IMAGE"))?
+        })?;
+        let now = Instant::now();
+        let mut session = Session {
+            id: id(),
+            root,
+            images: HashMap::new(),
+            created: now,
+            used: now,
+            selected: None,
+            complete: false,
+            lifetime: LIFETIME,
+            open_generation: generation,
+        };
+        let selected_image = if folder { None } else { Some(selected.as_path()) };
+        let snapshot = if let Some(mut candidates) = candidates {
+            if !folder {
+                candidates.push(selected.clone());
+            }
+            populate(&mut session, candidates, selected_image)?;
+            snapshot(&session)?
+        } else {
+            scan(&mut session, selected_image)?
+        };
+        let mut registry = self.lock()?;
+        if self.open_generation.load(Ordering::SeqCst) != generation {
+            return Err(error("OPEN_SUPERSEDED"));
+        }
+        registry.session = Some(session);
+        registry.pending_drop = None;
+        // Replacing a folder revokes its writes/editor choices as well as image identities.
+        registry.grants.clear();
+        Ok(snapshot)
+    }
+    pub fn snapshot(
+        &self,
+        window: &str,
+        session_id: &str,
+        refresh: bool,
+    ) -> Result<Snapshot, String> {
+        if refresh {
+            main_only(window)?;
+        }
+        let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+        let mut registry = self.lock()?;
+        let session = active(&mut registry, window, session_id, false)?;
+        if refresh {
+            scan(session, None)
+        } else {
+            snapshot(session)
+        }
+    }
+    pub fn close(&self, window: &str, session_id: &str) -> Result<(), String> {
+        self.close_with_policy(window, session_id, false)
+    }
+    pub fn discard(&self, window: &str, session_id: &str) -> Result<(), String> {
+        self.close_with_policy(window, session_id, true)
+    }
+    fn close_with_policy(
+        &self,
+        window: &str,
+        session_id: &str,
+        discard_only: bool,
+    ) -> Result<(), String> {
+        main_only(window)?;
+        let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+        let mut registry = self.lock()?;
+        let closed_generation = active(&mut registry, window, session_id, true)?.open_generation;
+        registry.session = None;
+        registry.grants.clear();
+        if !discard_only
+            || registry
+                .pending_drop
+                .as_ref()
+                .is_none_or(|drop| drop.generation <= closed_generation)
+        {
+            registry.pending_drop = None;
+        }
+        if discard_only {
+            // A stale renderer response may still name the active old session
+            // while a newer picker/drop is pending. Revoke only that session.
+            let _ = self.open_generation.compare_exchange(
+                closed_generation,
+                closed_generation.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        } else {
+            self.open_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    pub fn revoke_window(&self, window: &str) {
+        if window != "main" {
+            return;
+        }
+        self.open_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(_operation) = self.operation.write() {
+            if let Ok(mut registry) = self.lock() {
+                registry.session = None;
+                registry.grants.clear();
+                registry.pending_drop = None;
+            }
+        }
+    }
+    pub fn image(
+        &self,
+        window: &str,
+        session_id: &str,
+        image_id: &str,
+        write: bool,
+    ) -> Result<PathBuf, String> {
+        let mut registry = self.lock()?;
+        let session = active(&mut registry, window, session_id, write)?;
+        let stored = &session.images.get(image_id).ok_or_else(|| error("IMAGE_DENIED"))?.path;
+        let current = canonical(stored)?;
+        if path_key(&current) != path_key(stored)
+            || !contained(&session.root, &current)
+            || !current.is_file()
+            || !is_supported_image_path(&current)
+        {
+            return Err(error("IMAGE_CHANGED"));
+        }
+        // Sidecars are implicitly readable only beside an authorized image. Reject aliases
+        // before metadata/caption/transfer implementations can follow them.
+        let mut sidecars: Vec<_> = ["txt", "caption", "xmp", "TXT", "CAPTION", "XMP"]
+            .into_iter()
+            .map(|extension| current.with_extension(extension))
+            .collect();
+        if let Some(name) = current.file_name().and_then(|v| v.to_str()) {
+            sidecars.push(current.with_file_name(format!("{name}.xmp")));
+            sidecars.push(current.with_file_name(format!("{name}.XMP")));
+        }
+        for sidecar in sidecars {
+            if fs::symlink_metadata(&sidecar).is_ok() {
+                let resolved = canonical(&sidecar)?;
+                if !contained(&session.root, &resolved) || !resolved.is_file() {
+                    return Err(error("SIDECAR_DENIED"));
+                }
+            }
+        }
+        Ok(current)
+    }
+    pub fn root(&self, window: &str, session_id: &str) -> Result<PathBuf, String> {
+        let mut registry = self.lock()?;
+        Ok(active(&mut registry, window, session_id, true)?.root.clone())
+    }
+    pub fn grant_directory(&self, window: &str, path: &Path) -> Result<GrantSnapshot, String> {
+        main_only(window)?;
+        self.grant(directory(path)?, GrantKind::Directory)
+    }
+    pub fn grant_output(&self, window: &str, path: &Path) -> Result<GrantSnapshot, String> {
+        main_only(window)?;
+        let name = valid_name(
+            path.file_name().and_then(|v| v.to_str()).ok_or_else(|| error("OUTPUT_NAME"))?,
+            false,
+        )?;
+        let parent = directory(path.parent().ok_or_else(|| error("OUTPUT_NAME"))?)?;
+        self.grant(parent, GrantKind::Output(name))
+    }
+    pub fn grant_editor(&self, window: &str, path: &Path) -> Result<GrantSnapshot, String> {
+        main_only(window)?;
+        let path = canonical(path)?;
+        if !path.is_file() {
+            return Err(error("EDITOR_DENIED"));
+        }
+        #[cfg(windows)]
+        if path.extension().and_then(|v| v.to_str()).map(|v| v.eq_ignore_ascii_case("exe"))
+            != Some(true)
+        {
+            return Err(error("EDITOR_DENIED"));
+        }
+        self.grant(path, GrantKind::Editor)
+    }
+    fn grant(&self, path: PathBuf, kind: GrantKind) -> Result<GrantSnapshot, String> {
+        let mut registry = self.lock()?;
+        registry.grants.retain(|_, grant| grant.created.elapsed() < grant.lifetime);
+        if registry.grants.len() >= MAX_GRANTS {
+            return Err(error("GRANT_LIMIT"));
+        }
+        let grant_id = id();
+        let display = match &kind {
+            GrantKind::Output(name) => path.join(name),
+            _ => path.clone(),
+        };
+        let fingerprint = if matches!(kind, GrantKind::Editor) {
+            fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()))
+        } else {
+            None
+        };
+        registry.grants.insert(
+            grant_id.clone(),
+            Grant { path, kind, created: Instant::now(), fingerprint, lifetime: LIFETIME },
+        );
+        Ok(GrantSnapshot { grant_id, path: display.to_string_lossy().into_owned() })
+    }
+    pub fn destination(
+        &self,
+        window: &str,
+        grant_id: &str,
+        file_name: Option<&str>,
+        image: bool,
+    ) -> Result<PathBuf, String> {
+        main_only(window)?;
+        let registry = self.lock()?;
+        let grant = registry
+            .grants
+            .get(grant_id)
+            .filter(|g| g.created.elapsed() < g.lifetime)
+            .ok_or_else(|| error("GRANT_DENIED"))?;
+        let parent = directory(&grant.path)?;
+        if path_key(&parent) != path_key(&grant.path) {
+            return Err(error("DESTINATION_CHANGED"));
+        }
+        let name = match (&grant.kind, file_name) {
+            (GrantKind::Directory, None) => return Ok(parent),
+            (GrantKind::Directory, Some(name)) => valid_name(name, image)?,
+            (GrantKind::Output(approved), Some(name)) if approved == name => {
+                valid_name(name, image)?
+            }
+            _ => return Err(error("GRANT_DENIED")),
+        };
+        let target = parent.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            let actual = canonical(&target)?;
+            if path_key(&actual) != path_key(&target) || !actual.is_file() {
+                return Err(error("OUTPUT_ALIAS"));
+            }
+        }
+        Ok(target)
+    }
+    pub fn editor(&self, window: &str, grant_id: &str) -> Result<PathBuf, String> {
+        main_only(window)?;
+        let registry = self.lock()?;
+        let grant = registry
+            .grants
+            .get(grant_id)
+            .filter(|g| matches!(g.kind, GrantKind::Editor) && g.created.elapsed() < g.lifetime)
+            .ok_or_else(|| error("EDITOR_DENIED"))?;
+        let current = canonical(&grant.path)?;
+        if path_key(&current) != path_key(&grant.path) || !current.is_file() {
+            return Err(error("EDITOR_CHANGED"));
+        }
+        let metadata = fs::metadata(&current).map_err(|_| error("EDITOR_CHANGED"))?;
+        if grant.fingerprint != Some((metadata.len(), metadata.modified().ok())) {
+            return Err(error("EDITOR_CHANGED"));
+        }
+        Ok(current)
+    }
+    pub fn queue_native_drop(&self, window: &str, path: &Path) -> Result<(), String> {
+        let generation = self.begin_open(window)?;
+        if path.as_os_str().len() > 64 * 1024 {
+            return Err(error("PATH_UNAVAILABLE"));
+        }
+        self.lock()?.pending_drop = Some(NativeDrop { path: path.to_path_buf(), generation });
+        Ok(())
+    }
+    pub fn take_drop(&self, window: &str) -> Result<Option<NativeDrop>, String> {
+        main_only(window)?;
+        Ok(self.lock()?.pending_drop.take())
+    }
+    pub fn take_startup(&self, window: &str) -> Result<bool, String> {
+        main_only(window)?;
+        let mut r = self.lock()?;
+        let take = !r.startup_taken;
+        r.startup_taken = true;
+        Ok(take)
+    }
+}
+
+/// Captured by the media executor at admission and checked again in its worker.
+/// The operation lock serializes revocation with IO, and task-local scopes cannot
+/// leak into the next pooled job. Coalescing is additionally session-namespaced.
+#[derive(Clone)]
+pub struct Operation {
+    pub authority: Authority,
+    pub window: String,
+    pub session_id: String,
+    pub image_ids: Vec<String>,
+    pub write: bool,
+    pub destination: Option<(String, Option<String>, bool)>,
+    pub editor: Option<String>,
+}
+impl Operation {
+    pub fn validate(&self) -> Result<(), String> {
+        self.authority.ensure(&self.window, &self.session_id, self.write)?;
+        for image in &self.image_ids {
+            self.authority.image(&self.window, &self.session_id, image, self.write)?;
+        }
+        if let Some((grant, name, image)) = &self.destination {
+            self.authority.destination(&self.window, grant, name.as_deref(), *image)?;
+        }
+        if let Some(grant) = &self.editor {
+            self.authority.editor(&self.window, grant)?;
+        }
+        Ok(())
+    }
+    pub fn run<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        self.validate()?;
+        work()
+    }
+}
+tokio::task_local! { static CURRENT_OPERATION: Operation; }
+pub fn current_operation() -> Option<Operation> {
+    CURRENT_OPERATION.try_with(Clone::clone).ok()
+}
+pub async fn scope<T>(operation: Operation, future: impl std::future::Future<Output = T>) -> T {
+    CURRENT_OPERATION.scope(operation, future).await
+}
+pub fn run_captured<T>(
+    operation: Option<Operation>,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match operation {
+        Some(operation) => operation.run(work),
+        None => work(),
+    }
+}
+fn valid_name(name: &str, image: bool) -> Result<String, String> {
+    if name.is_empty()
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' '])
+        || Path::new(name).components().count() != 1
+        || !matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
+    {
+        return Err(error("OUTPUT_NAME"));
+    }
+    let base = name.split('.').next().unwrap_or_default().to_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.ends_with(['1', '2', '3', '4', '5', '6', '7', '8', '9']))
+    {
+        return Err(error("OUTPUT_NAME"));
+    }
+    if image && !is_supported_image_path(Path::new(name)) {
+        return Err(error("NOT_IMAGE"));
+    }
+    Ok(name.to_owned())
+}
+fn active<'a>(
+    registry: &'a mut Registry,
+    window: &str,
+    id: &str,
+    write: bool,
+) -> Result<&'a mut Session, String> {
+    if write {
+        main_only(window)?;
+    } else if window != "main" && window != "secondary" {
+        return Err(error("WINDOW_DENIED"));
+    }
+    let session = registry
+        .session
+        .as_mut()
+        .filter(|s| s.id == id && s.created.elapsed() < s.lifetime)
+        .ok_or_else(|| error("SESSION_EXPIRED"))?;
+    if path_key(&directory(&session.root).map_err(|_| error("ROOT_CHANGED"))?)
+        != path_key(&session.root)
+    {
+        return Err(error("ROOT_CHANGED"));
+    }
+    session.used = Instant::now();
+    Ok(session)
+}
+fn scan(session: &mut Session, selected: Option<&Path>) -> Result<Snapshot, String> {
+    let candidates = fs::read_dir(&session.root)
+        .map_err(|_| error("PATH_UNAVAILABLE"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    populate(session, candidates, selected)?;
+    session.complete = true;
+    snapshot(session)
+}
+fn populate(
+    session: &mut Session,
+    candidates: Vec<PathBuf>,
+    selected: Option<&Path>,
+) -> Result<(), String> {
+    let previous: HashMap<PathBuf, String> =
+        session.images.iter().map(|(id, record)| (path_key(&record.path), id.clone())).collect();
+    let mut images = HashMap::new();
+    let mut seen = HashMap::new();
+    for candidate in candidates {
+        let Ok(path) = canonical(&candidate) else { continue };
+        if !contained(&session.root, &path) {
+            continue;
+        }
+        let Some(source_metadata) = image_file_from_path(&path) else { continue };
+        let key = path_key(&path);
+        let image_id = previous.get(&key).or_else(|| seen.get(&key)).cloned().unwrap_or_else(id);
+        seen.insert(key, image_id.clone());
+        if selected.is_some_and(|selected| path_key(selected) == path_key(&path)) {
+            session.selected = Some(image_id.clone());
+        }
+        images.insert(image_id, ImageRecord { path, source_metadata });
+    }
+    session.images = images;
+    if session.selected.as_ref().is_some_and(|selected| !session.images.contains_key(selected)) {
+        session.selected = None;
+    }
+    Ok(())
+}
+fn snapshot(session: &Session) -> Result<Snapshot, String> {
+    let mut images: Vec<_> = session
+        .images
+        .iter()
+        .map(|(id, record)| SessionImage {
+            image: record.source_metadata.clone(),
+            image_id: id.clone(),
+            session_id: session.id.clone(),
+        })
+        .collect();
+    images.sort_by(|a, b| natord::compare(&a.image.file_name, &b.image.file_name));
+    Ok(Snapshot {
+        session_id: session.id.clone(),
+        folder_path: session.root.to_string_lossy().into_owned(),
+        images,
+        selected_image_id: session.selected.clone(),
+        needs_refresh: !session.complete,
+    })
+}

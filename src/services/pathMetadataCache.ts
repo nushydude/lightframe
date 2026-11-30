@@ -1,5 +1,5 @@
 function normalizePathMetadataKey(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 export class BoundedPathMetadataCache<Value> {

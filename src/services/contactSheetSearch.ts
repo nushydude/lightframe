@@ -6,7 +6,7 @@ export interface ContactSheetSearchResult {
 }
 
 export function normalizeContactSheetPath(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 export function buildContactSheetResultIndex(

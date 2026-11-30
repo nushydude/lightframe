@@ -1,107 +1,92 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { Window } from '@tauri-apps/api/window';
 import { useViewerStore } from '../state/viewerStore';
 import { emitStateSync, requestStateSync } from '../services/tauriCommands';
+import { getFolderSession } from '../services/folderSession';
 
 type ProjectorSyncLifecycleOptions = {
   appWindow: Window;
   currentImagePath: string | null;
   openImage: (imagePath: string) => Promise<unknown>;
 };
+type SyncPayload = {
+  sessionId: string | null;
+  imageId: string | null;
+  source: 'main' | 'secondary';
+};
 
-/** Owns secondary-window identity and bidirectional projector state synchronization. */
+async function selectSynchronizedImage(
+  payload: SyncPayload,
+  isSecondary: boolean,
+  isCurrent: () => boolean
+) {
+  if (!payload.sessionId || !payload.imageId) return;
+  let state = useViewerStore.getState();
+  if (!isSecondary && state.sessionId !== payload.sessionId) return;
+  const needsSnapshot =
+    state.sessionId !== payload.sessionId ||
+    !state.images.some((image) => image.image_id === payload.imageId);
+  if (isSecondary && needsSnapshot) {
+    const snapshot = await getFolderSession(payload.sessionId);
+    if (!isCurrent()) return;
+    state.setSession(snapshot);
+    state = useViewerStore.getState();
+  }
+  const index = state.images.findIndex((image) => image.image_id === payload.imageId);
+  if (index >= 0 && state.currentIndex !== index)
+    state.setCurrentIndex(index, isSecondary ? { zoomMode: 'fit' } : undefined);
+}
+
 export function useProjectorSyncLifecycle({
   appWindow,
   currentImagePath,
-  openImage,
 }: ProjectorSyncLifecycleOptions) {
-  const [isSecondary, setIsSecondary] = useState(false);
-
+  const isSecondary = appWindow.label === 'secondary';
   useEffect(() => {
-    setIsSecondary(appWindow.label === 'secondary');
-  }, [appWindow]);
-
-  useEffect(() => {
-    if (!isSecondary) return;
-
-    const unlisten = listen<{ imagePath: string | null; source: 'main' | 'secondary' }>(
-      'state-sync',
-      (event) => {
-        if (event.payload.source !== 'main' || !event.payload.imagePath) return;
-
-        const state = useViewerStore.getState();
-        const nextIndex = state.images.findIndex((image) => image.path === event.payload.imagePath);
-        if (nextIndex >= 0) {
-          state.setCurrentIndex(nextIndex, { zoomMode: 'fit' });
-          return;
-        }
-        void openImage(event.payload.imagePath);
-      }
-    );
-    requestStateSync().catch((error) => console.error('Failed to request projector state:', error));
-
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
-  }, [isSecondary, openImage]);
-
-  useEffect(() => {
-    if (!isSecondary || !currentImagePath) return;
-
-    void emitStateSync(currentImagePath, 'secondary').catch((error) =>
-      console.error('Failed to sync projector navigation state:', error)
-    );
-  }, [currentImagePath, isSecondary]);
-
-  useEffect(() => {
-    if (isSecondary) return;
-
-    const unlisten = listen<{ imagePath: string | null; source: 'main' | 'secondary' }>(
-      'state-sync',
-      (event) => {
-        if (event.payload.source !== 'secondary') return;
-
-        const nextPath = event.payload.imagePath;
-        if (!nextPath || nextPath === useViewerStore.getState().currentImagePath) return;
-
-        const state = useViewerStore.getState();
-        const nextIndex = state.images.findIndex((image) => image.path === nextPath);
-        if (nextIndex >= 0) {
-          state.setCurrentIndex(nextIndex);
-          return;
-        }
-        void openImage(nextPath);
-      }
-    );
-
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
-  }, [isSecondary, openImage]);
-
-  useEffect(() => {
-    if (isSecondary) return;
-
-    const unlisten = listen('state-sync-request', () => {
-      if (currentImagePath) {
-        emitStateSync(currentImagePath, 'main').catch((error) =>
-          console.error('Failed to sync projector state:', error)
+    let disposed = false;
+    let revision = 0;
+    const unlisten = listen<SyncPayload>('state-sync', async ({ payload }) => {
+      if (
+        payload.source === (isSecondary ? 'secondary' : 'main') ||
+        !payload.sessionId ||
+        !payload.imageId
+      )
+        return;
+      const currentRevision = ++revision;
+      try {
+        await selectSynchronizedImage(
+          payload,
+          isSecondary,
+          () => !disposed && revision === currentRevision
         );
+      } catch (error) {
+        if (isSecondary && !disposed && revision === currentRevision) {
+          useViewerStore.getState().reset();
+          useViewerStore.getState().setError(`Projector session unavailable: ${error}`);
+        }
       }
     });
+    if (isSecondary) void requestStateSync().catch(console.error);
+    return () => {
+      disposed = true;
+      void unlisten.then((fn) => fn());
+    };
+  }, [isSecondary]);
 
+  useEffect(() => {
+    if (isSecondary) return;
+    const unlisten = listen('state-sync-request', () => {
+      const path = useViewerStore.getState().currentImagePath;
+      if (path) void emitStateSync(path, 'main').catch(console.error);
+    });
     return () => {
       void unlisten.then((fn) => fn());
     };
-  }, [currentImagePath, isSecondary]);
-
+  }, [isSecondary]);
   useEffect(() => {
-    if (isSecondary || !currentImagePath) return;
-    void emitStateSync(currentImagePath, 'main').catch((error) =>
-      console.error('Failed to sync projector state:', error)
-    );
+    if (currentImagePath)
+      void emitStateSync(currentImagePath, isSecondary ? 'secondary' : 'main').catch(console.error);
   }, [currentImagePath, isSecondary]);
-
   return isSecondary;
 }

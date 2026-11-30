@@ -1,13 +1,12 @@
 import React from 'react';
 import { getNativeMediaStats } from '../services/nativeMedia';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { open, save } from '@tauri-apps/plugin-dialog';
+import { grantDestination, grantExternalEditor } from '../services/folderSession';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { AppSettings, QuickDestination } from '../types/settings';
 import { SAVED_VIEW_PRESET_OPTIONS, type CurationFilter } from '../services/curationFilter';
 import {
-  buildDiagnosticsFileName,
   buildDiagnosticsSnapshot,
   copyDiagnosticsText,
   serializeDiagnosticsSnapshot,
@@ -141,12 +140,12 @@ export function SettingsPanel() {
   };
 
   const handleAddQuickDestination = async () => {
-    const selected = await open({ directory: true, multiple: false });
-    if (!selected || typeof selected !== 'string') {
+    const selected = await grantDestination();
+    if (!selected) {
       return;
     }
 
-    const normalizedPath = selected.trim();
+    const normalizedPath = selected.path.trim();
     if (!normalizedPath) {
       return;
     }
@@ -176,16 +175,12 @@ export function SettingsPanel() {
   };
 
   const handleChooseExternalEditor = async () => {
-    const selected = await open({
-      directory: false,
-      multiple: false,
-      filters: [{ name: 'Applications', extensions: ['exe', 'bat', 'cmd', 'com'] }],
-    });
-    if (!selected || typeof selected !== 'string') {
+    const selected = await grantExternalEditor();
+    if (!selected) {
       return;
     }
 
-    const normalizedPath = selected.trim();
+    const normalizedPath = selected.path.trim();
     if (!normalizedPath) {
       return;
     }
@@ -862,16 +857,8 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
     setIsBusy(true);
     setStatus(null);
     try {
-      const outputPath = await save({
-        defaultPath: buildDiagnosticsFileName(),
-        filters: [{ name: 'JSON', extensions: ['json'] }],
-      });
-      if (!outputPath) {
-        return;
-      }
-
-      await saveDiagnosticsSnapshot(outputPath, await collectDiagnosticsText());
-      setStatus('Diagnostics saved');
+      const saved = await saveDiagnosticsSnapshot(await collectDiagnosticsText());
+      if (saved) setStatus('Diagnostics saved');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     } finally {

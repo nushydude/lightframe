@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useCurationStore } from './curationStore';
+import { registerSession } from '../services/folderSession';
 
 const {
   readCurationMetadataMock,
@@ -33,6 +34,7 @@ function createDeferredVoid(): { promise: Promise<void>; resolve: () => void } {
 
 describe('curationStore', () => {
   beforeEach(() => {
+    registerSession({ sessionId: 'empty', folderPath: '', images: [] });
     useCurationStore.setState({
       curationByPath: {},
       favoritePaths: new Set(),
@@ -74,6 +76,90 @@ describe('curationStore', () => {
       updated_at: 10,
     });
     expect(state.curationByPath['C:/images/two.jpg']).toBeUndefined();
+  });
+
+  it('retains separate curation entries for distinct issued case and backslash paths', async () => {
+    const paths = [
+      '/photos/A.png',
+      '/photos/a.png',
+      '/photos/album\\photo.png',
+      '/photos/album/photo.png',
+    ];
+    readCurationMetadataForPathsMock.mockResolvedValue(
+      Object.fromEntries(
+        paths.map((path, index) => [
+          path,
+          { path, favorite: true, rating: index + 1, updated_at: 1 },
+        ])
+      )
+    );
+    await useCurationStore.getState().loadCuration(paths);
+    expect(paths.map((path) => useCurationStore.getState().curationByPath[path]?.rating)).toEqual([
+      1, 2, 3, 4,
+    ]);
+    writeImageCurationMock.mockResolvedValue(undefined);
+    await useCurationStore.getState().toggleFavorite(paths[0]);
+    expect(writeImageCurationMock).toHaveBeenCalledWith(paths[0], false, 1);
+    expect(useCurationStore.getState().curationByPath[paths[1]].favorite).toBe(true);
+  });
+
+  it('hydrates legacy Windows aliases onto unique authorized canonical images and retains rating on favorite edits', async () => {
+    const canonical = 'C:\\Photos\\Bird.png';
+    const legacy = 'c:/photos/BIRD.PNG';
+    registerSession({
+      sessionId: 'windows',
+      folderPath: 'C:\\Photos',
+      images: [
+        {
+          image_id: 'bird',
+          session_id: 'windows',
+          path: canonical,
+          file_name: 'Bird.png',
+          extension: 'png',
+          size_bytes: 1,
+          modified_at: null,
+        },
+      ],
+    });
+    readCurationMetadataForPathsMock.mockResolvedValue({
+      [legacy]: { path: legacy, favorite: true, rating: 3, updated_at: 1 },
+    });
+    await useCurationStore.getState().loadCuration([canonical]);
+    expect(useCurationStore.getState().curationByPath[canonical]).toMatchObject({
+      path: canonical,
+      favorite: true,
+      rating: 3,
+    });
+    expect(useCurationStore.getState().favoritePaths.has(canonical)).toBe(true);
+    writeImageCurationMock.mockResolvedValue(undefined);
+    await useCurationStore.getState().toggleFavorite(canonical);
+    expect(writeImageCurationMock).toHaveBeenCalledWith(canonical, false, 3);
+  });
+
+  it('prefers exact Windows curation and never merges ambiguous authorized aliases', async () => {
+    const paths = ['C:/Photos/A.png', 'C:/Photos/a.png'];
+    registerSession({
+      sessionId: 'windows-distinct',
+      folderPath: 'C:/Photos',
+      images: paths.map((path, index) => ({
+        image_id: `id-${index}`,
+        session_id: 'windows-distinct',
+        path,
+        file_name: path,
+        extension: 'png',
+        size_bytes: 1,
+        modified_at: null,
+      })),
+    });
+    readCurationMetadataForPathsMock.mockResolvedValue({
+      [paths[0]]: { path: paths[0], favorite: true, rating: 1, updated_at: 1 },
+      [paths[1]]: { path: paths[1], favorite: true, rating: 4, updated_at: 1 },
+      'c:\\PHOTOS\\A.png': { path: 'c:\\PHOTOS\\A.png', favorite: true, rating: 5, updated_at: 1 },
+    });
+    await useCurationStore.getState().loadCuration(paths);
+    expect(paths.map((path) => useCurationStore.getState().curationByPath[path]?.rating)).toEqual([
+      1, 4,
+    ]);
   });
 
   it('merges targeted folder hydration without dropping startup records outside the folder', async () => {

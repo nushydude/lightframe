@@ -1,0 +1,602 @@
+use super::*;
+use tempfile::tempdir;
+
+fn image(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    fs::write(&path, b"synthetic image").unwrap();
+    path
+}
+fn open(state: &Authority, root: &Path) -> Snapshot {
+    state.open("main", root, true).unwrap()
+}
+fn operation(state: &Authority, snapshot: &Snapshot, write: bool) -> Operation {
+    Operation {
+        authority: state.clone(),
+        window: "main".into(),
+        session_id: snapshot.session_id.clone(),
+        image_ids: vec![snapshot.images[0].image_id.clone()],
+        write,
+        destination: None,
+        editor: None,
+    }
+}
+
+#[test]
+fn session_enumerates_only_supported_files_and_uses_random_opaque_ids() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    image(root.path(), "secret.txt");
+    fs::create_dir(root.path().join("directory.jpg")).unwrap();
+    let first = open(&Authority::default(), root.path());
+    let second = open(&Authority::default(), root.path());
+    assert_eq!(first.images.len(), 1);
+    assert_ne!(first.session_id, second.session_id);
+    assert_ne!(first.images[0].image_id, second.images[0].image_id);
+    for id in [&first.session_id, &first.images[0].image_id] {
+        assert!(uuid::Uuid::parse_str(id).is_ok());
+        assert!(!id.contains("photo"));
+    }
+}
+
+#[test]
+fn cross_session_closed_and_expired_resources_fail_closed() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+    let second = open(&state, root.path());
+    assert!(state.image("main", &second.session_id, &first.images[0].image_id, true).is_err());
+    assert!(state.image("main", &first.session_id, &first.images[0].image_id, false).is_err());
+    state.close("main", &second.session_id).unwrap();
+    assert!(operation(&state, &second, true).run(|| Ok(())).is_err());
+    let third = open(&state, root.path());
+    state.lock().unwrap().session.as_mut().unwrap().lifetime = Duration::ZERO;
+    assert!(state
+        .snapshot("main", &third.session_id, false)
+        .unwrap_err()
+        .contains("SESSION_EXPIRED"));
+}
+
+#[test]
+fn refresh_preserves_unchanged_and_modified_ids_but_rename_creates_new_identity() {
+    let root = tempdir().unwrap();
+    let original = image(root.path(), "photo.png");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+    let old_id = &first.images[0].image_id;
+    fs::write(&original, b"changed synthetic bytes").unwrap();
+    let refreshed = state.snapshot("main", &first.session_id, true).unwrap();
+    assert_eq!(refreshed.images[0].image_id, *old_id);
+    assert_eq!(refreshed.images[0].image.size_bytes, 23);
+    fs::rename(&original, root.path().join("renamed.png")).unwrap();
+    let renamed = state.snapshot("main", &first.session_id, true).unwrap();
+    assert_ne!(renamed.images[0].image_id, *old_id);
+    assert!(state.image("main", &first.session_id, old_id, true).is_err());
+    fs::remove_file(root.path().join("renamed.png")).unwrap();
+    assert!(state.snapshot("main", &first.session_id, true).unwrap().images.is_empty());
+}
+
+#[test]
+fn secondary_reads_shared_session_but_cannot_mutate_or_mint_grants() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    assert!(state
+        .image("secondary", &snapshot.session_id, &snapshot.images[0].image_id, false)
+        .is_ok());
+    assert!(state
+        .image("secondary", &snapshot.session_id, &snapshot.images[0].image_id, true)
+        .is_err());
+    assert!(state
+        .image("other", &snapshot.session_id, &snapshot.images[0].image_id, false)
+        .is_err());
+    assert!(state.grant_directory("secondary", root.path()).is_err());
+    assert!(state.grant_output("secondary", &root.path().join("out.png")).is_err());
+    assert!(state.grant_editor("secondary", &root.path().join("editor.exe")).is_err());
+    assert!(state.open("secondary", root.path(), true).is_err());
+    assert!(state.close("secondary", &snapshot.session_id).is_err());
+    assert!(state.snapshot("secondary", &snapshot.session_id, true).is_err());
+}
+
+#[test]
+fn destination_names_and_exact_output_grants_reject_escapes_and_wrong_kinds() {
+    let root = tempdir().unwrap();
+    let state = Authority::default();
+    let grant = state.grant_directory("main", root.path()).unwrap();
+    for name in [
+        "../escape.png",
+        "..\\escape.png",
+        "/escape.png",
+        "C:\\escape.png",
+        "file.png:stream",
+        "..",
+        "CON.png",
+        "image.png.",
+        "image.png ",
+        "not-image.exe",
+    ] {
+        assert!(state.destination("main", &grant.grant_id, Some(name), true).is_err(), "{name}");
+    }
+    assert_eq!(
+        state.destination("main", &grant.grant_id, Some("safe.png"), true).unwrap(),
+        dunce::canonicalize(root.path()).unwrap().join("safe.png")
+    );
+    let output = state.grant_output("main", &root.path().join("approved.png")).unwrap();
+    assert!(state.destination("main", &output.grant_id, Some("different.png"), true).is_err());
+    assert!(state.destination("main", &output.grant_id, None, true).is_err());
+    assert!(state.destination("secondary", &grant.grant_id, None, true).is_err());
+    assert!(state.editor("main", &grant.grant_id).is_err());
+    assert!(state.destination("main", "forged-id", None, true).is_err());
+}
+
+#[test]
+fn queued_trash_move_overwrite_and_editor_operations_revalidate_before_io() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let editor = image(root.path(), "editor.exe");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let grant = state.grant_directory("main", root.path()).unwrap();
+    let editor_grant = state.grant_editor("main", &editor).unwrap();
+    for family in ["trash", "move", "overwrite", "editor"] {
+        let mut op = operation(&state, &snapshot, true);
+        op.image_ids[0] = "forged-image".into();
+        assert!(op.run::<()>(|| panic!("unauthorized {family} reached IO")).is_err());
+    }
+    let mut transfer = operation(&state, &snapshot, true);
+    transfer.destination = Some(("forged-grant".into(), None, true));
+    assert!(transfer.run::<()>(|| panic!("unauthorized destination reached IO")).is_err());
+    let mut launch = operation(&state, &snapshot, true);
+    launch.editor = Some("forged-grant".into());
+    assert!(launch.run::<()>(|| panic!("unauthorized editor reached process launch")).is_err());
+    let mut pending = operation(&state, &snapshot, true);
+    pending.destination = Some((grant.grant_id, None, true));
+    pending.editor = Some(editor_grant.grant_id);
+    state.close("main", &snapshot.session_id).unwrap();
+    assert!(pending.run::<()>(|| panic!("closed queued operation reached IO")).is_err());
+}
+
+#[test]
+fn changed_editor_is_rejected_and_grants_are_bounded_and_revoked() {
+    let root = tempdir().unwrap();
+    let editor = image(root.path(), "editor.exe");
+    let state = Authority::default();
+    let grant = state.grant_editor("main", &editor).unwrap();
+    fs::write(&editor, b"different executable").unwrap();
+    assert!(state.editor("main", &grant.grant_id).is_err());
+    for _ in 1..MAX_GRANTS {
+        state.grant_directory("main", root.path()).unwrap();
+    }
+    assert!(state.grant_directory("main", root.path()).is_err());
+    let snapshot = open(&state, root.path());
+    assert!(state.lock().unwrap().grants.is_empty());
+    let fresh = state.grant_directory("main", root.path()).unwrap();
+    state.lock().unwrap().grants.get_mut(&fresh.grant_id).unwrap().lifetime = Duration::ZERO;
+    assert!(state.destination("main", &fresh.grant_id, None, true).is_err());
+    state.revoke_window("main");
+    assert!(state.snapshot("main", &snapshot.session_id, false).is_err());
+}
+
+#[test]
+fn stale_open_completion_cannot_replace_newer_session() {
+    let first = tempdir().unwrap();
+    image(first.path(), "one.png");
+    let second = tempdir().unwrap();
+    image(second.path(), "two.png");
+    let state = Authority::default();
+    let older = state.begin_open("main").unwrap();
+    let newer = state.begin_open("main").unwrap();
+    let snapshot = state.open_at("main", second.path(), true, None, newer).unwrap();
+    assert!(state
+        .open_at("main", first.path(), true, None, older)
+        .unwrap_err()
+        .contains("OPEN_SUPERSEDED"));
+    assert_eq!(
+        state.snapshot("main", &snapshot.session_id, false).unwrap().images[0].image.file_name,
+        "two.png"
+    );
+    let pending = state.begin_open("main").unwrap();
+    state.close("main", &snapshot.session_id).unwrap();
+    assert!(state.open_at("main", first.path(), true, None, pending).is_err());
+    state.queue_native_drop("main", first.path()).unwrap();
+    state.queue_native_drop("main", second.path()).unwrap();
+    let native_drop = state.take_drop("main").unwrap().unwrap();
+    assert_eq!(native_drop.path, second.path());
+    assert!(state.take_drop("main").unwrap().is_none());
+    let current = open(&state, first.path());
+    assert!(state.open_at("main", &native_drop.path, true, None, native_drop.generation).is_err());
+    assert!(state.snapshot("main", &current.session_id, false).is_ok());
+    let destination = state.grant_directory("main", first.path()).unwrap();
+    assert!(state.close("main", &snapshot.session_id).is_err());
+    assert!(state.snapshot("main", &current.session_id, false).is_ok());
+    assert!(state.destination("main", &destination.grant_id, None, true).is_ok());
+}
+
+#[test]
+fn native_dialog_requests_do_not_queue_or_leak_busy_guard() {
+    let state = Authority::default();
+    let guard = state.begin_native("main").unwrap();
+    assert!(state.begin_native("main").is_err());
+    assert!(state.begin_native("secondary").is_err());
+    drop(guard);
+    assert!(state.begin_native("main").is_ok());
+}
+
+#[test]
+fn discarded_session_cleanup_preserves_newer_pending_native_opens() {
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    image(first.path(), "first.png");
+    image(second.path(), "second.png");
+    let state = Authority::default();
+    let old = open(&state, first.path());
+    let pending = state.begin_open("main").unwrap();
+    state.discard("main", &old.session_id).unwrap();
+    assert!(state.image("main", &old.session_id, &old.images[0].image_id, false).is_err());
+    let newer = state.open_at("main", second.path(), true, None, pending).unwrap();
+    assert!(state.discard("main", &old.session_id).is_err());
+    assert!(state.snapshot("main", &newer.session_id, false).is_ok());
+
+    state.queue_native_drop("main", first.path()).unwrap();
+    state.discard("main", &newer.session_id).unwrap();
+    let drop = state.take_drop("main").unwrap().unwrap();
+    let dropped = state.open_at("main", &drop.path, true, None, drop.generation).unwrap();
+    let pending = state.begin_open("main").unwrap();
+    state.close("main", &dropped.session_id).unwrap();
+    assert!(state.open_at("main", second.path(), true, None, pending).is_err());
+}
+
+#[test]
+fn cached_candidates_are_revalidated_and_single_file_refresh_preserves_identity() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let selected = image(root.path(), "first.png");
+    image(root.path(), "sibling.png");
+    let unrelated = image(outside.path(), "secret.png");
+    let state = Authority::default();
+    let snapshot = state
+        .open_candidates(
+            "main",
+            &selected,
+            false,
+            Some(vec![unrelated, root.path().join("deleted.png"), selected.clone()]),
+        )
+        .unwrap();
+    assert!(snapshot.needs_refresh);
+    assert_eq!(snapshot.images.len(), 1);
+    assert_eq!(snapshot.selected_image_id.as_ref(), Some(&snapshot.images[0].image_id));
+    let refreshed = state.snapshot("main", &snapshot.session_id, true).unwrap();
+    assert!(!refreshed.needs_refresh);
+    assert_eq!(refreshed.images.len(), 2);
+    assert!(refreshed.images.iter().any(|image| image.image_id == snapshot.images[0].image_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_captures_authority_and_rejects_revoked_queued_work() {
+    use crate::media_executor::{MediaExecutor, Priority};
+    use std::sync::mpsc;
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let executor = MediaExecutor::new(2);
+    let (started, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let held_executor = executor.clone();
+    let held = tokio::spawn(async move {
+        held_executor
+            .execute(None, Priority::ExplicitEdit, None, move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(())
+            })
+            .await
+    });
+    ready.recv().unwrap();
+    let pending_executor = executor.clone();
+    let op = operation(&state, &snapshot, true);
+    let pending = tokio::spawn(async move {
+        scope(
+            op,
+            pending_executor.execute(
+                None,
+                Priority::ExplicitEdit,
+                None,
+                || -> Result<(), String> { panic!("stale queued image reached decoder/write") },
+            ),
+        )
+        .await
+    });
+    // Explicit edits have a single class slot: this second operation is queued.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while executor.stats().queue_depth == 0 {
+        assert!(Instant::now() < deadline, "second edit never queued");
+        tokio::task::yield_now().await;
+    }
+    state.close("main", &snapshot.session_id).unwrap();
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    assert!(pending.await.unwrap().is_err());
+    assert!(current_operation().is_none());
+    assert_eq!(
+        executor.execute(None, Priority::CurrentMetadata, None, || Ok(7u8)).await.unwrap(),
+        7
+    );
+    executor.shutdown();
+}
+
+#[cfg(unix)]
+fn directory_alias(alias: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, alias).unwrap();
+}
+#[cfg(windows)]
+fn directory_alias(alias: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(alias)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "junction fixture creation failed: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+#[test]
+fn real_directory_alias_escapes_and_retargeted_source_and_destination_are_rejected() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    image(outside.path(), "outside.png");
+    image(root.path(), "inside.png");
+    let alias = root.path().join("escape");
+    directory_alias(&alias, outside.path());
+    let state = Authority::default();
+    let snapshot = state
+        .open_candidates("main", root.path(), true, Some(vec![alias.join("outside.png")]))
+        .unwrap();
+    assert!(snapshot.images.is_empty());
+    let destination = root.path().join("destination");
+    fs::create_dir(&destination).unwrap();
+    let grant = state.grant_directory("main", &destination).unwrap();
+    fs::remove_dir(&destination).unwrap();
+    directory_alias(&destination, outside.path());
+    assert!(state.destination("main", &grant.grant_id, Some("write.png"), true).is_err());
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    image(&source, "inside.png");
+    let opened = open(&state, &source);
+    fs::remove_file(source.join("inside.png")).unwrap();
+    fs::remove_dir(&source).unwrap();
+    directory_alias(&source, outside.path());
+    assert!(state.image("main", &opened.session_id, &opened.images[0].image_id, false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn caption_xmp_and_output_file_symlink_escapes_are_rejected() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let photo = image(root.path(), "photo.png");
+    let secret = image(outside.path(), "secret.txt");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    for name in ["photo.txt", "photo.caption", "photo.xmp", "photo.png.xmp", "photo.XMP"] {
+        let alias = root.path().join(name);
+        std::os::unix::fs::symlink(&secret, &alias).unwrap();
+        assert!(
+            state.image("main", &snapshot.session_id, &snapshot.images[0].image_id, false).is_err(),
+            "{name}"
+        );
+        fs::remove_file(alias).unwrap();
+    }
+    let grant = state.grant_directory("main", root.path()).unwrap();
+    std::os::unix::fs::symlink(&photo, root.path().join("output.png")).unwrap();
+    assert!(state.destination("main", &grant.grant_id, Some("output.png"), true).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_case_slash_and_dot_aliases_resolve_consistently() {
+    let root = tempdir().unwrap();
+    image(root.path(), "Photo.PNG");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+    let alias = root.path().to_string_lossy().to_uppercase().replace('\\', "/") + "/.";
+    let second = open(&state, Path::new(&alias));
+    assert_eq!(path_key(Path::new(&first.folder_path)), path_key(Path::new(&second.folder_path)));
+    assert_eq!(
+        first.images[0].image.path.to_lowercase(),
+        second.images[0].image.path.to_lowercase()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_native_backslash_names_keep_distinct_album_and_image_identities() {
+    let fixture = tempdir().unwrap();
+    let literal_album = fixture.path().join("collection\\2026");
+    let nested_album = fixture.path().join("collection").join("2026");
+    fs::create_dir_all(&literal_album).unwrap();
+    fs::create_dir_all(&nested_album).unwrap();
+    let literal_album = dunce::canonicalize(literal_album).unwrap();
+    let nested_album = dunce::canonicalize(nested_album).unwrap();
+    assert_ne!(path_key(&literal_album), path_key(&nested_album));
+    assert!(!contained(&literal_album, &nested_album));
+    assert!(!contained(&nested_album, &literal_album));
+
+    let literal_image = image(&literal_album, "set\\photo.png");
+    let uppercase_image = image(&literal_album, "Photo.png");
+    let lowercase_image = image(&literal_album, "photo.png");
+    let nested_image_directory = literal_album.join("set");
+    fs::create_dir(&nested_image_directory).unwrap();
+    let nested_image = image(&nested_image_directory, "photo.png");
+    assert_ne!(path_key(&literal_image), path_key(&nested_image));
+    assert_ne!(path_key(&uppercase_image), path_key(&lowercase_image));
+
+    let state = Authority::default();
+    let opened = open(&state, &literal_album);
+    assert_eq!(opened.images.len(), 3);
+    for expected in [&literal_image, &uppercase_image, &lowercase_image] {
+        let issued = opened
+            .images
+            .iter()
+            .find(|record| Path::new(&record.image.path) == expected.as_path())
+            .unwrap();
+        assert_eq!(
+            state.image("main", &opened.session_id, &issued.image_id, false).unwrap(),
+            *expected
+        );
+        assert_eq!(
+            state.image("main", &opened.session_id, &issued.image_id, true).unwrap(),
+            *expected
+        );
+    }
+    let refreshed = state.snapshot("main", &opened.session_id, true).unwrap();
+    for issued in &opened.images {
+        assert!(refreshed
+            .images
+            .iter()
+            .any(|record| record.image_id == issued.image_id
+                && record.image.path == issued.image.path));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_input_keeps_existing_path_keyed_curation_without_migration() {
+    let root = tempdir().unwrap();
+    let config = tempdir().unwrap();
+    let original = image(root.path(), "Photo.PNG");
+    let original = dunce::canonicalize(original).unwrap();
+    crate::curation::write_curation_updates(
+        config.path(),
+        vec![crate::curation::ImageCurationUpdate {
+            file_path: original.to_string_lossy().into_owned(),
+            favorite: true,
+            rating: 4,
+        }],
+        123,
+    )
+    .unwrap();
+    let verbatim = fs::canonicalize(root.path()).unwrap();
+    let state = Authority::default();
+    let snapshot = open(&state, &verbatim);
+    assert!(!snapshot.folder_path.starts_with("\\\\?\\"));
+    let path = snapshot.images[0].image.path.clone();
+    let metadata =
+        crate::curation::read_curation_metadata_for_paths(config.path(), &[path.clone()]).unwrap();
+    assert!(metadata[&path].favorite);
+    assert_eq!(metadata[&path].rating, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_scoped_curation_keeps_distinct_native_image_paths() {
+    let root = tempdir().unwrap();
+    let config = tempdir().unwrap();
+    let uppercase = image(root.path(), "Photo.png");
+    let lowercase = image(root.path(), "photo.png");
+    let literal_backslash = image(root.path(), "set\\photo.png");
+    let nested = root.path().join("set");
+    fs::create_dir(&nested).unwrap();
+    let nested = image(&nested, "photo.png");
+    let paths = [uppercase, lowercase, literal_backslash, nested];
+    let updates = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| crate::curation::ImageCurationUpdate {
+            file_path: path.to_string_lossy().into_owned(),
+            favorite: true,
+            rating: index as i32 + 1,
+        })
+        .collect();
+    crate::curation::write_curation_updates(config.path(), updates, 123).unwrap();
+    for (index, path) in paths.iter().enumerate() {
+        let path = path.to_string_lossy().into_owned();
+        let metadata =
+            crate::curation::read_curation_metadata_for_paths(config.path(), &[path.clone()])
+                .unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[&path].rating, index as u8 + 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_symlinks_cannot_escape_caption_xmp_or_output_grants() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let secret = image(outside.path(), "secret.txt");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    for name in
+        ["photo.txt", "photo.caption", "photo.xmp", "photo.png.xmp", "photo.XMP", "output.png"]
+    {
+        let alias = root.path().join(name);
+        if let Err(error) = std::os::windows::fs::symlink_file(&secret, &alias) {
+            if error.raw_os_error() == Some(1314)
+                || error.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                eprintln!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
+                return;
+            }
+            panic!("file symlink fixture failed: {error}");
+        }
+        if name == "output.png" {
+            let grant = state.grant_directory("main", root.path()).unwrap();
+            assert!(state.destination("main", &grant.grant_id, Some(name), true).is_err());
+        } else {
+            assert!(
+                state
+                    .image("main", &snapshot.session_id, &snapshot.images[0].image_id, false)
+                    .is_err(),
+                "{name}"
+            );
+        }
+        fs::remove_file(alias).unwrap();
+    }
+}
+
+#[test]
+fn registered_command_surface_has_no_legacy_privileged_path_or_plugin_reveal_bypass() {
+    let lib = include_str!("../lib.rs");
+    let handler = lib.split(".invoke_handler(").nth(1).unwrap();
+    for raw in [
+        "commands::is_dir,",
+        "commands::scan_folder,",
+        "commands::read_folder_index,",
+        "commands::refresh_folder_index,",
+        "commands::read_curation_metadata,",
+        "commands::copy_image_to_folder,",
+        "commands::move_image_to_folder,",
+    ] {
+        assert!(!handler.contains(raw), "{raw}");
+    }
+    assert!(!include_str!("../../capabilities/default.json")
+        .contains("opener:allow-reveal-item-in-dir"));
+    for command in [
+        "get_image_metadata",
+        "get_image_caption",
+        "get_embedded_comfy_metadata",
+        "get_preview_image",
+        "get_image_tile",
+        "get_thumbnail",
+        "get_exif_metadata",
+        "move_to_trash",
+        "transfer_images_to_folder",
+        "save_rotated_image",
+        "save_cropped_copy",
+        "save_scaled_copy",
+        "overwrite_with_crop",
+        "copy_image_to_clipboard",
+        "open_in_external_application",
+        "reveal_image",
+        "watch_folder",
+    ] {
+        assert!(handler.contains(&format!("authority::commands::{command},")), "{command}");
+    }
+}

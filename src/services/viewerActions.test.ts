@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   copyCurrentImagePath,
+  chooseQuickDestinationFolder,
   copyCurrentImage,
   deleteImages,
   deleteCurrentImage,
@@ -13,6 +14,12 @@ import { useSettingsStore } from '../state/settingsStore';
 import { useToastStore } from '../state/toastStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { ImageFile } from '../types/image';
+import { grantDestination } from './folderSession';
+
+vi.mock(import('./folderSession'), async (original) => ({
+  ...(await original()),
+  grantDestination: vi.fn(),
+}));
 
 const {
   confirmMock,
@@ -68,6 +75,30 @@ vi.mock('./tauriCommands', () => ({
 }));
 
 describe('viewerActions', () => {
+  it('passes the native destination grant directly to an ad hoc transfer', async () => {
+    const grant = { grantId: 'destination-grant', path: 'd:/selected' };
+    vi.mocked(grantDestination).mockResolvedValue(grant);
+    transferImagesToFolderMock.mockResolvedValue({ successes: [], failures: [] });
+
+    const destination = await chooseQuickDestinationFolder();
+    expect(destination).toMatchObject({ path: grant.path, grant });
+    await transferImagesToDestination(['c:/images/one.jpg'], destination!, 'copy');
+
+    expect(grantDestination).toHaveBeenCalledOnce();
+    expect(transferImagesToFolderMock).toHaveBeenCalledWith(
+      ['c:/images/one.jpg'],
+      grant.path,
+      'copy',
+      grant
+    );
+  });
+
+  it('cancels an ad hoc destination selection without a transfer', async () => {
+    vi.mocked(grantDestination).mockResolvedValue(null);
+    expect(await chooseQuickDestinationFolder()).toBeNull();
+    expect(transferImagesToFolderMock).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     confirmMock.mockResolvedValue(true);
@@ -513,7 +544,8 @@ describe('viewerActions', () => {
     expect(transferImagesToFolderMock).toHaveBeenCalledWith(
       ['c:/images/one.jpg', 'c:/images/two.jpg'],
       'd:/favorites',
-      'copy'
+      'copy',
+      undefined
     );
     expect(result.successes).toEqual([
       { sourcePath: 'c:/images/one.jpg', targetPath: 'd:/favorites/test-1.jpg' },

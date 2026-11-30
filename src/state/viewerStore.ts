@@ -1,4 +1,11 @@
 import { create } from 'zustand';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  closeFolderSession,
+  registerSession,
+  onSessionInvalidated,
+  type FolderSessionSnapshot,
+} from '../services/folderSession';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import type { ImageFile } from '../types/image';
 import { invalidateImageAsset } from '../services/imageAssetCache';
@@ -144,7 +151,7 @@ function cloneCropRect(rect: NormalizedCropRect | null): NormalizedCropRect | nu
 }
 
 function normalizePathKey(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 function reconcileMarkedPaths(markedPaths: string[], images: ImageFile[]): string[] {
@@ -215,6 +222,9 @@ interface PendingImageEdit extends PendingImageEditSnapshot {
 }
 
 interface ViewerState {
+  sessionId: string | null;
+  currentImageId: string | null;
+  setSession: (snapshot: FolderSessionSnapshot) => void;
   // Image state
   currentImagePath: string | null;
   folderPath: string | null;
@@ -338,6 +348,8 @@ interface ViewerState {
 }
 
 const initialState = {
+  sessionId: null as string | null,
+  currentImageId: null as string | null,
   currentImagePath: null,
   folderPath: null,
   allImages: [],
@@ -534,8 +546,13 @@ function getFilteredImagesState(
     };
   }
 
+  const previousImageId = state.images.find(
+    (image) => image.path === preferredCurrentPath
+  )?.image_id;
   const matchedIndex = preferredCurrentPath
-    ? nextImages.findIndex((image) => image.path === preferredCurrentPath)
+    ? nextImages.findIndex((image) =>
+        previousImageId ? image.image_id === previousImageId : image.path === preferredCurrentPath
+      )
     : -1;
   const nextIndex =
     matchedIndex >= 0
@@ -640,6 +657,23 @@ export const useViewerStore = create<ViewerState>((set, get) => {
 
   return {
     ...initialState,
+
+    setSession: (snapshot) => {
+      const previous = get().sessionId;
+      registerSession(snapshot);
+      if (previous && previous !== snapshot.sessionId && getCurrentWindow().label === 'main')
+        void closeFolderSession(previous).catch(() => undefined);
+      const sameSession = previous === snapshot.sessionId;
+      set({ sessionId: snapshot.sessionId, folderPath: snapshot.folderPath });
+      get().setImages(snapshot.images);
+      if (!sameSession) {
+        const visibleImages = get().images;
+        const index = visibleImages.findIndex(
+          (image) => image.image_id === snapshot.selectedImageId
+        );
+        if (visibleImages.length) get().setCurrentIndex(index >= 0 ? index : 0);
+      }
+    },
 
     setCurrentImage: (path, index) => {
       const { defaultZoomMode, pendingEditsByPath } = get();
@@ -1415,12 +1449,29 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       return nextGeneration;
     },
 
-    reset: () =>
+    reset: () => {
+      const sessionId = get().sessionId;
+      if (sessionId && getCurrentWindow().label === 'main')
+        void closeFolderSession(sessionId).catch(() => undefined);
       set((state) => ({
         ...initialState,
         defaultZoomMode: state.defaultZoomMode,
         showPerformanceTelemetry: state.showPerformanceTelemetry,
         loadGeneration: state.loadGeneration + 1,
-      })),
+      }));
+    },
   };
+});
+
+useViewerStore.subscribe((state) => {
+  const currentImageId =
+    state.images.find((image) => image.path === state.currentImagePath)?.image_id ?? null;
+  if (state.currentImageId !== currentImageId) useViewerStore.setState({ currentImageId });
+});
+
+onSessionInvalidated((sessionId) => {
+  const state = useViewerStore.getState();
+  if (state.sessionId !== sessionId) return;
+  state.reset();
+  state.setError('Folder session expired. Reopen the folder to continue.');
 });

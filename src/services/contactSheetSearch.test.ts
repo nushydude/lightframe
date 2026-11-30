@@ -40,7 +40,7 @@ describe('searchContactSheetImages', () => {
     expect(normalizeContactSheetQuery('  MiXeD  ')).toBe('mixed');
   });
 
-  it('builds a first-match normalized result index', () => {
+  it('retains distinct issued paths in the result index', () => {
     const results = searchContactSheetImages(
       [
         { ...images[0], path: 'C:\\Photos\\Sunset.jpg' },
@@ -49,8 +49,9 @@ describe('searchContactSheetImages', () => {
       ''
     );
     const index = buildContactSheetResultIndex(results);
-    expect(normalizeContactSheetPath('C:\\Photos\\Sunset.jpg')).toBe('c:/photos/sunset.jpg');
-    expect(index.get('c:/photos/sunset.jpg')).toBe(0);
-    expect(index.size).toBe(1);
+    expect(normalizeContactSheetPath('C:\\Photos\\Sunset.jpg')).toBe('C:\\Photos\\Sunset.jpg');
+    expect(index.get('C:\\Photos\\Sunset.jpg')).toBe(0);
+    expect(index.get('c:/photos/sunset.jpg')).toBe(1);
+    expect(index.size).toBe(2);
   });
 });

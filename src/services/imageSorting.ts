@@ -14,7 +14,7 @@ function parseTimestamp(value: string | null | undefined): number | null {
 }
 
 function normalizePathKey(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 export function shuffleImages(

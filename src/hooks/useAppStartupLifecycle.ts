@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { getMatches } from '@tauri-apps/plugin-cli';
 import type { Window } from '@tauri-apps/api/window';
 import { useSettingsStore } from '../state/settingsStore';
 import { CurationPersistenceError } from '../state/curationStore';
 import { useViewerStore } from '../state/viewerStore';
-import { resolveStartupDecision } from '../services/startup';
+import { takeStartupSession } from '../services/folderSession';
+import {
+  beginSessionIngress,
+  discardOpenedSession,
+  installOpenedSession,
+} from './useImageNavigation';
 import {
   recordStartupCliResolveTelemetry,
   recordStartupInitialImageOpenTelemetry,
@@ -65,24 +69,18 @@ async function restoreStartupWindowBeforeShow({
   }
 }
 
-async function openStartupTarget({
-  isMainWindow,
-  openFolder,
-  openImageForStartup,
-}: Pick<StartupLifecycleOptions, 'isMainWindow' | 'openFolder' | 'openImageForStartup'>) {
-  if (!isMainWindow) return;
-
-  const cliResolveStartedAt = performance.now();
-  const matches = await getMatches();
-  const startupDecision = resolveStartupDecision(matches.args.file, matches.args.folder);
-  recordStartupCliResolveTelemetry(performance.now() - cliResolveStartedAt);
-
-  if (startupDecision.mode === 'open-folder' && startupDecision.folderPath) {
-    await openFolder(startupDecision.folderPath);
-  } else if (startupDecision.mode === 'open-image' && startupDecision.filePath) {
-    const startupImageOpenStartedAt = performance.now();
-    await openImageForStartup(startupDecision.filePath);
-    recordStartupInitialImageOpenTelemetry(performance.now() - startupImageOpenStartedAt);
+async function openStartupTarget(ingress: ReturnType<typeof beginSessionIngress>) {
+  if (!ingress.isCurrent()) return;
+  const startedAt = performance.now();
+  const snapshot = await takeStartupSession();
+  if (!ingress.isCurrent()) {
+    if (snapshot) await discardOpenedSession(snapshot);
+    return;
+  }
+  recordStartupCliResolveTelemetry(performance.now() - startedAt);
+  if (snapshot) {
+    await installOpenedSession(snapshot, ingress);
+    if (ingress.isCurrent()) recordStartupInitialImageOpenTelemetry(performance.now() - startedAt);
   }
 }
 
@@ -93,9 +91,7 @@ export function useAppStartupLifecycle({
   isProjectorWindow,
   loadSettings,
   loadCuration,
-  openFolder,
   openImage,
-  openImageForStartup,
   setError,
 }: StartupLifecycleOptions) {
   const [hasStartupResolved, setHasStartupResolved] = useState(false);
@@ -117,31 +113,36 @@ export function useAppStartupLifecycle({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let isCancelled = false;
+    const ingress = beginSessionIngress(() => isCancelled);
 
     async function init() {
       const settingsLoadStartedAt = performance.now();
-      await restoreStartupWindowBeforeShow({
-        appWindow,
-        isMainWindow,
-        isProjectorWindow,
-        loadSettings,
-        isCancelled: () => isCancelled,
-      });
-
       try {
-        await openStartupTarget({ isMainWindow, openFolder, openImageForStartup });
+        await restoreStartupWindowBeforeShow({
+          appWindow,
+          isMainWindow,
+          isProjectorWindow,
+          loadSettings,
+          isCancelled: () => isCancelled,
+        });
+        if (isMainWindow) await openStartupTarget(ingress);
       } catch (error) {
-        console.error('Failed to parse CLI args on startup:', error);
-        setError(`Failed to parse CLI args on startup: ${error}`);
+        if (ingress.isCurrent()) {
+          console.error('Failed to parse CLI args on startup:', error);
+          setError(`Failed to parse CLI args on startup: ${error}`);
+        }
       } finally {
-        if (!isCancelled && !useViewerStore.getState().folderPath) {
+        if (ingress.isCurrent() && !useViewerStore.getState().folderPath) {
           await loadCuration().catch((error: unknown) => {
             if (!(error instanceof CurationPersistenceError)) {
               console.error('Failed to load curation metadata:', error);
             }
           });
         }
-        recordStartupSettingsAndCurationLoadTelemetry(performance.now() - settingsLoadStartedAt);
+        if (ingress.isCurrent()) {
+          useViewerStore.getState().setFolderScanning(false);
+          recordStartupSettingsAndCurationLoadTelemetry(performance.now() - settingsLoadStartedAt);
+        }
         if (!isCancelled) {
           setHasStartupResolved(true);
         }
@@ -152,29 +153,22 @@ export function useAppStartupLifecycle({
 
     if (isMainWindow) {
       void listen<string>('open-file', async (event) => {
+        if (isCancelled) return;
         await openImage(event.payload);
       })
         .then((fn) => {
-          unlisten = fn;
+          if (isCancelled) fn();
+          else unlisten = fn;
         })
         .catch((error) => console.error('Failed to listen for open-file:', error));
     }
 
     return () => {
       isCancelled = true;
+      ingress.cancel();
       if (unlisten) unlisten();
     };
-  }, [
-    appWindow,
-    isMainWindow,
-    isProjectorWindow,
-    loadCuration,
-    loadSettings,
-    openFolder,
-    openImage,
-    openImageForStartup,
-    setError,
-  ]);
+  }, [appWindow, isMainWindow, isProjectorWindow, loadCuration, loadSettings, openImage, setError]);
 
   useEffect(() => {
     if (!isMainWindow || startupShowAttempted) return;

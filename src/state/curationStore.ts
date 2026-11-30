@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { ImageCuration } from '../types/curation';
+import { resolvePersistedImagePath } from '../services/folderSession';
 import {
   clearImageCuration as clearImageCurationCommand,
   readCurationMetadata,
@@ -58,15 +59,21 @@ type CurationIndex = {
 };
 
 function normalizePathKey(path: string): string {
-  return path.trim().replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 function createCurationIndex(entries: Record<string, ImageCuration>): CurationIndex {
   const index: CurationIndex = { entries: new Map(), pathsByKey: new Map() };
+  const exactPaths = new Set<string>();
   for (const [key, value] of Object.entries(entries)) {
-    const path = (value.path || key).trim();
+    const path =
+      resolvePersistedImagePath(key) ??
+      resolvePersistedImagePath(value.path) ??
+      (value.path || key).trim();
     if (!path) continue;
-    index.entries.set(path, value);
+    if (key !== path && exactPaths.has(path)) continue;
+    if (key === path) exactPaths.add(path);
+    index.entries.set(path, value.path === path ? value : { ...value, path });
     index.pathsByKey.set(normalizePathKey(path), path);
   }
   return index;
@@ -152,9 +159,16 @@ function normalizeCuration(
   curationByPath: Record<string, ImageCuration>
 ): Record<string, ImageCuration> {
   const normalized: Record<string, ImageCuration> = {};
+  const exactPaths = new Set<string>();
   for (const [key, value] of Object.entries(curationByPath)) {
-    const normalizedPath = (value.path || key).trim();
+    const normalizedPath =
+      resolvePersistedImagePath(key) ??
+      resolvePersistedImagePath(value.path) ??
+      (value.path || key).trim();
     if (!normalizedPath) continue;
+    const exact = key === normalizedPath;
+    if (!exact && exactPaths.has(normalizedPath)) continue;
+    if (exact) exactPaths.add(normalizedPath);
     const rating = clampRating(value.rating);
     const favorite = Boolean(value.favorite);
     if (!shouldPersist(favorite, rating)) continue;

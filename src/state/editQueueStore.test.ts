@@ -1,6 +1,12 @@
 import { waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useEditQueueStore } from './editQueueStore';
+import { imageReference } from '../services/folderSession';
+
+vi.mock(import('../services/folderSession'), async (original) => ({
+  ...(await original()),
+  imageReference: vi.fn(() => ({ sessionId: 'session', imageId: 'source-image' })),
+}));
 
 const { saveCroppedCopyMock, saveScaledCopyMock } = vi.hoisted(() => ({
   saveCroppedCopyMock: vi.fn(),
@@ -23,6 +29,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo.jpg',
       outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 10,
@@ -45,11 +52,40 @@ describe('editQueueStore', () => {
     expect(saveScaledCopyMock).not.toHaveBeenCalled();
   });
 
+  it('retains source identity while queued instead of reacquiring a reopened display path', async () => {
+    vi.mocked(imageReference).mockReturnValueOnce({
+      sessionId: 'original-session',
+      imageId: 'original-image',
+    });
+    useEditQueueStore.getState().enqueueJob({
+      kind: 'scaled-copy',
+      sourcePath: 'C:/Images/photo.jpg',
+      outputPath: 'D:/copy.png',
+      outputGrant: { grantId: 'output', path: 'D:/copy.png' },
+      width: 100,
+      height: 100,
+      smoothing: 0,
+      sharpening: 0,
+    });
+    saveScaledCopyMock.mockResolvedValue(undefined);
+    useEditQueueStore.getState().runQueue();
+    await waitFor(() => expect(useEditQueueStore.getState().summary.completedCount).toBe(1));
+    expect(saveScaledCopyMock).toHaveBeenCalledWith(
+      { sessionId: 'original-session', imageId: 'original-image' },
+      { grantId: 'output', path: 'D:/copy.png' },
+      100,
+      100,
+      0,
+      0
+    );
+  });
+
   it('rejects duplicate active output paths', () => {
     useEditQueueStore.getState().enqueueJob({
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-a.jpg',
       outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -60,6 +96,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-b.jpg',
       outputPath: 'C:\\Images\\PHOTO-SCALED.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:\\Images\\PHOTO-SCALED.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -81,6 +118,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo.jpg',
       outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 10,
@@ -90,6 +128,7 @@ describe('editQueueStore', () => {
       kind: 'cropped-copy',
       sourcePath: 'C:/Images/photo.jpg',
       outputPath: 'C:/Images/photo-cropped.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
       cropRect: { x: 10, y: 20, width: 100, height: 80 },
       rotationDegrees: 90,
     });
@@ -104,17 +143,17 @@ describe('editQueueStore', () => {
     });
     expect(useEditQueueStore.getState().isRunning).toBe(false);
     expect(saveScaledCopyMock).toHaveBeenCalledWith(
-      'C:/Images/photo.jpg',
-      'C:/Images/photo-scaled.jpg',
+      { sessionId: 'session', imageId: 'source-image' },
+      { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       640,
       480,
       10,
       20
     );
     expect(saveCroppedCopyMock).toHaveBeenCalledWith(
-      'C:/Images/photo.jpg',
+      { sessionId: 'session', imageId: 'source-image' },
       { x: 10, y: 20, width: 100, height: 80 },
-      'C:/Images/photo-cropped.jpg',
+      { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
       90
     );
   });
@@ -127,6 +166,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo.jpg',
       outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -136,6 +176,7 @@ describe('editQueueStore', () => {
       kind: 'cropped-copy',
       sourcePath: 'C:/Images/photo.jpg',
       outputPath: 'C:/Images/photo-cropped.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
       cropRect: { x: 10, y: 20, width: 100, height: 80 },
       rotationDegrees: 0,
     });
@@ -184,6 +225,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-1.jpg',
       outputPath: 'C:/Images/photo-1-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-1-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -193,6 +235,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-2.jpg',
       outputPath: 'C:/Images/photo-2-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-2-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -240,6 +283,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-1.jpg',
       outputPath: 'C:/Images/photo-1-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-1-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -249,6 +293,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-2.jpg',
       outputPath: 'C:/Images/photo-2-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-2-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,
@@ -258,6 +303,7 @@ describe('editQueueStore', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/photo-3.jpg',
       outputPath: 'C:/Images/photo-3-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-3-scaled.jpg' },
       width: 640,
       height: 480,
       smoothing: 0,

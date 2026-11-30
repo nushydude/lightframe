@@ -6,7 +6,7 @@ let latestFavoriteSuccessToastId: string | null = null;
 let latestMarkSuccessToastId: string | null = null;
 
 function normalizePath(path: string): string {
-  return path.trim().replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 function getImageSnapshot(path: string) {

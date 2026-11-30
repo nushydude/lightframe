@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import {
+  openFileSession,
+  openFolderSession,
+  replaceSessionImages,
+  closeFolderSession,
+  type FolderSessionSnapshot,
+} from '../services/folderSession';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { ImageFile } from '../types/image';
-import {
-  getParentFolder,
-  readFolderIndex,
-  refreshFolderIndex,
-  scanFolder,
-} from '../services/tauriCommands';
+import { readFolderIndex, refreshFolderIndex, scanFolder } from '../services/tauriCommands';
 import { invalidateImageAsset } from '../services/imageAssetCache';
 import { invalidateThumbnail } from '../services/thumbnailCache';
 import { sortImages } from '../services/imageSorting';
@@ -30,11 +31,10 @@ import { useShallow } from 'zustand/react/shallow';
 import { useCurationStore } from '../state/curationStore';
 import { mainWindowTitle } from '../services/windowTitle';
 import { playBoundaryBeep } from '../services/boundaryFeedback';
-import { SUPPORTED_IMAGE_EXTENSIONS } from '../services/supportedImageExtensions';
 import { useFolderWatcherLifecycle } from './useFolderWatcherLifecycle';
 
 function normalizePathKey(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 function rememberOpenedFolder(folderPath: string) {
@@ -128,6 +128,77 @@ function hasMatchingPath(paths: Set<string>, targetPath: string): boolean {
 
 function getNow(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+/** A superseded native open cannot replace the live viewer session. */
+export async function discardOpenedSession(snapshot: FolderSessionSnapshot) {
+  // A newer request may reuse this session; leave its installed identities intact.
+  if (useViewerStore.getState().sessionId === snapshot.sessionId) return;
+  await closeFolderSession(snapshot.sessionId, { discardOnly: true }).catch(() => undefined);
+}
+
+async function openCurrentFolderSession(folderPath: string | undefined, generation: number) {
+  const snapshot = await openFolderSession(folderPath);
+  if (snapshot && useViewerStore.getState().loadGeneration !== generation) {
+    await discardOpenedSession(snapshot);
+    return null;
+  }
+  return snapshot;
+}
+
+/** One request token covers native discovery, installation, title, and follow-up refresh. */
+export function beginSessionIngress(isDisposed: () => boolean = () => false) {
+  const generation = useViewerStore.getState().beginLoadGeneration();
+  useViewerStore.getState().setFolderScanning(true);
+  const isCurrent = () => !isDisposed() && useViewerStore.getState().loadGeneration === generation;
+  return {
+    isCurrent,
+    cancel: () => {
+      if (useViewerStore.getState().loadGeneration !== generation) return;
+      useViewerStore.getState().beginLoadGeneration();
+      useViewerStore.getState().setFolderScanning(false);
+    },
+  };
+}
+
+/** Applies backend-issued startup/drop snapshots without reopening display paths. */
+export async function installOpenedSession(
+  snapshot: FolderSessionSnapshot,
+  ingress = beginSessionIngress()
+) {
+  if (!ingress.isCurrent()) {
+    await discardOpenedSession(snapshot);
+    return;
+  }
+  const state = useViewerStore.getState();
+  setNextImageSelectionKind('startup-open');
+  state.setSession(snapshot);
+  state.setViewMode('viewer');
+  state.setMarkedPaths(
+    getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, snapshot.folderPath)
+  );
+  rememberOpenedFolder(snapshot.folderPath);
+  void useCurationStore
+    .getState()
+    .loadCuration(snapshot.images.map((image) => image.path))
+    .catch(() => undefined);
+  if (!snapshot.images.length) state.setError('No supported images found in the selected folder');
+  const selected = snapshot.images.find((image) => image.image_id === snapshot.selectedImageId);
+  if (!ingress.isCurrent()) {
+    await discardOpenedSession(snapshot);
+    return;
+  }
+  await getCurrentWindow().setTitle(
+    mainWindowTitle(
+      selected?.file_name ?? `[Folder] ${snapshot.folderPath.replace(/\\/g, '/').split('/').pop()}`
+    )
+  );
+  if (!ingress.isCurrent()) {
+    await discardOpenedSession(snapshot);
+    return;
+  }
+  state.setFolderScanning(false);
+  if (snapshot.needsRefresh) window.dispatchEvent(new Event('lightframe-refresh-session'));
 }
 
 /** Hook for image navigation and file opening */
@@ -292,6 +363,8 @@ export function useImageNavigation() {
       }
     ) => {
       const previousCurrentPath = useViewerStore.getState().currentImagePath;
+      const sessionId = useViewerStore.getState().sessionId;
+      if (sessionId) replaceSessionImages(sessionId, folderImages);
       folderPathIndexRef.current =
         options.pathIndex ??
         new Map(
@@ -367,11 +440,11 @@ export function useImageNavigation() {
   );
 
   const readCachedFolderImages = useCallback(
-    async (nextFolderPath: string) => {
+    async (nextFolderPath: string, authorizedImages?: ImageFile[]) => {
       try {
         const indexReadStartedAt = getNow();
         const cachedResult = await measurePerformanceSpan('folderIndexRead', () =>
-          readFolderIndex(nextFolderPath)
+          Promise.resolve(authorizedImages ?? readFolderIndex(nextFolderPath))
         );
         recordFolderOpenIndexReadTelemetry(getNow() - indexReadStartedAt);
         const folderImages = Array.isArray(cachedResult) ? cachedResult : [];
@@ -445,6 +518,13 @@ export function useImageNavigation() {
           }
 
           const state = useViewerStore.getState();
+          invalidateFolderRefreshAssets(
+            collectFullRefreshInvalidatedPaths(
+              new Map(state.allImages.map((image) => [normalizePathKey(image.path), image])),
+              verifiedImages
+            ),
+            state.currentImagePath
+          );
           applyFolderImages(verifiedImages, {
             emptyMessage: emptyFolderOpenMessage,
             preferredIndex: state.currentIndex >= 0 ? state.currentIndex : 0,
@@ -481,10 +561,8 @@ export function useImageNavigation() {
         folderImages = applyActiveSortOrder(folderImages, parentFolder);
         if (!isCurrentGeneration(loadGeneration)) return;
 
-        const normalizedPath = filePath.replace(/\\/g, '/').toLowerCase();
-        const index = folderImages.findIndex(
-          (image) => image.path.replace(/\\/g, '/').toLowerCase() === normalizedPath
-        );
+        const normalizedPath = filePath;
+        const index = folderImages.findIndex((image) => image.path === normalizedPath);
         applyFolderImages(folderImages, {
           emptyMessage: emptyFolderOpenMessage,
           preferredIndex: index >= 0 ? index : 0,
@@ -518,13 +596,30 @@ export function useImageNavigation() {
   );
 
   const loadImageFile = useCallback(
-    async (filePath: string, scanInBackground = false) => {
+    async (filePath?: string, scanInBackground = false) => {
       const loadGeneration = beginLoadGeneration();
 
       try {
-        const parentFolder = getParentFolder(filePath);
+        const snapshot = await openFileSession(filePath);
+        if (!snapshot) return;
+        if (!isCurrentGeneration(loadGeneration)) {
+          await discardOpenedSession(snapshot);
+          return;
+        }
+        useViewerStore.getState().setSession(snapshot);
+        filePath =
+          snapshot.images.find((image) => image.image_id === snapshot.selectedImageId)?.path ??
+          snapshot.images[0]?.path;
+        if (!filePath) return;
+        const parentFolder = snapshot.folderPath;
         setNextImageSelectionKind(scanInBackground ? 'startup-open' : 'open-image');
-        setCurrentImage(filePath, 0);
+        setCurrentImage(
+          filePath,
+          Math.max(
+            0,
+            snapshot.images.findIndex((image) => image.path === filePath)
+          )
+        );
         setViewMode('viewer');
 
         const appWindow = getCurrentWindow();
@@ -532,6 +627,17 @@ export function useImageNavigation() {
         await appWindow.setTitle(mainWindowTitle(fileName));
         if (!isCurrentGeneration(loadGeneration)) return;
 
+        void useCurationStore
+          .getState()
+          .loadCuration(snapshot.images.map((image) => image.path))
+          .catch(() => undefined);
+        if (!snapshot.needsRefresh) {
+          setMarkedPaths(
+            getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
+          );
+          setFolderScanning(false);
+          return;
+        }
         setFolderScanning(true);
         const scanPromise = scanFolderForImage(loadGeneration, filePath, parentFolder);
         if (scanInBackground) {
@@ -553,6 +659,7 @@ export function useImageNavigation() {
       setError,
       setFolderScanning,
       setViewMode,
+      setMarkedPaths,
     ]
   );
 
@@ -572,35 +679,23 @@ export function useImageNavigation() {
     [loadImageFile]
   );
 
-  /** Open a file picker dialog */
+  /** Native selection is performed by Rust before a session is issued. */
   const openFilePicker = useCallback(async () => {
-    try {
-      const selected = await open({
-        multiple: false,
-        filters: [
-          {
-            name: 'Images',
-            extensions: [...SUPPORTED_IMAGE_EXTENSIONS],
-          },
-        ],
-      });
-
-      if (selected) {
-        await openImage(selected as string);
-      }
-    } catch (err) {
-      console.error('File picker error:', err);
-    }
-  }, [openImage]);
+    await loadImageFile();
+  }, [loadImageFile]);
 
   /** Open a specific folder */
   const openFolder = useCallback(
-    async (nextFolderPath: string, options?: { curationFilter?: CurationFilter }) => {
+    async (nextFolderPath?: string, options?: { curationFilter?: CurationFilter }) => {
       const loadGeneration = beginLoadGeneration();
       let backgroundRefreshStarted = false;
 
       try {
         setFolderScanning(true);
+        const snapshot = await openCurrentFolderSession(nextFolderPath, loadGeneration);
+        if (!snapshot) return;
+        useViewerStore.getState().setSession(snapshot);
+        nextFolderPath = snapshot.folderPath;
         setViewMode('viewer');
         await setFolderWindowTitle(nextFolderPath);
         if (options?.curationFilter) {
@@ -608,7 +703,9 @@ export function useImageNavigation() {
         }
 
         beginFolderOpenTelemetry(loadGeneration);
-        const cachedImages = await readCachedFolderImages(nextFolderPath);
+        const cachedImages = snapshot.needsRefresh
+          ? await readCachedFolderImages(nextFolderPath, snapshot.images)
+          : [];
 
         if (!isCurrentGeneration(loadGeneration)) {
           clearPendingFolderOpenTelemetry(loadGeneration);
@@ -633,7 +730,7 @@ export function useImageNavigation() {
         }
 
         recordFolderOpenSourceTelemetry('scan');
-        const folderImages = await scanIndexedFolder(loadGeneration, nextFolderPath);
+        const folderImages = applyActiveSortOrder(snapshot.images, nextFolderPath);
         if (!folderImages || !isCurrentGeneration(loadGeneration)) {
           clearPendingFolderOpenTelemetry(loadGeneration);
           return;
@@ -668,26 +765,14 @@ export function useImageNavigation() {
       prepareCurationFilter,
       applyOpenedFolderImages,
       readCachedFolderImages,
-      scanIndexedFolder,
+      applyActiveSortOrder,
       startBackgroundFolderRefresh,
       setFolderWindowTitle,
     ]
   );
 
-  /** Open a folder picker dialog */
   const openFolderPicker = useCallback(async () => {
-    try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-      });
-
-      if (selected) {
-        await openFolder(selected as string);
-      }
-    } catch (err) {
-      console.error('Folder picker error:', err);
-    }
+    await openFolder();
   }, [openFolder]);
 
   const refreshFolderFromDisk = useCallback(async () => {
@@ -723,9 +808,10 @@ export function useImageNavigation() {
         preserveLiveSelection: true,
       });
     } catch (err) {
-      console.error('Failed to refresh folder:', err);
       if (isCurrentGeneration(loadGeneration)) {
-        setError(`Failed to refresh folder: ${err}`);
+        console.error('Failed to refresh folder:', err);
+        useViewerStore.getState().reset();
+        setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
       }
     } finally {
       if (isCurrentGeneration(loadGeneration)) {
@@ -744,6 +830,14 @@ export function useImageNavigation() {
   /** Rescan current folder and preserve selection when possible */
   const refreshFolder = useCallback(async () => {
     await refreshFolderFromDisk();
+  }, [refreshFolderFromDisk]);
+
+  useEffect(() => {
+    const refresh = () => {
+      void refreshFolderFromDisk();
+    };
+    window.addEventListener('lightframe-refresh-session', refresh);
+    return () => window.removeEventListener('lightframe-refresh-session', refresh);
   }, [refreshFolderFromDisk]);
 
   useFolderWatcherLifecycle({
