@@ -39,7 +39,7 @@
   --transition-normal: 250ms ease;
   --transition-slow: 400ms ease;
 
-  --font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 
   /* Z-index layers */
   --z-image: 1;

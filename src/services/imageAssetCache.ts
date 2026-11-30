@@ -1,3 +1,4 @@
+import { invalidateImageMetadata } from './imageMetadataCache';
 import {
   convertFileSrc,
   generatedImageAssetToUrl,
@@ -539,6 +540,7 @@ export async function getPreviewAsset(
   );
 }
 
+// Direct loader is retained for cancellation and cache regression coverage.
 export async function preloadFullAsset(
   path: string,
   options?: ScheduledCacheReadOptions
@@ -578,6 +580,7 @@ export async function preloadPreviewAsset(
 }
 
 export function invalidateImageAsset(path: string): void {
+  invalidateImageMetadata();
   const version = Date.now();
   pendingInvalidations.set(path, version);
   latestMutationVersions.set(path, version);

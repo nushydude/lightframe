@@ -223,7 +223,6 @@ interface PendingImageEdit extends PendingImageEditSnapshot {
 
 interface ViewerState {
   sessionId: string | null;
-  currentImageId: string | null;
   setSession: (snapshot: FolderSessionSnapshot) => void;
   // Image state
   currentImagePath: string | null;
@@ -349,7 +348,6 @@ interface ViewerState {
 
 const initialState = {
   sessionId: null as string | null,
-  currentImageId: null as string | null,
   currentImagePath: null,
   folderPath: null,
   allImages: [],
@@ -1461,12 +1459,6 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       }));
     },
   };
-});
-
-useViewerStore.subscribe((state) => {
-  const currentImageId =
-    state.images.find((image) => image.path === state.currentImagePath)?.image_id ?? null;
-  if (state.currentImageId !== currentImageId) useViewerStore.setState({ currentImageId });
 });
 
 onSessionInvalidated((sessionId) => {

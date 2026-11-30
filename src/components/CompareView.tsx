@@ -26,16 +26,18 @@ function useComparePreview(path: string): { src: string; hasError: boolean } {
 
   useEffect(() => {
     let isCancelled = false;
+    const controller = new AbortController();
     setSrc('');
     setHasError(false);
 
-    void getPreviewAsset(path, PREVIEW_MAX_DIMENSION)
+    void getPreviewAsset(path, PREVIEW_MAX_DIMENSION, { signal: controller.signal })
       .then((previewSrc) => {
         if (!isCancelled) {
           setSrc(previewSrc);
         }
       })
       .catch((err) => {
+        if (controller.signal.aborted) return;
         console.error('Failed to load compare preview:', err);
         if (!isCancelled) {
           setHasError(true);
@@ -44,6 +46,7 @@ function useComparePreview(path: string): { src: string; hasError: boolean } {
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
   }, [path]);
 

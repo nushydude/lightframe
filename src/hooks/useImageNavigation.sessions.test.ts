@@ -28,7 +28,7 @@ function snapshot(ids = ['a', 'b', 'c'], sessionId = 'session'): FolderSessionSn
     folderPath: 'C:/Images',
     images: ids.map((id) => ({
       image_id: id,
-      session_id: sessionId,
+
       path: `C:/Images/${id}.png`,
       file_name: `${id}.png`,
       extension: 'png',
@@ -66,7 +66,7 @@ describe('authorized image navigation', () => {
     const { result } = renderHook(useImageNavigation);
     await act(() => result.current.openFolderPicker());
     expect(invoke).toHaveBeenCalledWith('open_folder_session', { folderPath: undefined });
-    expect(useViewerStore.getState()).toMatchObject({
+    expect(viewerSnapshot()).toMatchObject({
       sessionId: 'session',
       currentImageId: 'a',
       currentImagePath: 'C:/Images/a.png',
@@ -106,7 +106,7 @@ describe('authorized image navigation', () => {
       pending.resolve({ ...snapshot(), selectedImageId: 'b' });
       await opening;
     });
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
   });
   it('native file picker delegates selection to Rust', async () => {
     const { result } = renderHook(useImageNavigation);
@@ -138,7 +138,7 @@ describe('authorized image navigation', () => {
     await waitFor(() =>
       expect(useCurationStore.getState().curationByPath['C:/Images/c.png']?.rating).toBe(5)
     );
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
     expect(invoke).toHaveBeenCalledWith('read_curation_metadata_for_paths', {
       sessionId: 'session',
       imageIds: ['a', 'b', 'c'],
@@ -173,7 +173,7 @@ describe('authorized image navigation', () => {
     await waitFor(() =>
       expect(useCurationStore.getState().curationByPath['C:/Images/c.png']?.rating).toBe(4)
     );
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
   });
   it('canceling native selection retains the current session', async () => {
     const { result } = renderHook(useImageNavigation);
@@ -189,13 +189,13 @@ describe('authorized image navigation', () => {
     act(() => {
       result.current.goNext();
     });
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
     act(() =>
       useSettingsStore.setState({
         settings: { ...useSettingsStore.getState().settings, sortDirection: 'descending' },
       })
     );
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
     expect(useViewerStore.getState().images[0].image_id).toBe('c');
   });
 
@@ -234,7 +234,7 @@ describe('authorized image navigation', () => {
       })
     );
     await act(() => result.current.refreshFolder());
-    expect(useViewerStore.getState().currentImageId).toBe('distinct-2');
+    expect(viewerSnapshot().currentImageId).toBe('distinct-2');
     expect(new Set(useViewerStore.getState().images.map((image) => image.image_id)).size).toBe(4);
     act(() => {
       useViewerStore.getState().setMarkedPaths(paths);
@@ -247,7 +247,7 @@ describe('authorized image navigation', () => {
         .sort()
     ).toEqual(['distinct-1', 'distinct-2', 'distinct-3']);
     expect(useViewerStore.getState().markedPaths).toEqual(paths.slice(1));
-    expect(useViewerStore.getState().currentImageId).toBe('distinct-2');
+    expect(viewerSnapshot().currentImageId).toBe('distinct-2');
   });
   it('refresh preserves live navigation made while the request is pending', async () => {
     const { result } = renderHook(useImageNavigation);
@@ -265,7 +265,7 @@ describe('authorized image navigation', () => {
       pending.resolve(snapshot(['c', 'b', 'a']));
       await refresh;
     });
-    expect(useViewerStore.getState().currentImageId).toBe('b');
+    expect(viewerSnapshot().currentImageId).toBe('b');
   });
   it('removed current image falls back to the nearest surviving image', async () => {
     const { result } = renderHook(useImageNavigation);
@@ -277,7 +277,7 @@ describe('authorized image navigation', () => {
       command === 'refresh_folder_session' ? snapshot(['a', 'c']) : {}
     );
     await act(() => result.current.refreshFolder());
-    expect(useViewerStore.getState().currentImageId).toBe('c');
+    expect(viewerSnapshot().currentImageId).toBe('c');
   });
   it('treats watcher image payloads only as hints and installs authoritative refresh', async () => {
     let handler!: (payload: FolderWatcherPayload) => void;
@@ -315,7 +315,7 @@ describe('authorized image navigation', () => {
     await act(() => result.current.openFolderPicker());
     vi.mocked(invoke).mockRejectedValueOnce(new Error('session_expired'));
     await act(() => result.current.refreshFolder());
-    expect(useViewerStore.getState()).toMatchObject({
+    expect(viewerSnapshot()).toMatchObject({
       sessionId: null,
       currentImageId: null,
       images: [],
@@ -348,7 +348,7 @@ describe('authorized image navigation', () => {
         sessionId: 'late-session',
         discardOnly: true,
       });
-      expect(useViewerStore.getState()).toMatchObject({ sessionId: null, images: [] });
+      expect(viewerSnapshot()).toMatchObject({ sessionId: null, images: [] });
     }
   );
 
@@ -393,3 +393,9 @@ describe('authorized image navigation', () => {
     expect(useViewerStore.getState().errorMessage).toContain('No supported images');
   });
 });
+
+// Assert the selected native identity without maintaining redundant production state.
+function viewerSnapshot() {
+  const state = useViewerStore.getState();
+  return { ...state, currentImageId: state.images[state.currentIndex]?.image_id ?? null };
+}

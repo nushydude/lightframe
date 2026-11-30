@@ -34,7 +34,7 @@ const nativeSnapshot: FolderSessionSnapshot = {
   images: [
     {
       image_id: 'a',
-      session_id: 'startup',
+
       path: 'C:/Images/a.png',
       file_name: 'a.png',
       extension: 'png',
@@ -123,7 +123,7 @@ describe('useAppStartupLifecycle', () => {
       images: [
         {
           image_id: 'a',
-          session_id: 'startup',
+
           path: 'C:/Images/a.png',
           file_name: 'a.png',
           extension: 'png',
@@ -146,7 +146,10 @@ describe('useAppStartupLifecycle', () => {
       })
     );
     await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
-    expect(useViewerStore.getState()).toMatchObject({ sessionId: 'startup', currentImageId: 'a' });
+    expect(useViewerStore.getState()).toMatchObject({
+      sessionId: 'startup',
+      currentImagePath: 'C:/Images/a.png',
+    });
     expect(mocks.getMatches).not.toHaveBeenCalled();
     expect(mocks.openImageForStartup).not.toHaveBeenCalled();
     expect(mocks.openFolder).not.toHaveBeenCalled();

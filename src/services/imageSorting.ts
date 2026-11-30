@@ -41,9 +41,34 @@ function reconcileRandomImages(
     .map((path) => byPath.get(normalizePathKey(path)))
     .filter((image): image is ImageFile => Boolean(image));
   const added = images.filter((image) => !previousPaths.has(normalizePathKey(image.path)));
-  const result = [...retained];
-  for (const image of shuffleImages(added, random)) {
-    result.splice(Math.floor(random() * (result.length + 1)), 0, image);
+  if (added.length === 0) return retained;
+  const shuffled = shuffleImages(added, random);
+  const positions = shuffled.map((_, index) =>
+    Math.floor(random() * (retained.length + index + 1))
+  );
+  // Reverse the insertion sequence using free-slot ranks, preserving all random draws.
+  const length = retained.length + shuffled.length;
+  const tree = new Int32Array(length + 1);
+  for (let index = 1; index <= length; index += 1) tree[index] = index & -index;
+  const takeSlot = (rank: number) => {
+    let slot = 0;
+    let step = 2 ** Math.floor(Math.log2(Math.max(1, length)));
+    for (; step > 0; step = Math.floor(step / 2)) {
+      const next = slot + step;
+      if (next <= length && tree[next] <= rank) {
+        rank -= tree[next];
+        slot = next;
+      }
+    }
+    for (let index = slot + 1; index <= length; index += index & -index) tree[index] -= 1;
+    return slot;
+  };
+  const result = new Array<ImageFile>(length);
+  for (let index = shuffled.length - 1; index >= 0; index -= 1)
+    result[takeSlot(positions[index])] = shuffled[index];
+  let retainedIndex = 0;
+  for (let index = 0; index < result.length; index += 1) {
+    if (!result[index]) result[index] = retained[retainedIndex++];
   }
   return result;
 }
@@ -58,7 +83,11 @@ export function sortImages(
     return randomOrder ? reconcileRandomImages(images, randomOrder) : shuffleImages(images);
   }
   const direction = sortDirection === 'ascending' ? 1 : -1;
-  return [...images].sort(createImageComparator(sortOrder, direction));
+  const comparator = createImageComparator(sortOrder, direction);
+  if (images.every((image, index) => index === 0 || comparator(images[index - 1], image) <= 0)) {
+    return images;
+  }
+  return [...images].sort(comparator);
 }
 
 function compareImagesBySize(a: ImageFile, b: ImageFile, direction: number): number {
@@ -68,11 +97,11 @@ function compareImagesBySize(a: ImageFile, b: ImageFile, direction: number): num
 function compareImagesByDate(
   a: ImageFile,
   b: ImageFile,
-  field: 'created_at' | 'modified_at',
-  direction: number
+  direction: number,
+  timestamp: (image: ImageFile) => number | null
 ): number {
-  const da = parseTimestamp(a[field]);
-  const db = parseTimestamp(b[field]);
+  const da = timestamp(a);
+  const db = timestamp(b);
   if (da == null && db != null) return 1;
   if (da != null && db == null) return -1;
   const comparison = da == null || db == null ? 0 : da - db;
@@ -86,5 +115,10 @@ export function createImageComparator(
   if (sortOrder === 'name') return (a, b) => compareImagesByName(a, b) * direction;
   if (sortOrder === 'size') return (a, b) => compareImagesBySize(a, b, direction);
   const field = sortOrder === 'created' ? 'created_at' : 'modified_at';
-  return (a, b) => compareImagesByDate(a, b, field, direction);
+  const timestamps = new WeakMap<ImageFile, number | null>();
+  const timestamp = (image: ImageFile) => {
+    if (!timestamps.has(image)) timestamps.set(image, parseTimestamp(image[field]));
+    return timestamps.get(image) ?? null;
+  };
+  return (a, b) => compareImagesByDate(a, b, direction, timestamp);
 }

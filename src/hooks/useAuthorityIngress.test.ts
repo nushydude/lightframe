@@ -32,7 +32,7 @@ const snapshot: FolderSessionSnapshot = {
   folderPath: 'C:/Images',
   images: ['a', 'b'].map((id) => ({
     image_id: id,
-    session_id: 'session',
+
     path: `C:/Images/${id}.png`,
     file_name: `${id}.png`,
     extension: 'png',
@@ -55,7 +55,7 @@ function nextSnapshot(sessionId = 'new-session'): FolderSessionSnapshot {
   return {
     ...snapshot,
     sessionId,
-    images: [{ ...snapshot.images[0], image_id: 'new-image', session_id: sessionId }],
+    images: [{ ...snapshot.images[0], image_id: 'new-image' }],
   };
 }
 
@@ -83,7 +83,7 @@ describe('native drop and projector authority', () => {
     expect(invoke).toHaveBeenCalledWith('consume_drop_session', {});
     expect(openImage).not.toHaveBeenCalled();
     expect(openFolder).not.toHaveBeenCalled();
-    expect(useViewerStore.getState()).toMatchObject({ sessionId: 'session', currentImageId: 'a' });
+    expect(viewerSnapshot()).toMatchObject({ sessionId: 'session', currentImageId: 'a' });
     expect(() => imageReference('C:/secret.png')).toThrow();
   });
   it('projector resolves a shared session snapshot then selects the same image ID', async () => {
@@ -102,7 +102,7 @@ describe('native drop and projector authority', () => {
       });
     });
     expect(invoke).toHaveBeenCalledWith('get_folder_session', { sessionId: 'session' });
-    expect(useViewerStore.getState()).toMatchObject({
+    expect(viewerSnapshot()).toMatchObject({
       sessionId: 'session',
       currentImageId: 'b',
       currentImagePath: 'C:/Images/b.png',
@@ -125,7 +125,7 @@ describe('native drop and projector authority', () => {
         payload: { sessionId: 'foreign', imageId: 'b', source: 'secondary' } as never,
       });
     });
-    expect(useViewerStore.getState().currentImageId).toBe('a');
+    expect(viewerSnapshot().currentImageId).toBe('a');
     expect(invoke).not.toHaveBeenCalledWith('get_folder_session', expect.anything());
     expect(mocks.emit).toHaveBeenCalledWith('state-sync', {
       sessionId: 'session',
@@ -175,7 +175,7 @@ describe('native drop and projector authority', () => {
         else refresh.reject(new Error('Refresh finished after the newer selection'));
         await pendingRefresh;
       });
-      expect(useViewerStore.getState()).toMatchObject({
+      expect(viewerSnapshot()).toMatchObject({
         sessionId: snapshot.sessionId,
         currentImageId: 'new-image',
         errorMessage: null,
@@ -217,7 +217,7 @@ describe('native drop and projector authority', () => {
       first.resolve(snapshot);
       await oldRequest;
     });
-    expect(useViewerStore.getState()).toMatchObject({
+    expect(viewerSnapshot()).toMatchObject({
       sessionId: 'new-session',
       currentImageId: 'new-image',
       errorMessage: null,
@@ -315,7 +315,7 @@ describe('native drop and projector authority', () => {
       previous.reject(new Error('Previous session is no longer available'));
       await oldRequest;
     });
-    expect(useViewerStore.getState()).toMatchObject({
+    expect(viewerSnapshot()).toMatchObject({
       sessionId: 'new-session',
       currentImageId: 'new-image',
       errorMessage: null,
@@ -326,3 +326,9 @@ describe('native drop and projector authority', () => {
     });
   });
 });
+
+// Assert the selected native identity without maintaining redundant production state.
+function viewerSnapshot() {
+  const state = useViewerStore.getState();
+  return { ...state, currentImageId: state.images[state.currentIndex]?.image_id ?? null };
+}

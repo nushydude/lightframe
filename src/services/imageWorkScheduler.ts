@@ -434,6 +434,14 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
     };
   }
 
+  function promote(key: string, priority: ImageWorkPriority): void {
+    const job = jobsByKey.get(key);
+    if (!job || job.state !== 'queued') return;
+    promoteJob(job, priority);
+    notify();
+    pump();
+  }
+
   function cancelQueued(filter: (task: ImageWorkTaskView) => boolean): number {
     let canceled = 0;
 
@@ -515,6 +523,7 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
 
   return {
     schedule,
+    promote,
     cancelQueued,
     getSnapshot,
     subscribe,

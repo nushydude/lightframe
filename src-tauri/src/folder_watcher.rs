@@ -1,17 +1,16 @@
-use crate::commands::{
-    image_file_from_path, is_supported_image_path, sort_image_files_by_name, ImageFile,
-};
-use crate::{folder_index, path_normalization::normalize_path_for_key};
+use crate::commands::{image_file_from_path, is_supported_image_path, ImageFile};
+use crate::path_normalization::normalize_path_for_key;
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 pub const FOLDER_WATCHER_EVENT: &str = "folder-watcher-changed";
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -62,12 +61,11 @@ struct EventClassification {
 
 enum WatcherMessage {
     Event(notify::Result<Event>),
-    Shutdown,
 }
 
 struct FolderWatcherSession {
     _watcher: RecommendedWatcher,
-    sender: Sender<WatcherMessage>,
+    shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     watch_id: String,
     session_id: String,
@@ -75,7 +73,10 @@ struct FolderWatcherSession {
 
 impl FolderWatcherSession {
     fn shutdown(mut self) {
-        let _ = self.sender.send(WatcherMessage::Shutdown);
+        self.shutdown.store(true, Ordering::Release);
+        // Dropping the only producer disconnects recv_timeout immediately,
+        // independently of whether the bounded event queue is saturated.
+        drop(self._watcher);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -163,11 +164,13 @@ fn create_watcher_session(
     watch_id: String,
     operation: crate::authority::Operation,
 ) -> Result<FolderWatcherSession, String> {
-    let (sender, receiver) = mpsc::channel::<WatcherMessage>();
-    let watcher_sender = sender.clone();
+    let (sender, receiver) = mpsc::sync_channel::<WatcherMessage>(RAW_EVENT_FULL_REFRESH_THRESHOLD);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let watcher_overflow = overflow.clone();
     let mut watcher = RecommendedWatcher::new(
         move |result| {
-            let _ = watcher_sender.send(WatcherMessage::Event(result));
+            enqueue_event(&sender, &watcher_overflow, result);
         },
         Config::default(),
     )
@@ -179,16 +182,32 @@ fn create_watcher_session(
 
     let worker_folder_path = folder_path.clone();
     let session_id = operation.session_id.clone();
-    let worker =
-        thread::spawn(move || run_watcher_worker(app, worker_folder_path, receiver, operation));
+    let worker_shutdown = shutdown.clone();
+    let worker = thread::spawn(move || {
+        run_watcher_worker(app, worker_folder_path, receiver, operation, overflow, worker_shutdown)
+    });
 
     Ok(FolderWatcherSession {
         _watcher: watcher,
-        sender,
+        shutdown,
         worker: Some(worker),
         watch_id,
         session_id,
     })
+}
+
+fn enqueue_event(
+    sender: &SyncSender<WatcherMessage>,
+    overflow: &AtomicBool,
+    result: notify::Result<Event>,
+) {
+    if result.as_ref().is_ok_and(|event| event.paths.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD) {
+        overflow.store(true, Ordering::Release);
+        return;
+    }
+    if matches!(sender.try_send(WatcherMessage::Event(result)), Err(TrySendError::Full(_))) {
+        overflow.store(true, Ordering::Release);
+    }
 }
 
 fn run_watcher_worker(
@@ -196,47 +215,76 @@ fn run_watcher_worker(
     folder_path: PathBuf,
     receiver: Receiver<WatcherMessage>,
     operation: crate::authority::Operation,
+    overflow: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
 ) {
-    while let Ok(WatcherMessage::Event(first_event)) = receiver.recv() {
-        let mut results = vec![first_event];
-        let mut should_shutdown = false;
-
-        loop {
-            match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
-                Ok(WatcherMessage::Event(result)) => results.push(result),
-                Ok(WatcherMessage::Shutdown) => {
-                    should_shutdown = true;
-                    break;
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => {
-                    should_shutdown = true;
-                    break;
-                }
-            }
-
-            if results.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD {
-                break;
-            }
-        }
-
-        if should_shutdown {
-            break;
-        }
-
+    run_watcher_loop(receiver, &overflow, &shutdown, |results, force_refresh| {
         let _ = operation.run(|| {
-            publish_watcher_batch(&app, &folder_path, results);
+            publish_watcher_batch(&app, &folder_path, results, force_refresh);
             Ok(())
         });
-    }
+    });
 }
 
+fn run_watcher_loop(
+    receiver: Receiver<WatcherMessage>,
+    overflow: &AtomicBool,
+    shutdown: &AtomicBool,
+    mut publish: impl FnMut(Vec<notify::Result<Event>>, bool),
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let mut results = Vec::new();
+        match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
+            Ok(WatcherMessage::Event(result)) => results.push(result),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        while results.len() < RAW_EVENT_FULL_REFRESH_THRESHOLD && !shutdown.load(Ordering::Acquire)
+        {
+            match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
+                Ok(WatcherMessage::Event(result)) => results.push(result),
+                Err(_) => break,
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let force_refresh = overflow.swap(false, Ordering::AcqRel);
+        if results.is_empty() && !force_refresh {
+            continue;
+        }
+        publish(results, force_refresh);
+    }
+}
 fn publish_watcher_batch(
     app: &AppHandle,
     folder_path: &Path,
     raw_results: Vec<notify::Result<Event>>,
+    force_refresh: bool,
 ) {
-    let mut requires_full_refresh = raw_results.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD;
+    let Some(payload) = watcher_payload(folder_path, raw_results, force_refresh) else { return };
+    // Watcher data is only an invalidation hint. The authoritative refresh is
+    // the sole index writer, after validating and committing its catalog.
+    if let Err(err) = app.emit(FOLDER_WATCHER_EVENT, payload) {
+        eprintln!("Failed to emit folder watcher update for '{}': {}", folder_path.display(), err);
+    }
+}
+
+fn watcher_payload(
+    folder_path: &Path,
+    raw_results: Vec<notify::Result<Event>>,
+    force_refresh: bool,
+) -> Option<FolderWatcherPayload> {
+    if force_refresh || raw_results.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD {
+        // Overflow already requires authoritative discovery: avoid probing any
+        // of the queued paths under the authority lease.
+        return Some(FolderWatcherPayload {
+            folder_path: folder_path.to_string_lossy().to_string(),
+            changes: Vec::new(),
+            requires_full_refresh: true,
+        });
+    }
+    let mut requires_full_refresh = false;
     let mut changes = Vec::new();
 
     for result in raw_results {
@@ -270,27 +318,15 @@ fn publish_watcher_batch(
     }
 
     if changes.is_empty() && !requires_full_refresh {
-        return;
+        return None;
     }
 
-    let payload = FolderWatcherPayload {
+    Some(FolderWatcherPayload {
         folder_path: folder_path.to_string_lossy().to_string(),
         changes,
         requires_full_refresh,
-    };
-
-    let index_changes =
-        if !payload.requires_full_refresh { Some(payload.changes.clone()) } else { None };
-
-    if let Err(err) = app.emit(FOLDER_WATCHER_EVENT, payload) {
-        eprintln!("Failed to emit folder watcher update for '{}': {}", folder_path.display(), err);
-    }
-
-    if let Some(changes) = index_changes {
-        update_persistent_folder_index(app, folder_path, &changes);
-    }
+    })
 }
-
 fn safe_watcher_path(root: &Path, path: &Path) -> bool {
     match dunce::canonicalize(path) {
         Ok(path) => crate::authority::contained(root, &path),
@@ -558,72 +594,6 @@ fn coalesce_key(change: &FolderWatcherChange) -> String {
     )
 }
 
-fn update_persistent_folder_index(
-    app: &AppHandle,
-    folder_path: &Path,
-    changes: &[FolderWatcherChange],
-) {
-    let index_root = match app.path().app_cache_dir() {
-        Ok(cache_dir) => folder_index::index_root(&cache_dir),
-        Err(err) => {
-            eprintln!(
-                "Failed to resolve app cache directory for folder watcher index update: {}",
-                err
-            );
-            return;
-        }
-    };
-
-    let existing_images = folder_index::read_folder_images(&index_root, folder_path);
-    if existing_images.is_empty() {
-        return;
-    }
-
-    let mut images_by_key: HashMap<String, ImageFile> = existing_images
-        .into_iter()
-        .map(|image| (normalize_path_for_key(Path::new(&image.path)), image))
-        .collect();
-
-    for change in changes {
-        apply_index_change(&mut images_by_key, change);
-    }
-
-    let mut images: Vec<ImageFile> = images_by_key.into_values().collect();
-    sort_image_files_by_name(&mut images);
-
-    if let Err(err) = folder_index::write_folder_images(&index_root, folder_path, &images) {
-        eprintln!(
-            "Failed to update persistent folder index from watcher changes for '{}': {}",
-            folder_path.display(),
-            err
-        );
-    }
-}
-
-fn apply_index_change(
-    images_by_key: &mut HashMap<String, ImageFile>,
-    change: &FolderWatcherChange,
-) {
-    match change.kind {
-        FolderWatcherChangeKind::Added | FolderWatcherChangeKind::Modified => {
-            if let Some(image) = &change.image {
-                images_by_key.insert(normalize_path_for_key(Path::new(&image.path)), image.clone());
-            }
-        }
-        FolderWatcherChangeKind::Removed => {
-            images_by_key.remove(&normalize_path_for_key(Path::new(&change.path)));
-        }
-        FolderWatcherChangeKind::Renamed => {
-            if let Some(old_path) = &change.old_path {
-                images_by_key.remove(&normalize_path_for_key(Path::new(old_path)));
-            }
-            if let Some(image) = &change.image {
-                images_by_key.insert(normalize_path_for_key(Path::new(&image.path)), image.clone());
-            }
-        }
-    }
-}
-
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
@@ -633,15 +603,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_publishes_final_overflow_without_later_events_and_stops_when_saturated() {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        // Saturate before starting the actual production worker loop.
+        for _ in 0..3 {
+            enqueue_event(&sender, &overflow, Ok(Event::new(EventKind::Any)));
+        }
+        let (published_tx, published_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_overflow = overflow.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker = std::thread::spawn(move || {
+            run_watcher_loop(receiver, &worker_overflow, &worker_shutdown, |results, force| {
+                if let Some(payload) = watcher_payload(Path::new("synthetic-root"), results, force)
+                {
+                    published_tx.send(payload).unwrap();
+                }
+            });
+            done_tx.send(()).unwrap();
+        });
+        let first = published_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(first.requires_full_refresh && first.changes.is_empty());
+        // Oversized final event sets only overflow; no channel event wakes the
+        // worker. Its timeout must still publish an actual final refresh hint.
+        let mut final_event = Event::new(EventKind::Any);
+        final_event.paths = vec![PathBuf::from("final.jpg"); RAW_EVENT_FULL_REFRESH_THRESHOLD + 1];
+        enqueue_event(&sender, &overflow, Ok(final_event));
+        let final_payload = published_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(final_payload.requires_full_refresh && final_payload.changes.is_empty());
+        for _ in 0..3 {
+            enqueue_event(&sender, &overflow, Ok(Event::new(EventKind::Any)));
+        }
+        shutdown.store(true, Ordering::Release);
+        drop(sender); // Production shutdown drops the watcher/sole producer.
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn overflow_payload_omits_changes_even_for_existing_images() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("image.jpg");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let raw = vec![Ok(event(EventKind::Create(CreateKind::File), vec![path]))];
+        let payload = watcher_payload(root.path(), raw, true).unwrap();
+        assert!(payload.requires_full_refresh);
+        assert!(payload.changes.is_empty());
+    }
+
+    #[test]
+    fn saturated_ingress_retains_final_overflow_and_shutdown_independently() {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let overflow = AtomicBool::new(false);
+        for _ in 0..1000 {
+            enqueue_event(&sender, &overflow, Ok(Event::new(EventKind::Any)));
+        }
+        assert!(overflow.swap(false, Ordering::AcqRel));
+        assert_eq!(receiver.try_iter().count(), 2);
+        // An overflow arriving after the last drained event still requests a
+        // final authoritative refresh; no later native event is necessary.
+        let mut huge_event = Event::new(EventKind::Any);
+        huge_event.paths = vec![PathBuf::from("synthetic.jpg"); 129];
+        enqueue_event(&sender, &overflow, Ok(huge_event));
+        assert!(overflow.swap(false, Ordering::AcqRel));
+        assert!(receiver.try_recv().is_err());
+        let shutdown = AtomicBool::new(false);
+        for _ in 0..3 {
+            enqueue_event(&sender, &overflow, Ok(Event::new(EventKind::Any)));
+        }
+        shutdown.store(true, Ordering::Release);
+        assert!(shutdown.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn stale_session_teardown_preserves_the_replacement_watcher() {
         let watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
-        let (sender, _receiver) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
         {
             let mut active = active_watcher().lock().unwrap();
             assert!(active.is_none());
             *active = Some(FolderWatcherSession {
                 _watcher: watcher,
-                sender,
+                shutdown,
                 worker: None,
                 watch_id: "replacement-watch".into(),
                 session_id: "replacement-session".into(),

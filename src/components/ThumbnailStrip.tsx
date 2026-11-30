@@ -106,6 +106,7 @@ export function ThumbnailStrip() {
       setCurrentIndex: state.setCurrentIndex,
     }))
   );
+  const thumbnailOwnerRef = useRef(Symbol('thumbnail-strip'));
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRafRef = useRef<number | null>(null);
   const initialWindow = getCurrentIndexWindow(currentIndex, 0, images.length);
@@ -210,8 +211,31 @@ export function ThumbnailStrip() {
       }
     );
     const visiblePaths = visibleImages.map((image) => image.path);
-    evictThumbnailsExcept(new Set(visiblePaths));
-  }, [handleThumbnailLoaded, isThumbnailConsumerActive, visibleImages]);
+    const firstVisible = Math.max(
+      0,
+      Math.floor((pendingScrollLeftRef.current - THUMBNAIL_STRIP_PADDING) / THUMBNAIL_ITEM_PITCH)
+    );
+    const capacity = Math.max(
+      1,
+      Math.ceil(
+        (containerWidth || FALLBACK_VISIBLE_CAPACITY * THUMBNAIL_ITEM_PITCH) / THUMBNAIL_ITEM_PITCH
+      ) + 1
+    );
+    const protectedPaths = new Set(
+      images.slice(firstVisible, firstVisible + capacity).map((image) => image.path)
+    );
+    evictThumbnailsExcept(
+      new Set(visiblePaths),
+      undefined,
+      protectedPaths,
+      thumbnailOwnerRef.current
+    );
+  }, [containerWidth, images, handleThumbnailLoaded, isThumbnailConsumerActive, visibleImages]);
+
+  useEffect(() => {
+    const owner = thumbnailOwnerRef.current;
+    return () => evictThumbnailsExcept(new Set(), undefined, new Set(), owner);
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;

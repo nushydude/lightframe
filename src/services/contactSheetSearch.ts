@@ -35,11 +35,35 @@ export function searchContactSheetImages(
   query: string
 ): ContactSheetSearchResult[] {
   const normalizedQuery = normalizeContactSheetQuery(query);
-
-  return images.reduce<ContactSheetSearchResult[]>((results, image, sourceIndex) => {
-    if (normalizedQuery === '' || image.file_name.toLowerCase().includes(normalizedQuery)) {
+  const results: ContactSheetSearchResult[] = [];
+  for (let sourceIndex = 0; sourceIndex < images.length; sourceIndex += 1) {
+    const image = images[sourceIndex];
+    if (!normalizedQuery || image.file_name.toLowerCase().includes(normalizedQuery)) {
       results.push({ image, sourceIndex });
     }
+  }
+  return results;
+}
+
+/** One mounted immutable catalog owns only its latest query and matching result rows. */
+export function createContactSheetSearch(images: ImageFile[]) {
+  let previousQuery: string | null = null;
+  let previousResults: ContactSheetSearchResult[] = [];
+  return (query: string): ContactSheetSearchResult[] => {
+    const normalizedQuery = normalizeContactSheetQuery(query);
+    if (normalizedQuery === previousQuery) return previousResults;
+    const narrowsPrevious =
+      previousQuery !== null &&
+      previousQuery !== '' &&
+      normalizedQuery.length > previousQuery.length &&
+      normalizedQuery.startsWith(previousQuery);
+    const results = narrowsPrevious
+      ? previousResults.filter(({ image }) =>
+          image.file_name.toLowerCase().includes(normalizedQuery)
+        )
+      : searchContactSheetImages(images, normalizedQuery);
+    previousQuery = normalizedQuery;
+    previousResults = results;
     return results;
-  }, []);
+  };
 }

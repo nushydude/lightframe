@@ -1,7 +1,7 @@
+import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import { useEffect, useRef, useState } from 'react';
 import {
   getExifMetadata,
-  getImageMetadata,
   type ExifData,
   type ImageCaption,
   type EmbeddedComfyMetadata,
@@ -72,7 +72,7 @@ export function ExifPanel({
     const context = { signal: controller.signal, generationToken: requestId };
     void Promise.allSettled([
       getExifMetadata(filePath, context),
-      getImageMetadata(filePath, context),
+      getSharedImageMetadata(filePath, context),
     ])
       .then(([exifResult, metadataResult]) => {
         if (controller.signal.aborted || requestIdRef.current !== requestId) return;

@@ -543,4 +543,109 @@ describe('thumbnailCache', () => {
     expect(getCachedThumbnail(staleQueued)).toBeUndefined();
     clearThumbnailCacheForTests();
   });
+
+  it('keeps visible consumers while evicting warm speculative grid entries under Low Memory pressure', async () => {
+    const {
+      clearThumbnailCacheForTests,
+      configureThumbnailCache,
+      evictThumbnailsExcept,
+      getCachedThumbnail,
+      loadThumbnail,
+    } = await loadThumbnailCacheModule();
+    clearThumbnailCacheForTests();
+    configureThumbnailCache({ cacheBudgetBytes: 128 * 1024 * 1024 });
+    getThumbnailMock.mockImplementation(async (path) => ({ file_path: path, cache_key: path }));
+    const paths = Array.from({ length: 484 }, (_, index) => 'C:/images/' + index + '.jpg');
+    await Promise.all(paths.map((path) => loadThumbnail(path)));
+    const gridOwner = Symbol('grid');
+    const stripOwner = Symbol('strip');
+    const visible = new Set(paths.slice(0, 120));
+    evictThumbnailsExcept(new Set(paths), undefined, visible, gridOwner);
+    evictThumbnailsExcept(new Set([paths[483]]), undefined, new Set([paths[483]]), stripOwner);
+    configureThumbnailCache({ cacheBudgetBytes: 32 * 1024 * 1024 });
+    expect(paths.slice(0, 120).every((path) => getCachedThumbnail(path))).toBe(true);
+    expect(getCachedThumbnail(paths[483])).toBeDefined();
+    const retained = paths.filter((path) => getCachedThumbnail(path));
+    expect(retained.length).toBeLessThan(484);
+    expect(
+      retained.reduce(
+        (total, path) =>
+          total +
+          estimateThumbnailAssetBytes({ url: getCachedThumbnail(path)!, fallbackSize: 160 }),
+        0
+      )
+    ).toBeLessThanOrEqual(32 * 1024 * 1024);
+    evictThumbnailsExcept(new Set(), 0, new Set(), gridOwner);
+    expect(getCachedThumbnail(paths[483])).toBeDefined();
+    expect(getCachedThumbnail(paths[0])).toBeUndefined();
+    evictThumbnailsExcept(new Set(), undefined, new Set(), stripOwner);
+    expect(getCachedThumbnail(paths[483])).toBeUndefined();
+    clearThumbnailCacheForTests();
+  });
+
+  it('promotes queued overscan into a free foreground slot without adding a consumer', async () => {
+    const {
+      clearThumbnailCacheForTests,
+      evictThumbnailsExcept,
+      loadThumbnail,
+      preloadThumbnails,
+      getCachedThumbnail,
+    } = await loadThumbnailCacheModule();
+    const { imageWorkScheduler } = await import('./imageWorkScheduler');
+    clearThumbnailCacheForTests();
+    imageWorkScheduler.configure({
+      maxConcurrent: 3,
+      maxVisibleConcurrent: 1,
+      maxForegroundConcurrent: 1,
+    });
+    const blocker = 'C:/images/blocker.jpg';
+    const target = 'C:/images/target.jpg';
+    const speculativeOwner = Symbol('overscan');
+    const visibleOwner = Symbol('visible');
+    const work = new Map<
+      string,
+      ReturnType<typeof createDeferred<{ file_path: string; cache_key: string }>>
+    >();
+    const signals = new Map<string, AbortSignal>();
+    getThumbnailMock.mockImplementation((path, _size, _modified, context) => {
+      const deferred = createDeferred<{ file_path: string; cache_key: string }>();
+      work.set(path, deferred);
+      signals.set(path, context!.signal!);
+      return deferred.promise;
+    });
+    evictThumbnailsExcept(
+      new Set([blocker, target]),
+      undefined,
+      new Set([blocker]),
+      speculativeOwner
+    );
+    const blocked = loadThumbnail(blocker).catch(() => undefined);
+    let speculativeActive = true;
+    const speculativeLoaded = vi.fn();
+    const visibleLoaded = vi.fn();
+    preloadThumbnails([target], {
+      onLoaded: speculativeLoaded,
+      isActive: () => speculativeActive,
+      priority: 'visible-thumbnail',
+    });
+    expect(getThumbnailMock).toHaveBeenCalledTimes(1);
+    expect(imageWorkScheduler.getSnapshot().queueDepth).toBe(1);
+    evictThumbnailsExcept(new Set([target]), undefined, new Set([target]), visibleOwner);
+    preloadThumbnails([target], { onLoaded: visibleLoaded, priority: 'foreground-thumbnail' });
+    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
+    expect(imageWorkScheduler.getSnapshot().queueDepth).toBe(0);
+    expect(signals.get(target)?.aborted).toBe(false);
+    speculativeActive = false;
+    evictThumbnailsExcept(new Set(), undefined, new Set(), speculativeOwner);
+    expect(signals.get(target)?.aborted).toBe(false);
+    work.get(target)!.resolve({ file_path: target, cache_key: 'target' });
+    work.get(blocker)!.resolve({ file_path: blocker, cache_key: 'blocker' });
+    await blocked;
+    await vi.waitFor(() => expect(getCachedThumbnail(target)).toBeDefined());
+    expect(visibleLoaded).toHaveBeenCalledTimes(1);
+    expect(speculativeLoaded).not.toHaveBeenCalled();
+    expect(getThumbnailMock.mock.calls.filter(([path]) => path === target)).toHaveLength(1);
+    expect(imageWorkScheduler.getSnapshot()).toMatchObject({ queueDepth: 0, inFlight: 0 });
+    clearThumbnailCacheForTests();
+  });
 });

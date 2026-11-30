@@ -28,13 +28,13 @@ function useAvailableUpdate(
     async function refreshAvailableUpdate() {
       try {
         const update = await checkUpdateChannel(updateChannel);
-        if (isCancelled) {
-          return;
-        }
-        if (update) {
-          setUpdateInfo({ version: update.version, body: update.body, channel: updateChannel });
-        } else {
-          setUpdateInfo(null);
+        try {
+          if (isCancelled) return;
+          setUpdateInfo(
+            update ? { version: update.version, body: update.body, channel: updateChannel } : null
+          );
+        } finally {
+          await update?.close();
         }
       } catch (err) {
         console.error('Failed to check for updates:', err);
@@ -67,20 +67,23 @@ async function downloadAndInstallChannelUpdate(
   let downloaded = 0;
   let contentLength = 0;
 
-  await update.downloadAndInstall((event) => {
-    switch (event.event) {
-      case 'Started':
-        contentLength = event.data.contentLength || 0;
-        break;
-      case 'Progress':
-        downloaded += event.data.chunkLength;
-        if (contentLength > 0) {
-          onProgress(Math.round((downloaded / contentLength) * 100));
-        }
-        break;
-    }
-  });
-
+  try {
+    await update.downloadAndInstall((event) => {
+      switch (event.event) {
+        case 'Started':
+          contentLength = event.data.contentLength || 0;
+          break;
+        case 'Progress':
+          downloaded += event.data.chunkLength;
+          if (contentLength > 0) {
+            onProgress(Math.round((downloaded / contentLength) * 100));
+          }
+          break;
+      }
+    });
+  } finally {
+    await update.close();
+  }
   await relaunch();
   return true;
 }

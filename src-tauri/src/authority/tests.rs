@@ -22,6 +22,103 @@ fn operation(state: &Authority, snapshot: &Snapshot, write: bool) -> Operation {
 }
 
 #[test]
+fn active_snapshot_orders_natural_names_and_filters_unsupported_entries() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo10.jpg");
+    image(root.path(), "photo2.jpg");
+    image(root.path(), "notes.txt");
+    fs::create_dir(root.path().join("directory.jpg")).unwrap();
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+    let expected = vec!["photo2.jpg", "photo10.jpg"];
+    assert_eq!(
+        opened.images.iter().map(|row| row.image.file_name.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+    let refreshed = state.snapshot("main", &opened.session_id, true).unwrap();
+    assert_eq!(
+        refreshed.images.iter().map(|row| row.image.file_name.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn delayed_refresh_discovery_allows_selected_photo_work_and_latest_ticket_wins() {
+    let root = tempdir().unwrap();
+    image(root.path(), "selected.jpg");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+    let op = operation(&state, &first, false);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let background = state.clone();
+    let session_id = first.session_id.clone();
+    let worker = std::thread::spawn(move || {
+        let mut candidate = background.begin_refresh("main", &session_id).unwrap();
+        started_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+        scan(&mut candidate, None).unwrap();
+        background.commit_refresh("main", candidate)
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // This uses the real per-use read lease while discovery is paused.
+    op.run(|| Ok(fs::read(&op.paths()?[0]).unwrap())).unwrap();
+    image(root.path(), "sibling.jpg");
+    let latest = state.snapshot("main", &first.session_id, true).unwrap();
+    assert_eq!(latest.images.len(), 2);
+    assert!(latest.images.iter().any(|row| row.image_id == first.images[0].image_id));
+    resume_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap_err(), "AUTHORITY_OPEN_SUPERSEDED");
+}
+
+#[test]
+fn refresh_commit_rejects_close_expiry_new_open_and_unavailable_root() {
+    for scenario in ["close", "expiry", "open", "root"] {
+        let root = tempdir().unwrap();
+        let photo = image(root.path(), "selected.jpg");
+        let state = Authority::default();
+        let first = open(&state, root.path());
+        let mut candidate = state.begin_refresh("main", &first.session_id).unwrap();
+        scan(&mut candidate, None).unwrap();
+        match scenario {
+            "close" => state.close("main", &first.session_id).unwrap(),
+            "expiry" => state.lock().unwrap().session.as_mut().unwrap().lifetime = Duration::ZERO,
+            "open" => {
+                state.begin_open("main").unwrap();
+            }
+            "root" => {
+                fs::remove_file(photo).unwrap();
+                fs::remove_dir(root.path()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(state.commit_refresh("main", candidate).is_err(), "{scenario}");
+    }
+}
+
+#[test]
+fn snapshot_wire_carries_session_identity_only_once() {
+    let root = tempdir().unwrap();
+    image(root.path(), "selected.jpg");
+    let snapshot = open(&Authority::default(), root.path());
+    let wire = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(wire["sessionId"], snapshot.session_id);
+    assert!(wire["images"][0].get("session_id").is_none());
+    assert!(wire["images"][0].get("image_id").is_some());
+    assert!(wire.get("index_revision").is_none());
+}
+
+#[test]
+fn canceled_native_open_does_not_permanently_disable_active_session_refresh() {
+    let root = tempdir().unwrap();
+    image(root.path(), "selected.jpg");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+    state.begin_open("main").unwrap(); // Native picker canceled before open_at.
+    assert!(state.snapshot("main", &first.session_id, true).is_ok());
+}
+
+#[test]
 fn live_scan_avoids_per_entry_canonicalization_but_cached_candidates_are_verified() {
     let root = tempdir().unwrap();
     let candidates: Vec<_> =

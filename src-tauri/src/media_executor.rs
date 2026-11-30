@@ -427,8 +427,16 @@ pub fn schedule_maintenance(key: String, work: impl FnOnce() + Send + 'static) -
     let Some(executor) = GLOBAL.get() else {
         return false;
     };
-    executor
-        .enqueue(
+    executor.schedule_maintenance(key, work)
+}
+
+impl MediaExecutor {
+    pub(crate) fn schedule_maintenance(
+        &self,
+        key: String,
+        work: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        self.enqueue(
             MediaRequest::internal(Priority::BackgroundPreload),
             Some(format!("maintenance:{key}")),
             Box::new(move || {
@@ -438,6 +446,7 @@ pub fn schedule_maintenance(key: String, work: impl FnOnce() + Send + 'static) -
             }),
         )
         .is_ok()
+    }
 }
 
 #[tauri::command]

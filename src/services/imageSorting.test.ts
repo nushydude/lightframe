@@ -104,3 +104,46 @@ describe('sortImages', () => {
     }
   });
 });
+
+it('reuses an ordered catalog and parses each timestamp once per sort', () => {
+  let reads = 0;
+  const ordered = Array.from({ length: 100 }, (_, index) => ({
+    ...images[0],
+    path: String(index),
+    file_name: String(index),
+    get modified_at() {
+      reads += 1;
+      return String(index);
+    },
+  }));
+  expect(sortImages(ordered, 'date', 'ascending')).toBe(ordered);
+  expect(reads).toBe(100);
+});
+
+it('preserves random refresh insertion policy for seeded draws', () => {
+  const catalog = Array.from({ length: 80 }, (_, index) => ({ ...images[0], path: String(index) }));
+  const previous = ['11', '7', '1', 'removed'];
+  const generator = () => {
+    let seed = 137;
+    return () => {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
+    };
+  };
+  const random = generator();
+  const added = shuffleImages(
+    catalog.filter((image) => !previous.includes(image.path)),
+    random
+  );
+  const expected = previous
+    .map((path) => catalog.find((image) => image.path === path))
+    .filter(Boolean);
+  for (const image of added)
+    expected.splice(Math.floor(random() * (expected.length + 1)), 0, image);
+  const spy = vi.spyOn(Math, 'random').mockImplementation(generator());
+  try {
+    expect(sortImages(catalog, 'random', 'ascending', previous)).toEqual(expected);
+  } finally {
+    spy.mockRestore();
+  }
+});

@@ -75,6 +75,15 @@ fn combine_preview_candidates<T>(
     select_newest_update(current_version, candidates)
 }
 
+async fn check_preview_feeds<T>(
+    current_version: &str,
+    stable: impl std::future::Future<Output = Result<Option<(String, T)>, String>>,
+    preview: impl std::future::Future<Output = Result<Option<(String, T)>, String>>,
+) -> Result<Option<T>, String> {
+    let (stable, preview) = tokio::join!(stable, preview);
+    combine_preview_candidates(current_version, stable, preview)
+}
+
 #[tauri::command]
 pub async fn check_update_channel<R: Runtime>(
     webview: Webview<R>,
@@ -96,29 +105,33 @@ pub async fn check_update_channel<R: Runtime>(
             let preview_endpoint = Url::parse(PREVIEW_UPDATE_ENDPOINT)
                 .map_err(|error| format!("Invalid preview update endpoint: {error}"))?;
 
-            let stable_result = match webview.updater_builder().build() {
-                Ok(updater) => updater
-                    .check()
-                    .await
-                    .map(|update| update.map(|update| (update.version.clone(), update)))
-                    .map_err(|error| format!("{error}")),
-                Err(error) => Err(format!("{error}")),
+            let stable_check = async {
+                match webview.updater_builder().build() {
+                    Ok(updater) => updater
+                        .check()
+                        .await
+                        .map(|update| update.map(|update| (update.version.clone(), update)))
+                        .map_err(|error| format!("{error}")),
+                    Err(error) => Err(format!("{error}")),
+                }
             };
-            let preview_result = match webview
-                .updater_builder()
-                .endpoints(vec![preview_endpoint])
-                .map_err(|error| format!("{error}"))
-                .and_then(|builder| builder.build().map_err(|error| format!("{error}")))
-            {
-                Ok(updater) => updater
-                    .check()
-                    .await
-                    .map(|update| update.map(|update| (update.version.clone(), update)))
-                    .map_err(|error| format!("{error}")),
-                Err(error) => Err(error),
+            let preview_check = async {
+                match webview
+                    .updater_builder()
+                    .endpoints(vec![preview_endpoint])
+                    .map_err(|error| format!("{error}"))
+                    .and_then(|builder| builder.build().map_err(|error| format!("{error}")))
+                {
+                    Ok(updater) => updater
+                        .check()
+                        .await
+                        .map(|update| update.map(|update| (update.version.clone(), update)))
+                        .map_err(|error| format!("{error}")),
+                    Err(error) => Err(error),
+                }
             };
 
-            combine_preview_candidates(&current_version, stable_result, preview_result)?
+            check_preview_feeds(&current_version, stable_check, preview_check).await?
         }
     };
 
@@ -137,10 +150,34 @@ pub async fn check_update_channel<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::combine_preview_candidates;
+    use super::{check_preview_feeds, combine_preview_candidates};
 
     fn candidate(version: &str, source: &str) -> Option<(String, String)> {
         Some((version.to_string(), source.to_string()))
+    }
+
+    #[tokio::test]
+    async fn preview_checks_both_feeds_before_waiting_for_either_response() {
+        let (stable_started, wait_stable) = tokio::sync::oneshot::channel();
+        let (preview_started, wait_preview) = tokio::sync::oneshot::channel();
+        let stable = async {
+            stable_started.send(()).unwrap();
+            wait_preview.await.unwrap();
+            Ok(candidate("8.4.0", "stable"))
+        };
+        let preview = async {
+            preview_started.send(()).unwrap();
+            wait_stable.await.unwrap();
+            Ok(candidate("8.5.0-beta.1", "preview"))
+        };
+        let selected = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            check_preview_feeds("8.0.0", stable, preview),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.as_deref(), Some("preview"));
     }
 
     #[test]
