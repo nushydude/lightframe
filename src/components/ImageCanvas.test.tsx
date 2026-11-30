@@ -1404,4 +1404,206 @@ describe('ImageCanvas', () => {
     warnSpy.mockRestore();
     rectSpy.mockRestore();
   });
+
+  it('shows a bounded preview while basic metadata is unresolved without authorizing full decode', async () => {
+    let finish!: (value: ImageMetadata) => void;
+    getImageMetadataMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    seedCurrentImage();
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('img')?.getAttribute('src')).toContain('preview.jpg');
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    await act(async () => {
+      finish({ width: 1200, height: 900, file_size_bytes: 1, format: 'JPEG' });
+      await Promise.resolve();
+    });
+  });
+
+  it.each([
+    [
+      'oversized',
+      { width: 30000, height: 20000, file_size_bytes: 1, format: 'TIFF', browser_renderable: true },
+    ],
+    [
+      'native-only',
+      { width: 1200, height: 900, file_size_bytes: 1, format: 'HEIC', browser_renderable: false },
+    ],
+    [
+      'safe browser',
+      { width: 4000, height: 3000, file_size_bytes: 1, format: 'JPEG', browser_renderable: true },
+    ],
+  ] as const)('gates a preview DOM failure on fresh %s metadata', async (_label, freshMetadata) => {
+    let finish!: (value: ImageMetadata) => void;
+    getImageMetadataMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    seedCurrentImage();
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const preview = container.querySelector('img')!;
+    fireEvent.error(preview);
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    await act(async () => {
+      finish(freshMetadata);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(requestFullAssetMock).toHaveBeenCalledTimes(freshMetadata.format === 'JPEG' ? 1 : 0);
+  });
+
+  it('revalidates a revisited path and does not authorize adjacent full decode from old dimensions', async () => {
+    const other = { ...currentImage, path: 'C:/images/other.jpg', file_name: 'other.jpg' };
+    useViewerStore.setState({
+      currentImagePath: currentImage.path,
+      currentIndex: 0,
+      images: [currentImage, other],
+    });
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const oldPreview = container.querySelector('img')!;
+    await act(async () => {
+      useViewerStore.getState().setCurrentIndex(1);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
+    });
+    expect(preloadFullAssetMock).not.toHaveBeenCalled();
+    requestFullAssetMock.mockClear();
+    getImageMetadataMock.mockResolvedValueOnce({
+      width: 30000,
+      height: 20000,
+      file_size_bytes: 1,
+      format: 'TIFF',
+      browser_renderable: false,
+    });
+    await act(async () => {
+      useViewerStore.getState().setCurrentIndex(0);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getImageMetadataMock).toHaveBeenCalledTimes(3);
+    fireEvent.error(oldPreview);
+    const newPreview = container.querySelector('img')!;
+    fireEvent.error(newPreview);
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+  });
+
+  it('recovers a failed DOM preview at 25 percent zoom after safe tile-candidate metadata resolves', async () => {
+    zoomPanState.zoomLevel = 0.25;
+    let finish!: (value: ImageMetadata) => void;
+    getImageMetadataMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    seedCurrentImage();
+    useViewerStore.setState({ zoomMode: 'custom', zoomLevel: 0.25 });
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const preview = container.querySelector('img')!;
+    fireEvent.error(preview);
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    await act(async () => {
+      finish({
+        width: 9000,
+        height: 6000,
+        file_size_bytes: 1,
+        format: 'JPEG',
+        browser_renderable: true,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getImageTileMock).not.toHaveBeenCalled();
+    expect(requestFullAssetMock).toHaveBeenCalledTimes(1);
+    expect(useViewerStore.getState().errorMessage).toBeNull();
+  });
+
+  it('keeps ordinary source deferral while a low-zoom tile-candidate preview works', async () => {
+    zoomPanState.zoomLevel = 0.25;
+    getImageMetadataMock.mockResolvedValueOnce({
+      width: 9000,
+      height: 6000,
+      file_size_bytes: 1,
+      format: 'JPEG',
+      browser_renderable: true,
+    });
+    seedCurrentImage();
+    useViewerStore.setState({ zoomMode: 'custom', zoomLevel: 0.25 });
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    fireEvent.load(container.querySelector('img')!);
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+    });
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    expect(getImageTileMock).not.toHaveBeenCalled();
+  });
+
+  it('lets active tiles recover a failed preview without reporting a source-size error', async () => {
+    const rectSpy = stubCanvasRect();
+    zoomPanState.zoomLevel = 1.5;
+    let finish!: (value: ImageMetadata) => void;
+    getImageMetadataMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    seedCurrentImage();
+    useViewerStore.setState({ zoomMode: 'custom', zoomLevel: 1.5 });
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    fireEvent.error(container.querySelector('img')!);
+    await act(async () => {
+      finish({
+        width: 20000,
+        height: 12000,
+        file_size_bytes: 1,
+        format: 'JPEG',
+        browser_renderable: true,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('.tiled-image-renderer')).not.toBeNull();
+    expect(getImageTileMock).toHaveBeenCalled();
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    expect(useViewerStore.getState().errorMessage).toBeNull();
+    rectSpy.mockRestore();
+  });
 });

@@ -6,9 +6,9 @@ import { useSettingsStore } from '../state/settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
 
 const { getPreviewAssetMock } = vi.hoisted(() => ({
-  getPreviewAssetMock: vi.fn(
-    async (path: string) => `asset://localhost/cache/${encodeURIComponent(path)}.jpg`
-  ),
+  getPreviewAssetMock: vi.fn<
+    (path: string, maxDimension?: number, options?: { signal?: AbortSignal }) => Promise<string>
+  >(async (path) => `asset://localhost/cache/${encodeURIComponent(path)}.jpg`),
 }));
 
 vi.mock('../services/imageAssetCache', () => ({
@@ -216,5 +216,28 @@ describe('CompareView', () => {
     });
     expect(useViewerStore.getState().zoomMode).toBe('fit');
     expect(screen.getByText('c.jpg')).toBeInTheDocument();
+  });
+
+  it('aborts only the changed pane consumer and aborts both on unmount', async () => {
+    const images = ['a', 'b', 'c'].map((name) => ({
+      path: name + '.jpg',
+      file_name: name + '.jpg',
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+    const { unmount } = render(<CompareView />);
+    await waitFor(() => expect(getPreviewAssetMock).toHaveBeenCalledTimes(2));
+    const primary = getPreviewAssetMock.mock.calls[0][2]!.signal!;
+    const candidate = getPreviewAssetMock.mock.calls[1][2]!.signal!;
+    act(() => useViewerStore.setState({ compareSecondaryIndex: 2 }));
+    expect(candidate.aborted).toBe(true);
+    expect(primary.aborted).toBe(false);
+    const nextCandidate = getPreviewAssetMock.mock.calls[2][2]!.signal!;
+    unmount();
+    expect(primary.aborted).toBe(true);
+    expect(nextCandidate.aborted).toBe(true);
   });
 });

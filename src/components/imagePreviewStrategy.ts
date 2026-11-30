@@ -66,14 +66,3 @@ export function shouldLoadFullResolutionImmediately(
 
   return !isLikelyLargeImage(metadata, maxDimension);
 }
-
-export function shouldPreloadAdjacentFullResolution(
-  metadata: ImageMetadata | null,
-  maxDimension = PREVIEW_MAX_DIMENSION
-): boolean {
-  if (!metadata) {
-    return false;
-  }
-
-  return !isLikelyLargeImage(metadata, maxDimension);
-}

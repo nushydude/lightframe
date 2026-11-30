@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildContactSheetResultIndex,
+  createContactSheetSearch,
   normalizeContactSheetPath,
   normalizeContactSheetQuery,
   searchContactSheetImages,
@@ -54,4 +55,95 @@ describe('searchContactSheetImages', () => {
     expect(index.get('c:/photos/sunset.jpg')).toBe(1);
     expect(index.size).toBe(2);
   });
+});
+
+it('does no filename work for empty search and allocates results only for matching rows', () => {
+  let reads = 0;
+  const catalog = [
+    {
+      ...images[0],
+      get file_name() {
+        reads += 1;
+        return 'Photo.JPG';
+      },
+    },
+    { ...images[1] },
+  ];
+  const all = searchContactSheetImages(catalog, '');
+  expect(reads).toBe(0);
+  expect(all.map(({ image }) => image)).toEqual(catalog);
+  expect(searchContactSheetImages(catalog, 'jpg')).toEqual([{ image: catalog[0], sourceIndex: 0 }]);
+  expect(searchContactSheetImages(catalog, 'photo')).toEqual([
+    { image: catalog[0], sourceIndex: 0 },
+  ]);
+  expect(reads).toBe(2);
+});
+
+it('keeps the first duplicate path in the result index', () => {
+  const catalog = [{ ...images[0] }, { ...images[1], path: images[0].path }];
+  expect(
+    buildContactSheetResultIndex(searchContactSheetImages(catalog, '')).get(images[0].path)
+  ).toBe(0);
+});
+
+it('visits only prior matches on strict prefix extension and rescans on other edits', () => {
+  const visited: string[] = [];
+  const catalog = ['Map.JPG', 'Mars.JPG', 'Forest.PNG', 'Notes.TXT'].map((name, index) => ({
+    ...images[0],
+    path: String(index),
+    get file_name() {
+      visited.push(name);
+      return name;
+    },
+  }));
+  const search = createContactSheetSearch(catalog);
+  const first = search('  MA  ');
+  expect(visited).toEqual(['Map.JPG', 'Mars.JPG', 'Forest.PNG', 'Notes.TXT']);
+  expect(first.map(({ sourceIndex }) => sourceIndex)).toEqual([0, 1]);
+  visited.length = 0;
+  const narrowed = search('map');
+  expect(visited).toEqual(['Map.JPG', 'Mars.JPG']);
+  expect(narrowed).toEqual([{ image: catalog[0], sourceIndex: 0 }]);
+  visited.length = 0;
+  expect(search(' MAP ')).toBe(narrowed);
+  expect(visited).toEqual([]);
+  search('ma');
+  expect(visited).toHaveLength(4);
+  visited.length = 0;
+  search('forest');
+  expect(visited).toHaveLength(4);
+  visited.length = 0;
+  search('');
+  expect(visited).toEqual([]);
+  search('notes');
+  expect(visited).toHaveLength(4);
+});
+
+it('starts a fresh search observation for each immutable catalog', () => {
+  let oldVisits = 0;
+  let newVisits = 0;
+  const oldCatalog = [
+    {
+      ...images[0],
+      get file_name() {
+        oldVisits += 1;
+        return 'map.jpg';
+      },
+    },
+  ];
+  const newCatalog = [
+    {
+      ...images[1],
+      get file_name() {
+        newVisits += 1;
+        return 'mars.jpg';
+      },
+    },
+  ];
+  const previous = createContactSheetSearch(oldCatalog);
+  expect(previous('map')).toHaveLength(1);
+  const next = createContactSheetSearch(newCatalog);
+  expect(next('mars')).toEqual([{ image: newCatalog[0], sourceIndex: 0 }]);
+  expect(oldVisits).toBe(1);
+  expect(newVisits).toBe(1);
 });

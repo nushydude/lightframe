@@ -85,11 +85,12 @@ pub struct SessionImage {
     #[serde(flatten)]
     pub image: ImageFile,
     pub image_id: String,
-    pub session_id: String,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub(crate) index_revision: (u64, u64),
     pub session_id: String,
     pub folder_path: String,
     pub images: Vec<SessionImage>,
@@ -106,6 +107,9 @@ struct Session {
     complete: bool,
     lifetime: Duration,
     open_generation: u64,
+    refresh_generation: u64,
+    refresh_ticket: u64,
+    prior_image_ids: Option<HashMap<PathBuf, String>>,
 }
 struct ImageRecord {
     path: PathBuf,
@@ -227,7 +231,6 @@ impl Authority {
         generation: u64,
     ) -> Result<Snapshot, String> {
         main_only(window)?;
-        let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
         if self.open_generation.load(Ordering::SeqCst) != generation {
             return Err(error("OPEN_SUPERSEDED"));
         }
@@ -251,6 +254,9 @@ impl Authority {
             complete: false,
             lifetime: LIFETIME,
             open_generation: generation,
+            refresh_generation: generation,
+            refresh_ticket: 0,
+            prior_image_ids: None,
         };
         let selected_image = if folder { None } else { Some(selected.as_path()) };
         let snapshot = if let Some(mut candidates) = candidates {
@@ -262,6 +268,8 @@ impl Authority {
         } else {
             scan(&mut session, selected_image)?
         };
+        let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+        validate_root(&session.root)?;
         let mut registry = self.lock()?;
         if self.open_generation.load(Ordering::SeqCst) != generation {
             return Err(error("OPEN_SUPERSEDED"));
@@ -278,17 +286,61 @@ impl Authority {
         session_id: &str,
         refresh: bool,
     ) -> Result<Snapshot, String> {
-        if refresh {
-            main_only(window)?;
+        if !refresh {
+            let mut result = {
+                let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+                let mut registry = self.lock()?;
+                collect_snapshot(active(&mut registry, window, session_id, false)?)
+            };
+            sort_snapshot(&mut result);
+            return Ok(result);
         }
+        main_only(window)?;
+        let mut candidate = self.begin_refresh(window, session_id)?;
+        let result = scan(&mut candidate, None)?;
+        self.commit_refresh(window, candidate)?;
+        Ok(result)
+    }
+    fn begin_refresh(&self, window: &str, session_id: &str) -> Result<Session, String> {
+        let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let mut registry = self.lock()?;
+        let session = active(&mut registry, window, session_id, true)?;
+        session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
+        session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
+        Ok(Session {
+            id: session.id.clone(),
+            root: session.root.clone(),
+            images: HashMap::new(),
+            created: session.created,
+            used: session.used,
+            selected: session.selected.clone(),
+            complete: session.complete,
+            lifetime: session.lifetime,
+            open_generation: session.open_generation,
+            refresh_generation: session.refresh_generation,
+            refresh_ticket: session.refresh_ticket,
+            prior_image_ids: Some(
+                session
+                    .images
+                    .iter()
+                    .map(|(id, record)| (path_key(&record.path), id.clone()))
+                    .collect(),
+            ),
+        })
+    }
+    fn commit_refresh(&self, window: &str, candidate: Session) -> Result<(), String> {
         let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
         let mut registry = self.lock()?;
-        let session = active(&mut registry, window, session_id, false)?;
-        if refresh {
-            scan(session, None)
-        } else {
-            snapshot(session)
+        let session = active(&mut registry, window, &candidate.id, true)?;
+        if session.refresh_ticket != candidate.refresh_ticket
+            || self.open_generation.load(Ordering::SeqCst) != candidate.refresh_generation
+        {
+            return Err(error("OPEN_SUPERSEDED"));
         }
+        session.images = candidate.images;
+        session.selected = candidate.selected;
+        session.complete = candidate.complete;
+        Ok(())
     }
     pub fn close(&self, window: &str, session_id: &str) -> Result<(), String> {
         self.close_with_policy(window, session_id, false)
@@ -718,8 +770,9 @@ fn populate_verified(
     candidates: Vec<(PathBuf, ImageFile)>,
     selected: Option<&Path>,
 ) {
-    let previous: HashMap<PathBuf, String> =
-        session.images.iter().map(|(id, record)| (path_key(&record.path), id.clone())).collect();
+    let previous = session.prior_image_ids.take().unwrap_or_else(|| {
+        session.images.iter().map(|(id, record)| (path_key(&record.path), id.clone())).collect()
+    });
     let mut images = HashMap::new();
     let mut seen = HashMap::new();
     let selected_key = selected.map(path_key);
@@ -738,21 +791,28 @@ fn populate_verified(
     }
 }
 fn snapshot(session: &Session) -> Result<Snapshot, String> {
-    let mut images: Vec<_> = session
+    let mut result = collect_snapshot(session);
+    sort_snapshot(&mut result);
+    Ok(result)
+}
+fn sort_snapshot(snapshot: &mut Snapshot) {
+    snapshot.images.sort_by(|a, b| natord::compare(&a.image.file_name, &b.image.file_name));
+}
+fn collect_snapshot(session: &Session) -> Snapshot {
+    let images: Vec<_> = session
         .images
         .iter()
         .map(|(id, record)| SessionImage {
             image: record.source_metadata.clone(),
             image_id: id.clone(),
-            session_id: session.id.clone(),
         })
         .collect();
-    images.sort_by(|a, b| natord::compare(&a.image.file_name, &b.image.file_name));
-    Ok(Snapshot {
+    Snapshot {
+        index_revision: (session.open_generation, session.refresh_ticket),
         session_id: session.id.clone(),
         folder_path: session.root.to_string_lossy().into_owned(),
         images,
         selected_image_id: session.selected.clone(),
         needs_refresh: !session.complete,
-    })
+    }
 }

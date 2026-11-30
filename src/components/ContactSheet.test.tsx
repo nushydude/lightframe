@@ -1178,7 +1178,7 @@ describe('ContactSheet', () => {
     }
   });
 
-  it('waits for an idle viewport before starting thumbnail work for the latest window', () => {
+  it('admits visible misses immediately and leaves overscan idle-gated', () => {
     vi.useFakeTimers();
     const images = createContactSheetImages(80);
     useViewerStore.setState({ currentIndex: 0, images });
@@ -1211,18 +1211,25 @@ describe('ContactSheet', () => {
       act(() => {
         animationFrames.flushNextFrame();
       });
-      expect(preloadThumbnailsMock).not.toHaveBeenCalled();
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(1);
 
       act(() => {
         vi.advanceTimersByTime(99);
       });
-      expect(preloadThumbnailsMock).not.toHaveBeenCalled();
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(1);
       act(() => {
         vi.advanceTimersByTime(1);
       });
 
-      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(1);
-      const requests = preloadThumbnailsMock.mock.calls[0]?.[0] as Array<{ path: string }>;
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(2);
+      const requests = preloadThumbnailsMock.mock.calls[1]?.[0] as Array<{ path: string }>;
+      const immediate = preloadThumbnailsMock.mock.calls[0]?.[0] as Array<{ path: string }>;
+      expect(immediate.map(({ path }) => path)).toContain('C:/images/9.jpg');
+      expect(preloadThumbnailsMock.mock.calls[0]?.[1]?.priority).toBe('foreground-thumbnail');
+      expect(preloadThumbnailsMock.mock.calls[1]?.[1]?.priority).toBe('visible-thumbnail');
+      expect(requests.some(({ path }) => immediate.some((request) => request.path === path))).toBe(
+        false
+      );
       expect(requests.length).toBeGreaterThan(0);
       expect(requests[0]?.path).toBe('C:/images/6.jpg');
       expect(requests.some((request) => request.path === 'C:/images/0.jpg')).toBe(false);
@@ -1820,5 +1827,36 @@ describe('ContactSheet', () => {
     await waitFor(() => {
       expect(copySelectedMenu).not.toHaveAttribute('open');
     });
+  });
+
+  it('restarts filename search when a new immutable catalog replaces the mounted listing', () => {
+    const first = createContactSheetImages(2).map((image, index) => ({
+      ...image,
+      file_name: index === 0 ? 'map.jpg' : 'forest.jpg',
+    }));
+    useViewerStore.setState({ currentIndex: 0, images: first });
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+    const input = screen.getByRole('searchbox', { name: 'Search filenames' });
+    fireEvent.change(input, { target: { value: 'ma' } });
+    fireEvent.change(input, { target: { value: 'map' } });
+    expect(screen.getByRole('gridcell', { name: 'map.jpg' })).toBeInTheDocument();
+    const next = first.map((image, index) => ({
+      ...image,
+      file_name: index === 0 ? 'forest.jpg' : 'new-map.jpg',
+    }));
+    act(() => useViewerStore.setState({ images: next }));
+    expect(screen.queryByRole('gridcell', { name: 'map.jpg' })).not.toBeInTheDocument();
+    expect(screen.getByRole('gridcell', { name: 'new-map.jpg' })).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: 'f' } });
+    expect(screen.getByRole('gridcell', { name: 'forest.jpg' })).toBeInTheDocument();
   });
 });

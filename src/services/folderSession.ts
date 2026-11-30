@@ -16,6 +16,7 @@ export interface ResourceGrant {
   grantId: string;
   path: string;
 }
+let sessionRevision = 0;
 const sessions = new Map<string, FolderSessionSnapshot>();
 const imagesByPath = new Map<string, ImageReference>();
 const ambiguousPaths = new Set<string>();
@@ -52,6 +53,7 @@ export function registerSession(snapshot: FolderSessionSnapshot): FolderSessionS
   ambiguousPaths.clear();
   persistedWindowsAliases.clear();
   sessions.set(snapshot.sessionId, snapshot);
+  sessionRevision += 1;
   for (const image of snapshot.images) {
     if (!image.image_id || ambiguousPaths.has(image.path)) continue;
     const existing = imagesByPath.get(image.path);
@@ -71,6 +73,12 @@ export function registerSession(snapshot: FolderSessionSnapshot): FolderSessionS
     }
   }
   return snapshot;
+}
+export function imageMetadataIdentity(path: string): string | undefined {
+  const reference = imagesByPath.get(path);
+  return reference && !ambiguousPaths.has(path)
+    ? JSON.stringify([reference.sessionId, reference.imageId, sessionRevision])
+    : undefined;
 }
 export function imageReference(path: string): ImageReference {
   const reference = imagesByPath.get(path);

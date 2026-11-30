@@ -1,5 +1,6 @@
 use crate::generated_cache_maintenance::{
-    ensure_cache_root, record_cache_write, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES,
+    ensure_cache_root, invalidate_cache_accounting, record_cache_write, RetainedCache,
+    MAX_CACHE_BYTES, MAX_CACHE_ENTRIES,
 };
 use crate::image_resource_policy::{self, OperationClass};
 use crate::native_codecs;
@@ -627,19 +628,6 @@ fn source_lease_if_present(
         .map_err(|error| policy_error(operation, error))
 }
 
-fn validate_generated_source(file_path: &Path, operation: OperationClass) -> Result<(), String> {
-    if let Err(error) = image_resource_policy::validate_file_size(file_path, operation) {
-        // Missing files and inaccessible paths must continue through the established generator
-        // error path so callers retain the existing diagnostic and no placeholder masks I/O.
-        if error == image_resource_policy::ResourcePolicyError::FileMetadataUnavailable {
-            return Ok(());
-        }
-        return Err(policy_error(operation, error));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 pub fn get_or_create_thumbnail(
     file_path: &Path,
@@ -657,7 +645,6 @@ pub(crate) fn get_or_create_thumbnail_with_generation(
     generation: CacheGeneration,
 ) -> Result<GeneratedImageAsset, String> {
     let generation = generation.with_source(file_path, metadata)?;
-    validate_generated_source(file_path, OperationClass::Thumbnail)?;
     let _source_lease = source_lease_if_present(file_path, OperationClass::Thumbnail)?;
     let cache_key = build_cache_key(file_path, metadata);
     let cache_hash = hash_cache_key(&cache_key);
@@ -751,7 +738,6 @@ pub(crate) fn get_or_create_preview_with_generation(
     let generation = generation.with_source(file_path, metadata)?;
     image_resource_policy::validate_requested_dimension(max_dimension, OperationClass::Preview)
         .map_err(|error| policy_error(OperationClass::Preview, error))?;
-    validate_generated_source(file_path, OperationClass::Preview)?;
     let _source_lease = source_lease_if_present(file_path, OperationClass::Preview)?;
 
     let cache_key = build_preview_cache_key(file_path, metadata, max_dimension, invalidation_bust);
@@ -2052,10 +2038,19 @@ fn cached_asset_from_disk(
 ) -> Option<GeneratedImageAsset> {
     for format in formats {
         let path = cache_root.join(format!("{}.{}", cache_hash, format.extension()));
-        if path.is_file() {
+        if let Ok(metadata) = fs::metadata(&path) {
+            if !metadata.is_file() {
+                continue;
+            }
             let dimensions =
                 if *format == GeneratedImageFormat::Svg { svg_dimensions } else { None };
-            return Some(build_generated_image_asset(&path, cache_hash, *format, dimensions));
+            return Some(build_generated_image_asset_with_size(
+                &path,
+                cache_hash,
+                *format,
+                dimensions,
+                Some(metadata.len()),
+            ));
         }
     }
 
@@ -2094,13 +2089,29 @@ fn build_generated_image_asset(
     format: GeneratedImageFormat,
     dimensions: Option<(u32, u32)>,
 ) -> GeneratedImageAsset {
+    build_generated_image_asset_with_size(
+        asset_path,
+        cache_hash,
+        format,
+        dimensions,
+        fs::metadata(asset_path).ok().map(|metadata| metadata.len()),
+    )
+}
+
+fn build_generated_image_asset_with_size(
+    asset_path: &Path,
+    cache_hash: &str,
+    format: GeneratedImageFormat,
+    dimensions: Option<(u32, u32)>,
+    file_size_bytes: Option<u64>,
+) -> GeneratedImageAsset {
     let resolved_dimensions = dimensions.or_else(|| generated_asset_dimensions(asset_path, format));
     GeneratedImageAsset {
         file_path: asset_path.to_string_lossy().to_string(),
         cache_key: cache_hash.to_string(),
         width: resolved_dimensions.map(|(width, _)| width),
         height: resolved_dimensions.map(|(_, height)| height),
-        file_size_bytes: fs::metadata(asset_path).ok().map(|metadata| metadata.len()),
+        file_size_bytes,
     }
 }
 
@@ -2347,6 +2358,7 @@ fn clear_generated_cache_root(cache_root: &Path) -> Result<(), String> {
         }
         Ok(())
     })();
+    invalidate_cache_accounting(cache_root);
     state.lock().unwrap_or_else(|error| error.into_inner()).retiring = false;
     result
 }
@@ -2410,28 +2422,29 @@ fn generated_cache_scope_label(scope: GeneratedCacheClearScope) -> &'static str 
     }
 }
 
-fn cleanup_cache_best_effort(cache_root: &Path) {
+fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
     let Ok(generation) = CacheGeneration::capture(cache_root) else {
-        return;
+        return None;
     };
     if is_redirected_cache_root(cache_root) {
-        return;
+        return None;
     }
 
     let root = match fs::canonicalize(cache_root) {
         Ok(path) => path,
-        Err(_) => return,
+        Err(_) => return None,
     };
 
     let read_dir = match fs::read_dir(&root) {
         Ok(iter) => iter,
-        Err(_) => return,
+        Err(_) => return None,
     };
 
     let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
     let mut total_bytes = 0_u64;
 
-    for entry in read_dir.flatten() {
+    for entry in read_dir {
+        let entry = entry.ok()?;
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
         if !is_generated_cache_filename(&file_name) {
@@ -2441,7 +2454,7 @@ fn cleanup_cache_best_effort(cache_root: &Path) {
         let entry_path = entry.path();
         let entry_metadata = match fs::symlink_metadata(&entry_path) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(_) => return None,
         };
         if entry_metadata.file_type().is_symlink() || !entry_metadata.file_type().is_file() {
             continue;
@@ -2449,7 +2462,7 @@ fn cleanup_cache_best_effort(cache_root: &Path) {
 
         let canonical = match fs::canonicalize(&entry_path) {
             Ok(p) => p,
-            Err(_) => continue,
+            Err(_) => return None,
         };
         if !canonical.starts_with(&root) {
             continue;
@@ -2457,7 +2470,7 @@ fn cleanup_cache_best_effort(cache_root: &Path) {
 
         let metadata = match fs::metadata(&canonical) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(_) => return None,
         };
         let size = metadata.len();
         total_bytes = total_bytes.saturating_add(size);
@@ -2466,25 +2479,30 @@ fn cleanup_cache_best_effort(cache_root: &Path) {
     }
 
     if entries.len() <= MAX_CACHE_ENTRIES && total_bytes <= MAX_CACHE_BYTES {
-        return;
+        generation.checkpoint().ok()?;
+        return Some((entries.len(), total_bytes));
     }
 
     entries.sort_by_key(|(_, modified, _)| *modified);
     let mut remaining_entries = entries.len();
 
     for (path, _, size) in entries {
-        if total_bytes <= MAX_CACHE_BYTES && remaining_entries <= MAX_CACHE_ENTRIES {
+        if total_bytes <= MAX_CACHE_BYTES * 9 / 10
+            && remaining_entries <= MAX_CACHE_ENTRIES * 9 / 10
+        {
             break;
         }
         let state = generation.state.lock().unwrap_or_else(|error| error.into_inner());
         if generation.validate(&state).is_err() {
-            return;
+            return None;
         }
         if fs::remove_file(&path).is_ok() {
             total_bytes = total_bytes.saturating_sub(size);
             remaining_entries = remaining_entries.saturating_sub(1);
         }
     }
+    generation.checkpoint().ok()?;
+    Some((remaining_entries, total_bytes))
 }
 
 fn is_redirected_cache_root(cache_root: &Path) -> bool {
@@ -4137,6 +4155,20 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_accounts_retained_bytes_and_refuses_failed_scans() {
+        let dir = tempdir().unwrap();
+        assert_eq!(cleanup_cache_best_effort(&dir.path().join("missing")), None);
+        for index in 0..3 {
+            let path = dir.path().join(cache_file_name_for_index(index, "jpg"));
+            fs::File::create(path).unwrap().set_len(MAX_CACHE_BYTES / 2).unwrap();
+        }
+        // The files need no raster payload: maintenance accounts allocated file lengths.
+        let retained = cleanup_cache_best_effort(dir.path()).unwrap();
+        assert_eq!(retained, (1, MAX_CACHE_BYTES / 2));
+        assert_eq!(cleanup_cache_best_effort(dir.path()), Some(retained));
+    }
+
+    #[test]
     fn cleanup_preserves_non_cache_jpg_and_can_remove_hashed_cache_files() {
         let dir = tempdir().unwrap();
         let cache_dir = dir.path().join("thumbs");
@@ -4148,7 +4180,10 @@ mod tests {
         }
         fs::write(cache_dir.join("family-photo.jpg"), b"do-not-delete").unwrap();
 
-        cleanup_cache_best_effort(&cache_dir);
+        let retained = cleanup_cache_best_effort(&cache_dir).unwrap();
+        assert_eq!(retained.0, MAX_CACHE_ENTRIES * 9 / 10);
+        assert_eq!(retained.1, retained.0 as u64);
+        assert_eq!(cleanup_cache_best_effort(&cache_dir), Some(retained));
 
         let remaining_hashed = fs::read_dir(&cache_dir)
             .unwrap()

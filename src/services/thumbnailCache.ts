@@ -44,6 +44,9 @@ const thumbnailCache = new Map<string, ThumbnailCacheEntry>();
 const requestMetadataByPath = new Map<string, ThumbnailRequest>();
 const listenersByPath = new Map<string, Map<ThumbnailLoadedCallback, PreloadThumbnailOptions>>();
 let latestKeepPaths = new Set<string>();
+let latestVisiblePaths = new Set<string>();
+const defaultOwner = Symbol('thumbnail-cache');
+const consumerPaths = new Map<symbol, { keep: Set<string>; visible: Set<string> }>();
 
 let accessCounter = 0;
 let thumbnailCacheBudgetBytes = getPerformanceModeProfile('balanced').thumbnailCacheBudgetBytes;
@@ -191,7 +194,7 @@ function enforceCacheLimit(): void {
   }
 
   const evictable = Array.from(thumbnailCache.entries())
-    .filter(([path, entry]) => !latestKeepPaths.has(path) && !entry.inFlightPromise)
+    .filter(([path, entry]) => !latestVisiblePaths.has(path) && !entry.inFlightPromise)
     .sort((a, b) => {
       if (a[1].lastAccessedAt !== b[1].lastAccessedAt) {
         return a[1].lastAccessedAt - b[1].lastAccessedAt;
@@ -274,6 +277,7 @@ function loadThumbnailWithPriority(
   recordThumbnailCacheMiss();
   const entry = getOrCreateEntry(path, token);
   if (entry.inFlightPromise) {
+    imageWorkScheduler.promote(requestKey(path, token), priority);
     return entry.inFlightPromise;
   }
 
@@ -371,13 +375,22 @@ export function preloadThumbnails(
 
 export function evictThumbnailsExcept(
   keepPaths: Set<string>,
-  cacheBudgetBytesOverride?: number
+  cacheBudgetBytesOverride?: number,
+  visiblePaths: Set<string> = keepPaths,
+  owner: symbol = defaultOwner
 ): void {
   if (typeof cacheBudgetBytesOverride === 'number') {
     thumbnailCacheBudgetBytes = normalizeLimit(cacheBudgetBytesOverride, thumbnailCacheBudgetBytes);
   }
 
-  latestKeepPaths = new Set(keepPaths);
+  if (keepPaths.size === 0) consumerPaths.delete(owner);
+  else consumerPaths.set(owner, { keep: new Set(keepPaths), visible: new Set(visiblePaths) });
+  latestKeepPaths = new Set();
+  latestVisiblePaths = new Set();
+  for (const consumer of consumerPaths.values()) {
+    for (const path of consumer.keep) latestKeepPaths.add(path);
+    for (const path of consumer.visible) latestVisiblePaths.add(path);
+  }
   clearStaleListeners(latestKeepPaths);
   // A frontend-running request may still be queued in the native executor. Cancel
   // its consumer too; the scheduler retains physical accounting until run settles.
@@ -410,10 +423,13 @@ export function clearThumbnailCacheForTests(): void {
     releaseThumbnailCacheEntry(entry);
   }
   thumbnailCache.clear();
+  consumerPaths.clear();
   thumbnailCacheEstimatedBytes = 0;
   listenersByPath.clear();
   requestMetadataByPath.clear();
   latestKeepPaths = new Set();
+  latestVisiblePaths = new Set();
+  latestVisiblePaths = new Set();
   accessCounter = 0;
   thumbnailCacheBudgetBytes = getPerformanceModeProfile('balanced').thumbnailCacheBudgetBytes;
   syncThumbnailTelemetry();

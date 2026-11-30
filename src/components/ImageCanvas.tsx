@@ -12,12 +12,11 @@ import { useViewerStore, type ZoomMode } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import {
   getPreviewAsset,
-  preloadFullAsset,
   preloadPreviewAsset,
   requestFullAsset,
   trimImageAssetCache,
 } from '../services/imageAssetCache';
-import { IMAGE_WORK_PRIORITY, imageWorkScheduler } from '../services/imageWorkScheduler';
+import { IMAGE_WORK_PRIORITY } from '../services/imageWorkScheduler';
 import {
   recordFullResolutionReadyTelemetry,
   recordImageCodecTelemetry,
@@ -29,15 +28,13 @@ import {
   NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS,
 } from '../services/navigationCacheConfig';
 import { getPerformanceModeProfile } from '../services/performanceMode';
-import { BoundedPathMetadataCache } from '../services/pathMetadataCache';
-import { getImageMetadata } from '../services/tauriCommands';
+import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import type { ImageMetadata } from '../types/image';
 import { useZoomPan } from '../hooks/useZoomPan';
 import {
   canRequestFullResolutionSafely,
   getFullResolutionSafetyMessage,
   PREVIEW_MAX_DIMENSION,
-  shouldPreloadAdjacentFullResolution,
   shouldLoadFullResolutionImmediately,
   shouldRequestFullResolution,
 } from './imagePreviewStrategy';
@@ -61,6 +58,7 @@ type ImageCanvasProps = {
 type LoadedImageAsset = {
   path: string;
   url: string;
+  requestId: number;
 };
 
 type MetadataLoadState = {
@@ -111,7 +109,12 @@ export function ImageCanvas({
   const fullLoadKeyRef = useRef<string | null>(null);
   const imageDisplayErrorRef = useRef<string | null>(null);
   const fullResolutionSafetyMessageRef = useRef<string | null>(null);
-  const metadataByPathRef = useRef(new BoundedPathMetadataCache<ImageMetadata>());
+  const fullAuthorizationRef = useRef<{
+    path: string;
+    requestId: number;
+    metadata: ImageMetadata;
+    cacheBuster: number;
+  } | null>(null);
   const previousIndexRef = useRef<number | null>(null);
   const navigationDirectionRef = useRef<NavigationDirection>('idle');
   const virtualNavPointerStartRef = useRef<VirtualNavPointerStart | null>(null);
@@ -228,6 +231,17 @@ export function ImageCanvas({
 
   const ensureFullResolutionLoaded = useCallback(
     (path: string, requestId: number, signal?: AbortSignal) => {
+      const authorization = fullAuthorizationRef.current;
+      if (
+        !authorization ||
+        authorization.path !== path ||
+        authorization.requestId !== requestId ||
+        !canRequestFullResolutionSafely(authorization.metadata) ||
+        useViewerStore.getState().currentImagePath !== path ||
+        useViewerStore.getState().cacheBuster !== authorization.cacheBuster ||
+        signal?.aborted
+      )
+        return;
       const loadKey = `${path}::${requestId}`;
       if (fullLoadKeyRef.current === loadKey) {
         return;
@@ -244,7 +258,7 @@ export function ImageCanvas({
             return;
           }
 
-          setFullAsset({ path, url });
+          setFullAsset({ path, url, requestId });
           setFullLoadFailed(false);
         })
         .catch((err) => {
@@ -272,29 +286,8 @@ export function ImageCanvas({
   );
 
   const loadMetadataForPath = useCallback(
-    async (path: string, requestId: number, signal: AbortSignal) =>
-      imageWorkScheduler.schedule({
-        key: `metadata::${path}`,
-        priority: IMAGE_WORK_PRIORITY.currentMetadata,
-        sourcePath: path,
-        generationToken: requestId,
-        signal,
-        run: async (context) => {
-          const workSignal = context.signal;
-          if (workSignal.aborted) {
-            throw Object.assign(new Error('Metadata work aborted before execution.'), {
-              name: 'AbortError',
-            });
-          }
-          const nextMetadata = await getImageMetadata(path, context);
-          if (workSignal.aborted) {
-            throw Object.assign(new Error('Metadata work aborted after execution.'), {
-              name: 'AbortError',
-            });
-          }
-          return nextMetadata;
-        },
-      }).promise,
+    (path: string, requestId: number, signal: AbortSignal) =>
+      getSharedImageMetadata(path, { signal, generationToken: requestId }),
     []
   );
 
@@ -309,7 +302,7 @@ export function ImageCanvas({
   // Load preview first, then full-resolution pixels on demand.
   useEffect(() => {
     if (!currentImagePath) {
-      metadataByPathRef.current.retain([]);
+      fullAuthorizationRef.current = null;
       activeWorkAbortControllerRef.current?.abort();
       activeWorkAbortControllerRef.current = null;
       setPreviewAsset(null);
@@ -326,7 +319,7 @@ export function ImageCanvas({
     }
 
     let cancelled = false;
-    metadataByPathRef.current.retain([currentImagePath]);
+    fullAuthorizationRef.current = null;
     let previewSettled = false;
     let previewFallbackTimer: number | null = null;
     const currentWorkAbortController = new AbortController();
@@ -360,7 +353,12 @@ export function ImageCanvas({
           currentWorkAbortController.signal
         );
         if (isCurrentRequest()) {
-          metadataByPathRef.current.set(currentImagePath, imageMetadata);
+          fullAuthorizationRef.current = {
+            path: currentImagePath,
+            requestId,
+            metadata: imageMetadata,
+            cacheBuster,
+          };
           setMetadataLoadState({
             path: currentImagePath,
             metadata: imageMetadata,
@@ -462,20 +460,26 @@ export function ImageCanvas({
       }, PREVIEW_STALL_FULL_RESOLUTION_DELAY_MS);
     };
 
+    // Native previews are bounded generated assets. Start them beside metadata; only
+    // fallback to the source image after metadata has established its safe render plan.
+    const earlyPreview = loadPreviewForPath(currentImagePath, currentWorkAbortController.signal);
+    void earlyPreview.then(
+      (preview) => {
+        if (isCurrentRequest()) {
+          previewSettled = true;
+          clearPreviewFallbackTimer();
+          setPreviewAsset({ path: currentImagePath, url: preview, requestId });
+        }
+      },
+      () => undefined
+    );
+
     const loadCurrentPreview = async (
       shouldUseTiles: boolean,
       imageMetadata: ImageMetadata | null
     ) => {
       try {
-        const preview = await loadPreviewForPath(
-          currentImagePath,
-          currentWorkAbortController.signal
-        );
-        if (isCurrentRequest()) {
-          previewSettled = true;
-          clearPreviewFallbackTimer();
-          setPreviewAsset({ path: currentImagePath, url: preview });
-        }
+        await earlyPreview;
       } catch (err) {
         if (isAbortError(err)) {
           return;
@@ -483,6 +487,11 @@ export function ImageCanvas({
         previewSettled = true;
         clearPreviewFallbackTimer();
         console.error('Failed to load preview image:', err);
+        if (!imageMetadata && isCurrentRequest()) {
+          setIsLoading(false);
+          setImageDisplayError('Could not validate image metadata for safe fallback.');
+          return;
+        }
         if (shouldUseTiles && isCurrentRequest()) {
           setIsLoading(false);
           return;
@@ -511,7 +520,7 @@ export function ImageCanvas({
       const { shouldDeferFull, shouldRequestFull, shouldUseTiles } =
         getInitialRenderPlan(imageMetadata);
       queueInitialFullLoad(shouldRequestFull);
-      if (!shouldRequestFull) {
+      if (!shouldRequestFull && !previewSettled) {
         queuePreviewFallbackFullLoad(imageMetadata, shouldUseTiles, shouldDeferFull);
       }
       await loadCurrentPreview(shouldUseTiles, imageMetadata);
@@ -535,6 +544,7 @@ export function ImageCanvas({
     blockUnsafeFullResolutionLoad,
     loadMetadataForPath,
     loadPreviewForPath,
+    setImageDisplayError,
   ]);
 
   useEffect(() => {
@@ -639,7 +649,6 @@ export function ImageCanvas({
     if (currentImagePath) {
       keepSet.add(currentImagePath);
     }
-    metadataByPathRef.current.retain(keepSet);
     const scheduledLoadGeneration = loadGeneration;
     const canStore = () =>
       !cancelled &&
@@ -661,24 +670,16 @@ export function ImageCanvas({
             Boolean(entry.path) && entry.path !== currentImagePath
         )
         .map(({ path, index }) => {
-          const metadataForPath = metadataByPathRef.current.get(path) ?? null;
           const priority = leadingIndices.has(index)
             ? IMAGE_WORK_PRIORITY.adjacentDirectional
             : IMAGE_WORK_PRIORITY.backgroundPreload;
-          const preloadPromise = shouldPreloadAdjacentFullResolution(
-            metadataForPath,
-            PREVIEW_MAX_DIMENSION
-          )
-            ? preloadFullAsset(path, {
-                canStore,
-                signal: preloadAbortController.signal,
-                priority,
-              })
-            : preloadPreviewAsset(path, PREVIEW_MAX_DIMENSION, {
-                canStore,
-                signal: preloadAbortController.signal,
-                priority,
-              });
+          // Historical dimensions cannot authorize another source decode after a file
+          // was replaced outside the app. Speculative work stays on bounded previews.
+          const preloadPromise = preloadPreviewAsset(path, PREVIEW_MAX_DIMENSION, {
+            canStore,
+            signal: preloadAbortController.signal,
+            priority,
+          });
 
           return preloadPromise.catch(() => {
             // Ignore preload failures
@@ -754,9 +755,73 @@ export function ImageCanvas({
     recordVisibleImageSourceUpdatedTelemetry(currentImagePath);
   }, [currentImagePath, fullAsset, fullFallbackSrc, fullSrc, imageSrc, previewAsset, previewSrc]);
 
+  useEffect(() => {
+    if (
+      !previewDisplayFailed ||
+      !currentImagePath ||
+      !isMetadataResolved ||
+      fullSrc ||
+      isFullResolutionReady ||
+      fullLoadFailed
+    )
+      return;
+    if (!metadata) {
+      setIsLoading(false);
+      setImageDisplayError('Could not validate image metadata for safe fallback.');
+      return;
+    }
+    const renderInput = {
+      metadata,
+      filePath: currentImagePath,
+      zoomMode,
+      zoomLevel,
+      rotation,
+      isCropMode,
+      hasPendingCropPreview: Boolean(pendingCropPreview),
+    };
+    if (!tileLoadFailed && shouldUseTiledRenderer(renderInput)) return;
+    // A working bounded preview can defer source decoding at low zoom. Once that
+    // preview fails, use a freshly verified safe source if no tile renderer can paint.
+    if (blockUnsafeFullResolutionLoad(metadata)) return;
+    ensureFullResolutionLoaded(
+      currentImagePath,
+      activeRequestIdRef.current,
+      activeWorkAbortControllerRef.current?.signal
+    );
+  }, [
+    previewDisplayFailed,
+    currentImagePath,
+    isMetadataResolved,
+    metadata,
+    fullSrc,
+    isFullResolutionReady,
+    fullLoadFailed,
+    zoomMode,
+    zoomLevel,
+    rotation,
+    isCropMode,
+    pendingCropPreview,
+    tileLoadFailed,
+    blockUnsafeFullResolutionLoad,
+    ensureFullResolutionLoaded,
+    setImageDisplayError,
+  ]);
+
+  const isCurrentImageEvent = useCallback(
+    (event: SyntheticEvent<HTMLImageElement>) =>
+      event.currentTarget.dataset.imageRequestId === String(activeRequestIdRef.current) &&
+      useViewerStore.getState().currentImagePath === currentImagePath &&
+      useViewerStore.getState().cacheBuster === cacheBuster,
+    [currentImagePath, cacheBuster]
+  );
+
   const handleFullResolutionLoad = useCallback(
     (loadedPath = fullAsset?.path ?? null) => {
-      if (loadedPath !== currentImagePath) {
+      if (
+        loadedPath !== currentImagePath ||
+        fullAsset?.requestId !== activeRequestIdRef.current ||
+        useViewerStore.getState().currentImagePath !== currentImagePath
+      ) {
         return;
       }
 
@@ -768,10 +833,16 @@ export function ImageCanvas({
       }
       clearImageDisplayError();
     },
-    [clearImageDisplayError, currentImagePath, fullAsset?.path]
+    [clearImageDisplayError, currentImagePath, fullAsset?.path, fullAsset?.requestId]
   );
 
   const handleFullResolutionError = useCallback(() => {
+    if (
+      fullAsset?.path !== currentImagePath ||
+      fullAsset?.requestId !== activeRequestIdRef.current ||
+      useViewerStore.getState().currentImagePath !== currentImagePath
+    )
+      return;
     setFullLoadFailed(true);
     setIsFullResolutionReady(false);
     setIsLoading(false);
@@ -779,10 +850,11 @@ export function ImageCanvas({
     if ((!previewSrc || previewDisplayFailed) && currentImagePath) {
       setImageDisplayError(`Could not display image: ${currentImagePath}`);
     }
-  }, [currentImagePath, previewDisplayFailed, previewSrc, setImageDisplayError]);
+  }, [currentImagePath, fullAsset, previewDisplayFailed, previewSrc, setImageDisplayError]);
 
   const handleImageLoad = useCallback(
     (event: SyntheticEvent<HTMLImageElement>) => {
+      if (!isCurrentImageEvent(event)) return;
       if (fullSrc && event.currentTarget.getAttribute('src') === fullSrc) {
         handleFullResolutionLoad(fullAsset?.path ?? null);
         return;
@@ -805,12 +877,14 @@ export function ImageCanvas({
       fullAsset?.path,
       fullSrc,
       handleFullResolutionLoad,
+      isCurrentImageEvent,
       previewAsset,
     ]
   );
 
   const handleImageError = useCallback(
     (event: SyntheticEvent<HTMLImageElement>) => {
+      if (!isCurrentImageEvent(event)) return;
       if (fullSrc && event.currentTarget.getAttribute('src') === fullSrc) {
         handleFullResolutionError();
         return;
@@ -825,11 +899,6 @@ export function ImageCanvas({
       if (currentImagePath && previewSrc && !isFullResolutionReady && !fullLoadFailed) {
         setPreviewDisplayFailed(true);
         setIsLoading(true);
-        ensureFullResolutionLoaded(
-          currentImagePath,
-          activeRequestIdRef.current,
-          activeWorkAbortControllerRef.current?.signal
-        );
         return;
       }
 
@@ -841,7 +910,7 @@ export function ImageCanvas({
     },
     [
       currentImagePath,
-      ensureFullResolutionLoaded,
+      isCurrentImageEvent,
       fullLoadFailed,
       fullSrc,
       handleFullResolutionError,
@@ -852,7 +921,12 @@ export function ImageCanvas({
   );
 
   const handleTiledPreviewLoad = useCallback(() => {
-    if (previewAsset?.path !== currentImagePath || !previewAsset?.path) {
+    if (
+      previewAsset?.path !== currentImagePath ||
+      !previewAsset?.path ||
+      previewAsset.requestId !== activeRequestIdRef.current ||
+      useViewerStore.getState().currentImagePath !== currentImagePath
+    ) {
       return;
     }
 
@@ -865,12 +939,24 @@ export function ImageCanvas({
   }, [clearImageDisplayError, currentImagePath, previewAsset]);
 
   const handleTiledPreviewError = useCallback(() => {
+    if (
+      previewAsset?.path !== currentImagePath ||
+      previewAsset?.requestId !== activeRequestIdRef.current ||
+      useViewerStore.getState().currentImagePath !== currentImagePath
+    )
+      return;
     setPreviewDisplayFailed(true);
     setIsLoading(false);
-  }, []);
+  }, [currentImagePath, previewAsset]);
 
   const handleTileLoadError = useCallback(() => {
-    if (!currentImagePath) {
+    const authorization = fullAuthorizationRef.current;
+    if (
+      !currentImagePath ||
+      authorization?.metadata !== metadata ||
+      authorization?.requestId !== activeRequestIdRef.current ||
+      useViewerStore.getState().currentImagePath !== currentImagePath
+    ) {
       return;
     }
 
@@ -1076,7 +1162,10 @@ export function ImageCanvas({
       )}
       {!isTiledRendererActive && imageSrc && (
         <img
-          key={imageSrc}
+          key={`${imageSrc}::${imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId}`}
+          data-image-request-id={
+            imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId
+          }
           ref={imgRef}
           src={imageSrc}
           alt=""
@@ -1092,7 +1181,8 @@ export function ImageCanvas({
       )}
       {shouldPreloadFullImage && (
         <img
-          key={fullSrc}
+          key={`${fullSrc}::${fullAsset?.requestId}`}
+          data-image-request-id={fullAsset?.requestId}
           src={fullSrc}
           alt=""
           className="image-full-loader"

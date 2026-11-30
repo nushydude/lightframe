@@ -609,85 +609,6 @@ impl Default for AppSettings {
     }
 }
 
-/// Natural sort comparison for filenames
-fn natural_sort_key(s: &str) -> Vec<NatSortPart> {
-    let mut parts = Vec::new();
-    let mut chars = s.chars().peekable();
-    let mut current = String::new();
-    let mut is_digit = false;
-
-    while let Some(&c) = chars.peek() {
-        let c_is_digit = c.is_ascii_digit();
-        if current.is_empty() {
-            is_digit = c_is_digit;
-            current.push(c);
-            chars.next();
-        } else if c_is_digit == is_digit {
-            current.push(c);
-            chars.next();
-        } else {
-            if is_digit {
-                parts.push(NatSortPart::Num(current.parse::<u64>().unwrap_or(0)));
-            } else {
-                parts.push(NatSortPart::Str(current.to_lowercase()));
-            }
-            current.clear();
-            is_digit = c_is_digit;
-            current.push(c);
-            chars.next();
-        }
-    }
-
-    if !current.is_empty() {
-        if is_digit {
-            parts.push(NatSortPart::Num(current.parse::<u64>().unwrap_or(0)));
-        } else {
-            parts.push(NatSortPart::Str(current.to_lowercase()));
-        }
-    }
-
-    parts
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum NatSortPart {
-    Str(String),
-    Num(u64),
-}
-
-#[derive(Debug, Clone)]
-struct ScannedImage {
-    image: ImageFile,
-    sort_key: Vec<NatSortPart>,
-    lowercase_file_name: String,
-}
-
-fn sort_scanned_images(images: &mut [ScannedImage]) {
-    images.sort_by(|a, b| {
-        a.sort_key
-            .cmp(&b.sort_key)
-            .then_with(|| a.lowercase_file_name.cmp(&b.lowercase_file_name))
-            .then_with(|| a.image.path.cmp(&b.image.path))
-    });
-}
-
-pub(crate) fn sort_image_files_by_name(images: &mut [ImageFile]) {
-    let mut sorted_images: Vec<ScannedImage> = images
-        .iter()
-        .cloned()
-        .map(|image| ScannedImage {
-            sort_key: natural_sort_key(&image.file_name),
-            lowercase_file_name: image.file_name.to_lowercase(),
-            image,
-        })
-        .collect();
-    sort_scanned_images(&mut sorted_images);
-
-    for (target, sorted) in images.iter_mut().zip(sorted_images) {
-        *target = sorted.image;
-    }
-}
-
 pub(crate) fn is_supported_image_path(file_path: &Path) -> bool {
     let extension = file_path
         .extension()
@@ -731,46 +652,6 @@ pub(crate) fn image_file_from_metadata(
 
 fn filesystem_timestamp_token(timestamp: SystemTime) -> String {
     timestamp.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string()
-}
-
-/// Check if a path is a directory
-
-#[cfg(test)]
-fn scan_folder_blocking(folder_path: String) -> Result<Vec<ImageFile>, String> {
-    let path = Path::new(&folder_path);
-    if !path.is_dir() {
-        return Err(format!("'{}' is not a valid directory", folder_path));
-    }
-
-    let entries = fs::read_dir(path).map_err(|e| format!("Failed to read directory: {}", e))?;
-
-    let mut images: Vec<ScannedImage> = Vec::new();
-
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
-        let file_path = entry.path();
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-
-        let Some(image) = image_file_from_metadata(&file_path, &metadata) else {
-            continue;
-        };
-
-        let sort_key = natural_sort_key(&image.file_name);
-        let lowercase_file_name = image.file_name.to_lowercase();
-
-        images.push(ScannedImage { sort_key, lowercase_file_name, image });
-    }
-
-    sort_scanned_images(&mut images);
-
-    Ok(images.into_iter().map(|scanned| scanned.image).collect())
 }
 
 /// Get image metadata (dimensions, format, file size)
@@ -1975,16 +1856,51 @@ fn apply_rotation(
     Ok(rotated)
 }
 
+// Inverse-map the user rectangle into the already EXIF-oriented source.
+// Rotate only the small RGBA8 crop, preserving the existing pixel conversion.
+fn crop_before_rotation(
+    img: image::DynamicImage,
+    rect: CropRect,
+    rotation_degrees: i32,
+    operation: image_resource_policy::OperationClass,
+) -> Result<image::RgbaImage, String> {
+    let rotation = rotation_degrees.rem_euclid(360);
+    let (w, h) = img.dimensions();
+    let (output_w, output_h) = match rotation {
+        0 | 180 => (w, h),
+        90 | 270 => (h, w),
+        _ => return Err(format!("Unsupported rotation degrees: {}", rotation_degrees)),
+    };
+    validate_crop_rect(rect, output_w, output_h)?;
+    let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+    image_resource_policy::validate_output_dimensions(rect.width, rect.height, &limits)
+        .map_err(|error| policy_error(operation, error))?;
+    image_resource_policy::validate_working_memory(rect.width, rect.height, 8, 2, &limits)
+        .map_err(|error| policy_error(operation, error))?;
+    let (x, y, width, height) = match rotation {
+        0 => (rect.x, rect.y, rect.width, rect.height),
+        90 => (rect.y, h - rect.x - rect.width, rect.height, rect.width),
+        180 => (w - rect.x - rect.width, h - rect.y - rect.height, rect.width, rect.height),
+        270 => (w - rect.y - rect.height, rect.x, rect.height, rect.width),
+        _ => unreachable!(),
+    };
+    let cropped = image::imageops::crop_imm(&img, x, y, width, height).to_image();
+    drop(img);
+    Ok(match rotation {
+        0 => cropped,
+        90 => image::imageops::rotate90(&cropped),
+        180 => image::imageops::rotate180(&cropped),
+        270 => image::imageops::rotate270(&cropped),
+        _ => unreachable!(),
+    })
+}
+
 fn write_cropped_image(
-    cropped: &image::RgbaImage,
+    cropped: image::RgbaImage,
     output_path: &Path,
     error_prefix: &str,
 ) -> Result<(), String> {
-    write_dynamic_image(
-        &image::DynamicImage::ImageRgba8(cropped.clone()),
-        output_path,
-        error_prefix,
-    )
+    write_dynamic_image(&image::DynamicImage::ImageRgba8(cropped), output_path, error_prefix)
 }
 
 fn validate_scale_dimensions(width: u32, height: u32) -> Result<(), String> {
@@ -2220,39 +2136,15 @@ fn save_cropped_copy_blocking(
     .map_err(|error| policy_error(image_resource_policy::OperationClass::Crop, error))?;
     let img = open_image_with_resource_limits(&source, image_resource_policy::OperationClass::Crop)
         .map_err(|error| format!("Failed to open image for crop: {error}"))?;
-    let rotated = apply_rotation(img, rotation_degrees.unwrap_or(0))?;
-    let (image_width, image_height) = rotated.dimensions();
-
-    validate_crop_rect(crop_rect, image_width, image_height)?;
-    let crop_limits = image_resource_policy::PolicyLimits::for_operation(
+    let cropped = crop_before_rotation(
+        img,
+        crop_rect,
+        rotation_degrees.unwrap_or(0),
         image_resource_policy::OperationClass::Crop,
-    );
-    image_resource_policy::validate_output_dimensions(
-        crop_rect.width,
-        crop_rect.height,
-        &crop_limits,
-    )
-    .map_err(|error| policy_error(image_resource_policy::OperationClass::Crop, error))?;
-    image_resource_policy::validate_working_memory(
-        crop_rect.width,
-        crop_rect.height,
-        8,
-        2,
-        &crop_limits,
-    )
-    .map_err(|error| policy_error(image_resource_policy::OperationClass::Crop, error))?;
-
-    let cropped = image::imageops::crop_imm(
-        &rotated,
-        crop_rect.x,
-        crop_rect.y,
-        crop_rect.width,
-        crop_rect.height,
-    )
-    .to_image();
+    )?;
 
     crate::media_executor::checkpoint()?;
-    write_cropped_image(&cropped, output_path_ref, "Failed to save cropped copy")?;
+    write_cropped_image(cropped, output_path_ref, "Failed to save cropped copy")?;
 
     Ok(())
 }
@@ -2280,47 +2172,22 @@ fn overwrite_with_crop_blocking(
     let img =
         open_image_with_resource_limits(&source, image_resource_policy::OperationClass::Overwrite)
             .map_err(|error| format!("Failed to open image for crop: {error}"))?;
-    let rotated = apply_rotation(img, rotation_degrees.unwrap_or(0))?;
-    let (image_width, image_height) = rotated.dimensions();
-    validate_crop_rect(crop_rect, image_width, image_height)?;
-    let crop_limits = image_resource_policy::PolicyLimits::for_operation(
+    let cropped = crop_before_rotation(
+        img,
+        crop_rect,
+        rotation_degrees.unwrap_or(0),
         image_resource_policy::OperationClass::Overwrite,
-    );
-    image_resource_policy::validate_output_dimensions(
-        crop_rect.width,
-        crop_rect.height,
-        &crop_limits,
-    )
-    .map_err(|error| policy_error(image_resource_policy::OperationClass::Overwrite, error))?;
-    image_resource_policy::validate_working_memory(
-        crop_rect.width,
-        crop_rect.height,
-        8,
-        2,
-        &crop_limits,
-    )
-    .map_err(|error| policy_error(image_resource_policy::OperationClass::Overwrite, error))?;
-
-    let cropped = image::imageops::crop_imm(
-        &rotated,
-        crop_rect.x,
-        crop_rect.y,
-        crop_rect.width,
-        crop_rect.height,
-    )
-    .to_image();
+    )?;
 
     let temp_path = build_crop_temp_path(input_path)?;
 
     if let Err(err) =
-        write_cropped_image(&cropped, &temp_path, "Failed to write temporary cropped image")
+        write_cropped_image(cropped, &temp_path, "Failed to write temporary cropped image")
     {
         let _ = fs::remove_file(&temp_path);
         return Err(err);
     }
 
-    drop(cropped);
-    drop(rotated);
     restore_normal_orientation(metadata.as_deref(), &temp_path, "crop")?;
 
     if let Err(err) = checkpoint_before_edit_publish(&temp_path)
@@ -3197,80 +3064,6 @@ mod tests {
     }
 
     #[test]
-    fn test_natural_sort_key() {
-        let key_a = natural_sort_key("image10.jpg");
-        let key_b = natural_sort_key("image2.jpg");
-        let key_c = natural_sort_key("image1.jpg");
-
-        // image1 < image2 < image10
-        assert!(key_c < key_b);
-        assert!(key_b < key_a);
-    }
-
-    #[test]
-    fn test_natural_sort_mixed() {
-        let key_a = natural_sort_key("a1b2");
-        let key_b = natural_sort_key("a1b10");
-        assert!(key_a < key_b);
-    }
-
-    #[test]
-    fn test_scan_folder_blocking() {
-        let dir = tempdir().unwrap();
-        let path = dir.path();
-
-        File::create(path.join("image10.jpg")).unwrap();
-        File::create(path.join("image2.png")).unwrap();
-        File::create(path.join("image1.webp")).unwrap();
-        File::create(path.join("image3.cr2")).unwrap();
-        File::create(path.join("no_extension")).unwrap();
-        File::create(path.join("not_an_image.txt")).unwrap();
-        fs::create_dir(path.join("subdir")).unwrap();
-
-        let results = scan_folder_blocking(path.to_string_lossy().to_string()).unwrap();
-
-        let sorted_names: Vec<&str> = results.iter().map(|img| img.file_name.as_str()).collect();
-        assert_eq!(sorted_names, vec!["image1.webp", "image2.png", "image3.cr2", "image10.jpg"]);
-        assert!(!results.iter().any(|img| img.file_name == "no_extension"));
-    }
-
-    #[test]
-    fn test_sort_scanned_images_tie_breaks_on_lowercase_then_path() {
-        let mut images = vec![
-            ScannedImage {
-                sort_key: natural_sort_key("img2.jpg"),
-                lowercase_file_name: "img2.jpg".to_string(),
-                image: ImageFile {
-                    path: "/tmp/z/img2.jpg".to_string(),
-                    file_name: "img2.jpg".to_string(),
-                    extension: "jpg".to_string(),
-                    size_bytes: 0,
-                    modified_at: None,
-                    created_at: None,
-                },
-            },
-            ScannedImage {
-                sort_key: natural_sort_key("IMG2.jpg"),
-                lowercase_file_name: "img2.jpg".to_string(),
-                image: ImageFile {
-                    path: "/tmp/a/IMG2.jpg".to_string(),
-                    file_name: "IMG2.jpg".to_string(),
-                    extension: "jpg".to_string(),
-                    size_bytes: 0,
-                    modified_at: None,
-                    created_at: None,
-                },
-            },
-        ];
-
-        sort_scanned_images(&mut images);
-
-        let sorted_names: Vec<&str> =
-            images.iter().map(|scanned| scanned.image.file_name.as_str()).collect();
-        assert_eq!(sorted_names, vec!["IMG2.jpg", "img2.jpg"]);
-    }
-
-    #[test]
     fn test_get_image_metadata_blocking_png_dimensions_and_size() {
         let dir = tempdir().unwrap();
         let image_path = dir.path().join("tiny.png");
@@ -3834,6 +3627,70 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("stale"));
+    }
+
+    #[test]
+    fn crop_copy_and_overwrite_match_rotate_then_crop_pixels_for_every_quarter_turn() {
+        let dir = tempdir().unwrap();
+        let original = image::RgbaImage::from_fn(11, 7, |x, y| {
+            image::Rgba([(x * 19) as u8, (y * 31) as u8, (x + y * 11) as u8, 255])
+        });
+        for rotation in [0, 90, 180, 270] {
+            for rect in [
+                CropRect { x: 1, y: 2, width: 3, height: 4 },
+                CropRect { x: 0, y: 0, width: 1, height: 7 },
+                CropRect { x: 6, y: 0, width: 1, height: 1 },
+            ] {
+                let source = dir.path().join("source.png");
+                let output = dir.path().join("output.png");
+                original.save(&source).unwrap();
+                let rotated =
+                    apply_rotation(image::DynamicImage::ImageRgba8(original.clone()), rotation)
+                        .unwrap();
+                let expected =
+                    image::imageops::crop_imm(&rotated, rect.x, rect.y, rect.width, rect.height)
+                        .to_image();
+                save_cropped_copy_blocking(
+                    source.to_string_lossy().into_owned(),
+                    rect,
+                    output.to_string_lossy().into_owned(),
+                    Some(rotation),
+                )
+                .unwrap();
+                assert_eq!(image::open(&output).unwrap().to_rgba8(), expected);
+                assert_eq!(image::open(&source).unwrap().to_rgba8(), original);
+                fs::remove_file(&output).unwrap();
+                overwrite_with_crop_blocking(
+                    source.to_string_lossy().into_owned(),
+                    rect,
+                    Some(rotation),
+                )
+                .unwrap();
+                assert_eq!(image::open(&source).unwrap().to_rgba8(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn crop_high_depth_preserves_existing_rgba8_conversion() {
+        let source = image::DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(9, 6, |x, y| {
+            image::Rgba([(x * 6_000) as u16, (y * 10_000) as u16, 12_345, 65_535])
+        }));
+        let rect = CropRect { x: 1, y: 2, width: 3, height: 4 };
+        for rotation in [0, 90, 180, 270] {
+            let rotated = apply_rotation(source.clone(), rotation).unwrap();
+            let expected =
+                image::imageops::crop_imm(&rotated, rect.x, rect.y, rect.width, rect.height)
+                    .to_image();
+            let actual = crop_before_rotation(
+                source.clone(),
+                rect,
+                rotation,
+                image_resource_policy::OperationClass::Crop,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

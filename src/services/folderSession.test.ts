@@ -44,7 +44,7 @@ const snapshot: FolderSessionSnapshot = {
   images: [
     {
       image_id: 'image',
-      session_id: 'session',
+
       path: 'C:/Images/a.png',
       file_name: 'a.png',
       extension: 'png',
@@ -102,7 +102,6 @@ describe('folder session IPC boundary', () => {
         ...snapshot.images[0],
         path,
         image_id: `image-${index}`,
-        session_id: 'distinct',
       })),
     });
     for (const [index, path] of paths.entries()) {
@@ -125,7 +124,7 @@ describe('folder session IPC boundary', () => {
     registerSession({
       ...snapshot,
       sessionId: 'newer',
-      images: [{ ...snapshot.images[0], session_id: 'newer', image_id: 'new-image' }],
+      images: [{ ...snapshot.images[0], image_id: 'new-image' }],
     });
     await closeFolderSession('discarded', { discardOnly: true });
     expect(imageReference(source)).toEqual({ sessionId: 'newer', imageId: 'new-image' });

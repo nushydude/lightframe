@@ -64,9 +64,10 @@ The executor revalidates that operation immediately before IO, including destina
 its coalescing keys include the session ID. Thumbnail admission obtains mutation-sensitive source
 identity in a blocking worker under a read lease, checking the root and canonical image before its
 stat; the media worker still validates sidecars and obtains a fresh cache identity stat. A shared
-read lease allows parallel decodes, while
-replacement/close/refresh obtains an exclusive lease. This makes queued work fail after revocation
-and prevents revocation mid-operation. Trash/transfer/editor/reveal workers and curation IO apply
+read lease allows parallel decodes. Replacement, close and refresh publication take an exclusive
+lease. Discovery and snapshot ordering operate on detached data before publication. This makes
+queued work fail after revocation and prevents revocation mid-operation. Trash, transfer, editor,
+reveal and curation IO apply
 the same guard. Thumbnail cache identity uses a fresh worker-side stat. External processes with
 independent filesystem permissions remain outside this renderer threat model; path checks are not
 a filesystem sandbox against concurrent hostile OS-level rename races.
@@ -78,11 +79,18 @@ without reading the sibling index. Folder open prefers a live scan using enumera
 ordinary entries under the canonical root; reparse points and symlinks use canonical validation.
 Only a failed live enumeration may fall back to existing cached index entries, canonicalizing and
 validating every candidate under the selected root before issuing IDs. Superseded opens do not
-fall back. Out-of-root/deleted/unsupported cached entries are ignored. Verified background refreshes
-and the watcher retain persistent index updates. Background refresh enumerates the folder, preserves
-IDs for unchanged canonical paths (including content modification), removes deleted IDs, and writes
-verified entries to the existing index format. A rename intentionally receives a new image ID;
-selection falls back through existing nearest-surviving navigation behavior. File-open and trusted
+fall back. Out-of-root/deleted/unsupported cached entries are ignored. A background refresh takes a
+session ticket and records the open generation before enumerating. At commit it checks the active
+session, ticket, generation and root again. It preserves IDs for unchanged canonical paths, including
+content modification, and removes deleted IDs. Snapshot rows carry `image_id`. The enclosing
+snapshot carries the shared `sessionId`.
+
+The authoritative refresh queues verified entries for the advisory index writer. The writer
+coalesces pending snapshots by revision, skips unchanged shards, and retains up to 64 shards and
+128 MiB of recognized index files, with a 64 MiB per-shard limit. Watcher ingress is bounded and
+overflow requests a full refresh. Watcher events trigger refresh without writing a second index.
+A rename intentionally receives a new image ID. Selection falls back to the nearest surviving
+image. File-open and trusted
 startup/drop background refreshes load curation for newly discovered siblings. Canonical validation
 requires a stat per cached candidate; it does not decode images or scan all siblings before returning
 a single-file selection. Watcher payloads are invalidation hints, followed by authoritative refresh;

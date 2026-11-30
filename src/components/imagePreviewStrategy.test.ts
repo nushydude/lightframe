@@ -4,7 +4,6 @@ import {
   getFullResolutionSafetyMessage,
   isLikelyLargeImage,
   PREVIEW_MAX_DIMENSION,
-  shouldPreloadAdjacentFullResolution,
   shouldLoadFullResolutionImmediately,
   shouldRequestFullResolution,
 } from './imagePreviewStrategy';
@@ -94,24 +93,5 @@ describe('imagePreviewStrategy', () => {
     expect(canRequestFullResolutionSafely(rawImage)).toBe(false);
     expect(shouldLoadFullResolutionImmediately(rawImage, 'actual', 1)).toBe(false);
     expect(getFullResolutionSafetyMessage(rawImage)).toContain('Canon RAW');
-  });
-
-  it('preloads adjacent full resolution only when metadata confirms a small image', () => {
-    const smallImage = {
-      width: 1024,
-      height: 768,
-      file_size_bytes: 100,
-      format: 'JPEG',
-    };
-    const largeImage = {
-      width: PREVIEW_MAX_DIMENSION + 100,
-      height: 1200,
-      file_size_bytes: 100,
-      format: 'JPEG',
-    };
-
-    expect(shouldPreloadAdjacentFullResolution(null)).toBe(false);
-    expect(shouldPreloadAdjacentFullResolution(largeImage)).toBe(false);
-    expect(shouldPreloadAdjacentFullResolution(smallImage)).toBe(true);
   });
 });

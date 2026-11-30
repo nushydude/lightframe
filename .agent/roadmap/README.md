@@ -85,6 +85,10 @@ The original numerical backlog remains design history. Its number does not imply
 
 The full ownership map, direct DAG, reuse/licence limits, deferred categories, lifecycle, and checks are in [`AUDIT-2026-10-12-ARTCRAFT.md`](AUDIT-2026-10-12-ARTCRAFT.md). The original numerical task list in the July index remains design history; the October program is authoritative for this migration.
 
+## November performance audit
+
+The [November audit](AUDIT-2026-11-30.md) records the reviewed findings, synthetic measurements and verification limits. [Task 94](tasks/94-performance-audit-remediation.md) defines the scoped remediation against 8.7.24. The audit keeps profiling investigations and paged catalog design available as separate work.
+
 ## Shared execution contract
 
 - Read `AGENTS.md`, `.agent/ANTIGRAVITY.md`, the task plan, applicable skills, and orchestration instructions before implementation.

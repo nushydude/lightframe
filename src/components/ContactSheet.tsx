@@ -26,7 +26,7 @@ import {
   buildContactSheetResultIndex,
   normalizeContactSheetPath,
   normalizeContactSheetQuery,
-  searchContactSheetImages,
+  createContactSheetSearch,
   type ContactSheetSearchResult,
 } from '../services/contactSheetSearch';
 import {
@@ -48,7 +48,6 @@ import { isInteractiveTargetOutsideGrid } from '../services/keyboardTarget';
 import { toggleMarkFromUi } from '../services/directCurationActions';
 import {
   calculateContactSheetLayout,
-  CONTACT_SHEET_OVERSCAN_ROWS,
   CONTACT_SHEET_TOP_PADDING,
   GRID_THUMBNAIL_MAX_SIZE,
   GRID_THUMBNAIL_MIN_SIZE,
@@ -118,6 +117,7 @@ export function ContactSheet({
   );
   const { isProjectorOpen, refreshProjectorState } = useProjectorState();
 
+  const thumbnailOwnerRef = useRef(Symbol('contact-sheet'));
   const contactSheetRootRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -143,15 +143,19 @@ export function ContactSheet({
   const { handleThumbnailLoaded, isThumbnailConsumerActive } = useThumbnailRefreshSignal();
 
   const normalizedQuery = useMemo(() => normalizeContactSheetQuery(searchQuery), [searchQuery]);
+  const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const searchResults = useMemo(
-    () => searchContactSheetImages(images, normalizedQuery),
-    [images, normalizedQuery]
+    () => searchCatalog(normalizedQuery),
+    [searchCatalog, normalizedQuery]
   );
   const resultIndexByPath = useMemo(
     () => buildContactSheetResultIndex(searchResults),
     [searchResults]
   );
-  const displayedImages = useMemo(() => searchResults.map(({ image }) => image), [searchResults]);
+  const displayedImages = useMemo(
+    () => (normalizedQuery ? searchResults.map(({ image }) => image) : images),
+    [images, normalizedQuery, searchResults]
+  );
   const currentResultIndex =
     resultIndexByPath.get(normalizeContactSheetPath(images[currentIndex]?.path ?? '')) ?? -1;
   const layout = useMemo(
@@ -376,18 +380,36 @@ export function ContactSheet({
   ]);
 
   useEffect(() => {
-    const keepStart = Math.max(
-      0,
-      visibleRange.startIndex - columns * CONTACT_SHEET_OVERSCAN_ROWS * 4
-    );
-    const keepEnd = Math.min(
+    const viewportStart = layout.firstVisibleRow * columns;
+    const viewportEnd = Math.min(
       searchResults.length,
-      visibleRange.endIndex + columns * CONTACT_SHEET_OVERSCAN_ROWS * 4
+      (layout.firstVisibleRow +
+        Math.max(
+          1,
+          Math.ceil(
+            (viewportHeight + layout.fractionalRowOffset * layout.rowPitch) / layout.rowPitch
+          )
+        )) *
+        columns
     );
-    const keepPaths = new Set(
-      searchResults.slice(keepStart, keepEnd).map(({ image }) => image.path)
+    const immediateResults = searchResults.slice(viewportStart, viewportEnd);
+    const immediatePaths = new Set(immediateResults.map(({ image }) => image.path));
+    evictThumbnailsExcept(
+      new Set(visibleResults.map(({ image }) => image.path)),
+      undefined,
+      immediatePaths,
+      thumbnailOwnerRef.current
     );
-    evictThumbnailsExcept(keepPaths);
+    const toRequest = ({ image }: ContactSheetSearchResult) => ({
+      path: image.path,
+      sizeBytes: image.size_bytes,
+      modifiedAt: image.modified_at,
+    });
+    preloadThumbnails(immediateResults.map(toRequest), {
+      onLoaded: handleVisibleThumbnailLoaded,
+      isActive: isThumbnailConsumerActive,
+      priority: 'foreground-thumbnail',
+    });
 
     if (thumbnailPreloadTimeoutRef.current !== null) {
       window.clearTimeout(thumbnailPreloadTimeoutRef.current);
@@ -395,15 +417,11 @@ export function ContactSheet({
     thumbnailPreloadTimeoutRef.current = window.setTimeout(() => {
       thumbnailPreloadTimeoutRef.current = null;
       preloadThumbnails(
-        visibleResults.map(({ image }) => ({
-          path: image.path,
-          sizeBytes: image.size_bytes,
-          modifiedAt: image.modified_at,
-        })),
+        visibleResults.filter(({ image }) => !immediatePaths.has(image.path)).map(toRequest),
         {
           onLoaded: handleVisibleThumbnailLoaded,
           isActive: isThumbnailConsumerActive,
-          priority: 'foreground-thumbnail',
+          priority: 'visible-thumbnail',
         }
       );
     }, THUMBNAIL_PRELOAD_IDLE_DELAY_MS);
@@ -416,6 +434,10 @@ export function ContactSheet({
     };
   }, [
     columns,
+    layout.firstVisibleRow,
+    layout.fractionalRowOffset,
+    layout.rowPitch,
+    viewportHeight,
     handleVisibleThumbnailLoaded,
     images,
     isThumbnailConsumerActive,
@@ -426,17 +448,14 @@ export function ContactSheet({
   ]);
 
   useEffect(() => {
+    const owner = thumbnailOwnerRef.current;
     return () => {
+      evictThumbnailsExcept(new Set(), undefined, new Set(), owner);
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
       }
     };
   }, []);
-
-  useEffect(() => {
-    const validPaths = new Set(images.map((image) => image.path));
-    setSelectedPaths((current) => current.filter((path) => validPaths.has(path)));
-  }, [images]);
 
   useEffect(() => {
     const visiblePaths = new Set(searchResults.map(({ image }) => image.path));

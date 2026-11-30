@@ -103,10 +103,11 @@ fn open_selected(
 fn persist_snapshot(app: &AppHandle, snapshot: &Snapshot) {
     if let Ok(cache) = app.path().app_cache_dir() {
         let images: Vec<_> = snapshot.images.iter().map(|image| image.image.clone()).collect();
-        let _ = crate::folder_index::write_folder_images(
-            &crate::folder_index::index_root(&cache),
-            Path::new(&snapshot.folder_path),
-            &images,
+        crate::folder_index::queue_folder_images(
+            crate::folder_index::index_root(&cache),
+            PathBuf::from(&snapshot.folder_path),
+            images,
+            snapshot.index_revision,
         );
     }
 }
@@ -151,12 +152,15 @@ pub async fn open_file_session(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub fn get_folder_session(
+pub async fn get_folder_session(
     window: WebviewWindow,
     state: State<'_, Authority>,
     session_id: String,
 ) -> Result<Snapshot, String> {
-    state.snapshot(window.label(), &session_id, false)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.snapshot(window.label(), &session_id, false))
+        .await
+        .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn refresh_folder_session(
