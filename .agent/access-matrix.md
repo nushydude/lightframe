@@ -1,35 +1,50 @@
-# LightFrame Access Matrix
+# LightFrame access matrix
 
-This document defines the principle of least privilege for LightFrame window capabilities and IPC command execution, as required by Task 52.
+Current configuration and backend policy, checked at `a2c59ad` (8.7.24), 2026-11-30.
+Task 51's application IPC boundary is implemented. Task 52's capability and asset isolation
+remains planned. This document describes the effective permissions.
 
-## Window Capabilities and Permissions Matrix
+## Tauri plugin and core capabilities
 
-| Category                 | Capability              |                           Main Window (`main`)                           |  Secondary Window (`secondary` / Projector)   | Rationale                                                                 |
-| :----------------------- | :---------------------- | :----------------------------------------------------------------------: | :-------------------------------------------: | :------------------------------------------------------------------------ |
-| **Window Operations**    | Close window            |                                 Allowed                                  |                    Allowed                    | Both windows can be closed by user action.                                |
-|                          | Show / Focus            |                                 Allowed                                  |                    Allowed                    | Positioning and displaying window when launched.                          |
-|                          | Set size / position     |                                 Allowed                                  |                    Allowed                    | Resizing and moving window.                                               |
-|                          | Fullscreen control      |                                 Allowed                                  |                    Allowed                    | Entering/exiting slideshow fullscreen mode.                               |
-|                          | Set title               |                                 Allowed                                  |                    Allowed                    | Displaying window title.                                                  |
-|                          | Webview creation        |                                 Allowed                                  |                  **Denied**                   | Only `main` window can spawn secondary projector windows.                 |
-| **IPC & Events**         | Event listen/emit       |                                 Allowed                                  |                    Allowed                    | Required for `state-sync` projector synchronization.                      |
-| **File Dialogs**         | File / folder picker    |                                 Allowed                                  |                  **Denied**                   | Projector view must not initiate file selection dialogs.                  |
-| **Opener Plugin**        | Reveal item in folder   |                                 Allowed                                  |                  **Denied**                   | Projector must not open File Explorer / shell reveal.                     |
-|                          | Launch external URL     | Allowed (`ms-settings:*`, `ms-windows-store:*`, `microsoft.com/store/*`) |                  **Denied**                   | Store links handled in main window only.                                  |
-| **Updater & System**     | Check / download update |                                 Allowed                                  |                  **Denied**                   | App updating handled strictly in main window.                             |
-|                          | Process restart         |                                 Allowed                                  |                  **Denied**                   | Relaunch initiated only by main window after update.                      |
-| **CLI Plugin**           | CLI argument parsing    |                                 Allowed                                  |                  **Denied**                   | Initial startup CLI parsing runs on primary window.                       |
-| **Application Commands** | Read commands           |                                 Allowed                                  |         Allowed (Session-restricted)          | Reading metadata/previews/tiles for authorized image IDs.                 |
-|                          | Write / destructive     |                                 Allowed                                  |                  **Denied**                   | Projector cannot rotate, crop, trash, or edit images.                     |
-|                          | External editor launch  |                                 Allowed                                  |                  **Denied**                   | Projector cannot launch external applications.                            |
-| **Asset Serving**        | Asset protocol scope    |              Restricted (`$APPCACHE`, `$TEMP`, `$APPDATA`)               | Restricted (`$APPCACHE`, `$TEMP`, `$APPDATA`) | No global `["**"]` access; rendering restricted to generated asset roots. |
+[`default.json`](../src-tauri/capabilities/default.json) applies the **same** capability to
+both `main` and `secondary`, despite its description naming the main window.
 
-## Effective Asset Protocol Scope
+| Permission family   | Effective scope for both windows                                                                            |
+| ------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Core                | `core:default`. Explicit close, show, focus, position, size, fullscreen query/control and title permissions |
+| Webviews            | `core:webview:allow-create-webview-window`                                                                  |
+| Events              | Core default event access, used for projector synchronization                                               |
+| Dialogs and CLI     | `dialog:default`, `cli:default`                                                                             |
+| Updates and restart | `updater:default`, `process:allow-restart`                                                                  |
+| URL opener          | Only `ms-settings:*`, `ms-windows-store:*`, `https://www.microsoft.com/store/*`                             |
+| Direct reveal       | No `opener:allow-reveal-item-in-dir`. Application reveal uses backend session checks                        |
 
-The asset protocol is scoped strictly to generated cache and application data directories:
+The projector UI does not normally expose dialogs or updates, and shared plugin capability permits access from both windows. Backend application commands separately enforce window/session
+rules. Plugin capabilities alone do not describe those rules.
 
-- `$APPCACHE/**/*`: Generated thumbnails, previews, and tile cache assets.
-- `$TEMP/**/*`: Fallback temporary rendering storage when cache creation is unavailable.
-- `$APPDATA/**/*`: Bundled resources and localized application data.
+## Application IPC authority
 
-Arbitrary filesystem paths outside these permitted roots cannot be requested through `asset://` or `http://asset.localhost`.
+| Operation family                                                                     | Main window                                 | Secondary window                             |
+| ------------------------------------------------------------------------------------ | ------------------------------------------- | -------------------------------------------- |
+| Create/refresh/close session. Destination/output/editor grants                       | Native-approved selection/confirmation      | Denied                                       |
+| Metadata, captions, EXIF, generated preview/thumbnail/tile, scoped curation reads    | Active session and issued image IDs         | Shared active-session reads                  |
+| Edit, trash, transfer, clipboard, reveal, external editor                            | Session/image IDs and grants where required | Denied                                       |
+| Watcher setup, curation writes, settings writes, diagnostics save, cache clear/retry | Main-only backend policy                    | Denied                                       |
+| Settings reads, codec/executor diagnostics                                           | Fixed backend storage or aggregate state    | Available without a renderer filesystem path |
+
+The full registered-command policy and lifetime/containment rules are authoritative in
+[folder session authority](architecture/folder-session-authority.md), implemented by
+[`authority/`](../src-tauri/src/authority) and the invoke handler in
+[`lib.rs`](../src-tauri/src/lib.rs). Scheduler cancellation/configuration and display inhibition
+are bounded controls without a renderer filesystem path and confer no session grants.
+
+## Asset protocol gap
+
+[`tauri.conf.json`](../src-tauri/tauri.conf.json) enables the asset protocol with
+`scope: ["**"]`. Its CSP permits asset image URLs. Asset serving is therefore broadly configured.
+Generated cache roots are **not** the only permitted filesystem scope. Session checks on application
+commands do not narrow this separate protocol.
+
+[Task 52](roadmap/tasks/52-tauri-capability-and-asset-isolation.md) owns splitting projector
+capabilities and narrowing asset access while retaining supported original-image rendering.
+Do not claim these protections are delivered until configuration and native tests establish them.

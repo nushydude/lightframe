@@ -5,6 +5,7 @@
 - Priority: P0
 - Type: Tauri configuration and window isolation
 - Status: Planned prerequisite
+- Current boundary (2026-11-30, `a2c59ad`): task 51's backend session/grant checks are implemented, but `capabilities/default.json` still grants one shared capability to `main` and `secondary`, and asset scope remains `["**"]`. The [access matrix](../../access-matrix.md) describes these effective permissions. The separation and restricted scopes below remain requirements for future implementation.
 - October boundary: Privileged additions (sidecar export, transfers, draft recovery, and authenticated local control) retain this task's main/projector capability and asset-isolation guarantees. Do not broaden a window capability as a shortcut.
 - Dependencies: task 51
 - Supersedes: unimplemented portions of task 40

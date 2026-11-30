@@ -9,9 +9,11 @@ Use this startup workflow before implementation.
 
 ## Workflow
 
-1. Read `.agent/ANTIGRAVITY.md`.
+1. Read `AGENTS.md` and `.agent/ANTIGRAVITY.md`.
 2. Run `git status --short` and identify the current branch.
-3. Stay on the current branch unless the user explicitly asks to switch.
+3. For implementation, have the orchestrator create an isolated task worktree using
+   `scripts/agent-task.mjs start` from a clean source checkout and freshly fetched `origin/main`.
+   Workers use the assigned task worktree. Read-only inspection may stay on the current branch.
 4. Classify the task scope:
    - frontend: `src/**`
    - Rust/Tauri: `src-tauri/**`

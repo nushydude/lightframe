@@ -1,17 +1,29 @@
 # Lifecycle and release policy
 
-## Status
+Current automation was reconciled against `a2c59ad` (8.7.24) on 2026-11-30.
+LightFrame is a Windows-first Tauri desktop product. This page owns release mechanics and
+the distinction between implemented checks and planned release guarantees.
 
-LightFrame is an active public product. The repository is Windows-first, uses Tauri/React/Rust, and has an established CI and release workflow.
+## Development and CI
 
-## Development lifecycle
+Agent-assisted implementation uses the isolated task lifecycle in [AGENTS.md](../AGENTS.md).
+Human contribution/setup and local gates are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+Preserve unrelated changes, use focused checks during development, and run `pnpm run ci:local`
+for broad or release-bound work.
 
-- Use the repository's isolated task/worktree workflow from `AGENTS.md`.
-- Preserve unrelated changes and never reset a dirty source checkout.
-- Keep frontend, Rust, packaged-startup, dependency-audit, and release checks separate and visible.
-- Treat generated development and cache artifacts, runtime state, and user curation data as
-  local-only. Local build/bundle outputs are disposable after verification or publication checks.
-  Hosted assets follow the retention policy below.
+[`package.json`](../package.json) is the local command authority.
+[`ci.yml`](../.github/workflows/ci.yml) separately runs frontend quality, Rust quality,
+JavaScript advisory scanning of the pnpm lockfile, RustSec auditing of the Cargo lockfile, and
+Windows packaged-startup smoke. The Windows smoke job and tag release build both run the
+Windows generated-cleanup fixture suite before building. Current advisory jobs have no ignores. The local gate includes
+additional discovery/version/chunk/directive checks. It does not run the hosted advisory jobs
+or Windows startup smoke. Do not treat either local or branch-level green status as proof of a
+tagged release commit's complete checks.
+
+`pnpm run test:agent-task` includes the storage inventory and release retention fixture tests.
+They exercise held orphans, metadata preservation, incomplete measurements, and installer-owner
+protection without live hosted deletion. The separate Windows cleanup suite checks preview/apply
+boundaries in disposable repositories.
 
 ## Definition of done and storage closeout
 
@@ -43,24 +55,81 @@ primary `main` checkout to `origin/main`. Preserve branches. On `CLEANUP_PENDING
 remaining path and recovery evidence and resolve ownership manually. Avoid pruning or recursively
 deleting leftovers as a fallback. Retry the same close only after safe resolution.
 
-## Release gates
+## Current release automation
 
-Use the commands documented in `README.md` and `AGENTS.md`, with `pnpm run ci:local` as the broad
-local gate. Adjacent CI and manual release checks cover version consistency, packaged startup,
-dependency advisories, and updater metadata. The current `release.yml` builds a draft; it does not
-enforce the complete exact-SHA preflight or all adjacent checks before publishing assets.
-Checksums, SBOM, provenance, and the appropriate
-signing requirements are target release-integrity requirements tracked by roadmap tasks
-`.agent/roadmap/tasks/56-version-lock-and-release-gate-correctness.md` and
-`.agent/roadmap/tasks/57-release-supply-chain-and-windows-trust.md`; they are not all currently
-implemented mandatory gates.
+[`release.yml`](../.github/workflows/release.yml) runs on any pushed `v*` tag. It installs pinned
+frontend dependencies and Rust stable, then uses Tauri Action on Windows to build installers and
+updater artifacts. Tauri's build hook builds the frontend. Before building, the workflow runs
+the Windows generated-cleanup fixture suite. It then creates a draft with
+tag `app-v__VERSION__` and title `LightFrame v__VERSION__`, substituting the configured app version.
+The triggering tag and generated release tag are distinct. A hyphen in the triggering tag sets
+the prerelease flag.
 
-A release is not complete merely because a build succeeds: the exact tagged SHA and generated artifacts must be verified by CI and the release evidence reviewed before publication.
+The release workflow does **not** run the full frontend/Rust/advisory/startup gates, wait for
+same-SHA CI success, or validate trigger-tag/manifest equality. The version script checks
+`package.json`, `Cargo.toml`, and `tauri.conf.json`, but not the Cargo.lock root package, release
+tags, or generated updater metadata. These are remaining [task 56](../.agent/roadmap/tasks/56-version-lock-and-release-gate-correctness.md)
+requirements. Task 56 remains open despite version alignment at this baseline.
+
+## Maintainer release procedure
+
+Publishing, tagging, or pushing requires explicit delivery authorization when an agent acts.
+
+1. On a scoped version branch, synchronize `package.json`, `src-tauri/Cargo.toml`,
+   `src-tauri/tauri.conf.json`, and the root `lightframe` entry in `src-tauri/Cargo.lock`.
+   Use Cargo to refresh the lockfile (for example `cargo check --manifest-path src-tauri/Cargo.toml`)
+   and review the diff. Run `pnpm run quality:version` and inspect the lockfile root manually.
+   There is currently no `version:set` script.
+2. Review the version PR and complete required checks before merge. Check the intended exact
+   release commit's frontend, Rust, advisory and Windows startup results, including any new merge
+   commit. The release workflow will not enforce this prerequisite.
+3. With that checked commit and all four version entries at the intended version, push the
+   conventional trigger tag. The following example uses version 8.8.0.
+
+   ```bash
+   git tag v8.8.0
+   git push origin v8.8.0
+   ```
+
+   For preview, use matching semver prerelease manifests and trigger tag, such as
+   `8.8.0-beta.1` / `v8.8.0-beta.1`. The current `v*` trigger does not reject malformed or
+   mismatched tags.
+
+4. Review the resulting `app-v8.8.0` draft or prerelease equivalent. Check its target SHA, build logs,
+   installer assets, updater `latest.json`, version and release notes. Confirm it represents the
+   intended checked commit before publication.
+5. Publish deliberately through GitHub Releases. For example,
+   `gh release edit app-v8.8.0 --draft=false` publishes that stable draft. Draft creation alone
+   does not make an installer publicly available or complete release review.
+
+Local installer generation is described in [local desktop packaging](../.agent/workflows/local-deployment.md).
+
+## Update channels and trust
+
+Stable checks the latest published stable `latest.json`. Publishing an `app-v*` prerelease
+triggers [`preview-channel.yml`](../.github/workflows/preview-channel.yml), which copies its
+manifest to the fixed `app-preview-channel` prerelease. Preview users check both stable and
+preview feeds, choosing the highest semver newer than the installed version. One available feed
+can still supply an update if the other errors. Both failures return an error. The channel selection code is in
+[`update_channels.rs`](../src-tauri/src/update_channels.rs).
+
+The workflow uses Tauri signing secrets and the app config carries the updater public key.
+Update manifests are fetched from fixed HTTPS endpoints and include artifact signatures.
+Installation verifies downloaded artifacts. This is separate from Windows Authenticode signing.
+Mandatory checksums, SBOM, provenance and Windows trust/signing work remain
+[task 57](../.agent/roadmap/tasks/57-release-supply-chain-and-windows-trust.md). A successful
+draft build provides no guarantee that these requirements are met.
 
 ## Data and archival
 
-Do not commit user image collections, generated caches, telemetry snapshots, `.agent/runtime` state,
-or credentials. Use worktrees for temporary implementation rather than sibling source copies.
+Keep generated caches, telemetry snapshots, `.agent/runtime`, credentials and personal image
+collections out of Git. The reviewed pinned test corpus is an explicit fixture exception with its
+own [provenance policy](../test-corpus/README.md). Settings and curation are local user data and must be retained during cache cleanup. Support snapshots may include paths and should be reviewed before sharing.
+
+Retain source history through Git tags and review hosted release assets under the retention policy below. Use task worktrees for
+temporary implementation. Generated-cache cleanup and
+post-merge worktree cleanup follow their separate documented lifecycles. Neither authorizes
+deleting user data or unregistered worktree leftovers.
 
 After publication, verify the exact public tag/SHA, download assets and live stable/preview updater
 manifests, record evidence, then clear local build/bundle outputs when quiescent. Hosted workflow

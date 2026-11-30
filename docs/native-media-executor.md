@@ -15,7 +15,7 @@ There are at most 256 queued physical jobs and 1,024 consumers; 16 queue places 
 reserved for interactive requests. Overflow rejects a request explicitly.
 
 Every invocation has an opaque request ID and optional generation token. Read-only
-generated assets coalesce by command, arguments, cache epoch and generation. A
+generated assets coalesce by session identity, command, arguments, cache epoch and generation. A
 shared job retains independent consumers; removing its final consumer cancels it.
 Edits never coalesce. Abort signals issue `cancel_media_request`; late responses are
 also rejected by the frontend. Short, bounded prearrival cancellation history
@@ -40,6 +40,11 @@ exit indefinitely on an uninterruptible codec. No new threads are spawned per jo
 Diagnostics expose only aggregate class counts, cancellation/coalescing counts,
 and queue/execution p50, p95 and max milliseconds over the latest 512 samples.
 No request IDs or paths are included in these executor metrics.
+
+The implementation lives in [media_executor.rs](../src-tauri/src/media_executor.rs), with
+frontend cancellation in [nativeMedia.ts](../src/services/nativeMedia.ts). The pool accounts
+for media work. Native open/refresh, grant and curation operations also use dedicated
+blocking-runtime calls under the [authority contract](../.agent/architecture/folder-session-authority.md).
 
 Run the deterministic scheduling tests with:
 
