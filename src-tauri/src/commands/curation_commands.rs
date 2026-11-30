@@ -1,5 +1,4 @@
-use crate::curation::{self, ImageCuration, ImageCurationUpdate};
-use std::collections::HashMap;
+use crate::curation::{self, ImageCurationUpdate};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -24,21 +23,6 @@ fn lock_curation_metadata() -> Result<MutexGuard<'static, ()>, String> {
 
 fn unix_timestamp_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
-pub async fn read_curation_metadata_for_paths(
-    app: AppHandle,
-    file_paths: Vec<String>,
-) -> Result<HashMap<String, ImageCuration>, String> {
-    let config_dir = curation_config_dir(&app)?;
-    let operation = crate::authority::current_operation();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::authority::run_captured(operation, || {
-            curation::read_curation_metadata_for_paths(&config_dir, &file_paths)
-        })
-    })
-    .await
-    .map_err(|error| format!("Curation read worker failed: {error}"))?
 }
 
 pub async fn write_image_curation(

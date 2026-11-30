@@ -4,7 +4,9 @@ pub mod commands;
 pub mod history;
 #[cfg(test)]
 mod tests;
-use crate::commands::{image_file_from_path, is_supported_image_path, ImageFile};
+use crate::commands::{
+    image_file_from_metadata, image_file_from_path, is_supported_image_path, ImageFile,
+};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -64,8 +66,12 @@ pub(crate) fn contained(root: &Path, path: &Path) -> bool {
     path_key(path).starts_with(path_key(root))
 }
 fn canonical(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    CANONICAL_CALLS.with(|calls| calls.set(calls.get() + 1));
     dunce::canonicalize(path).map_err(|_| error("PATH_UNAVAILABLE"))
 }
+#[cfg(test)]
+thread_local! { static CANONICAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn directory(path: &Path) -> Result<PathBuf, String> {
     let path = canonical(path)?;
     if !path.is_dir() {
@@ -149,10 +155,28 @@ pub struct NativeDrop {
     pub generation: u64,
 }
 impl Authority {
-    pub fn ensure(&self, window: &str, session_id: &str, write: bool) -> Result<(), String> {
+    // Identity lookup only. Paths are internal routing data until the worker
+    // validates them under the operation lease immediately before filesystem IO.
+    fn resolve_images(
+        &self,
+        window: &str,
+        session_id: &str,
+        image_ids: &[String],
+        write: bool,
+    ) -> Result<(PathBuf, Vec<PathBuf>), String> {
         let mut registry = self.lock()?;
-        active(&mut registry, window, session_id, write)?;
-        Ok(())
+        let session = active_identity(&mut registry, window, session_id, write)?;
+        let paths = image_ids
+            .iter()
+            .map(|image_id| {
+                session
+                    .images
+                    .get(image_id)
+                    .map(|record| record.path.clone())
+                    .ok_or_else(|| error("IMAGE_DENIED"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((session.root.clone(), paths))
     }
     pub fn write_approved_output(
         &self,
@@ -326,41 +350,54 @@ impl Authority {
         image_id: &str,
         write: bool,
     ) -> Result<PathBuf, String> {
-        let mut registry = self.lock()?;
-        let session = active(&mut registry, window, session_id, write)?;
-        let stored = &session.images.get(image_id).ok_or_else(|| error("IMAGE_DENIED"))?.path;
-        let current = canonical(stored)?;
-        if path_key(&current) != path_key(stored)
-            || !contained(&session.root, &current)
-            || !current.is_file()
-            || !is_supported_image_path(&current)
-        {
-            return Err(error("IMAGE_CHANGED"));
-        }
-        // Sidecars are implicitly readable only beside an authorized image. Reject aliases
-        // before metadata/caption/transfer implementations can follow them.
-        let mut sidecars: Vec<_> = ["txt", "caption", "xmp", "TXT", "CAPTION", "XMP"]
-            .into_iter()
-            .map(|extension| current.with_extension(extension))
-            .collect();
-        if let Some(name) = current.file_name().and_then(|v| v.to_str()) {
-            sidecars.push(current.with_file_name(format!("{name}.xmp")));
-            sidecars.push(current.with_file_name(format!("{name}.XMP")));
-        }
-        for sidecar in sidecars {
-            if fs::symlink_metadata(&sidecar).is_ok() {
-                let resolved = canonical(&sidecar)?;
-                if !contained(&session.root, &resolved) || !resolved.is_file() {
-                    return Err(error("SIDECAR_DENIED"));
-                }
-            }
-        }
-        Ok(current)
+        let (root, paths) = self.resolve_images(window, session_id, &[image_id.into()], write)?;
+        validate_root(&root)?;
+        validate_image(&root, &paths[0])
     }
     pub fn root(&self, window: &str, session_id: &str) -> Result<PathBuf, String> {
         let mut registry = self.lock()?;
         Ok(active(&mut registry, window, session_id, true)?.root.clone())
     }
+}
+
+fn validate_image(root: &Path, stored: &Path) -> Result<PathBuf, String> {
+    let current = validate_source(root, stored)?;
+    validate_sidecars(root, &current)?;
+    Ok(current)
+}
+fn validate_source(root: &Path, stored: &Path) -> Result<PathBuf, String> {
+    let current = canonical(stored)?;
+    if path_key(&current) != path_key(stored)
+        || !contained(root, &current)
+        || !current.is_file()
+        || !is_supported_image_path(&current)
+    {
+        return Err(error("IMAGE_CHANGED"));
+    }
+    Ok(current)
+}
+fn validate_sidecars(root: &Path, current: &Path) -> Result<(), String> {
+    // Sidecars are implicitly readable only beside an authorized image. Reject aliases
+    // before metadata/caption/transfer implementations can follow them.
+    let mut sidecars: Vec<_> = ["txt", "caption", "xmp", "TXT", "CAPTION", "XMP"]
+        .into_iter()
+        .map(|extension| current.with_extension(extension))
+        .collect();
+    if let Some(name) = current.file_name().and_then(|v| v.to_str()) {
+        sidecars.push(current.with_file_name(format!("{name}.xmp")));
+        sidecars.push(current.with_file_name(format!("{name}.XMP")));
+    }
+    for sidecar in sidecars {
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            let resolved = canonical(&sidecar)?;
+            if !contained(root, &resolved) || !resolved.is_file() {
+                return Err(error("SIDECAR_DENIED"));
+            }
+        }
+    }
+    Ok(())
+}
+impl Authority {
     pub fn grant_directory(&self, window: &str, path: &Path) -> Result<GrantSnapshot, String> {
         main_only(window)?;
         self.grant(directory(path)?, GrantKind::Directory)
@@ -499,9 +536,10 @@ pub struct Operation {
 }
 impl Operation {
     pub fn validate(&self) -> Result<(), String> {
-        self.authority.ensure(&self.window, &self.session_id, self.write)?;
-        for image in &self.image_ids {
-            self.authority.image(&self.window, &self.session_id, image, self.write)?;
+        let (root, paths) = self.resolve()?;
+        validate_root(&root)?;
+        for path in paths {
+            validate_image(&root, &path)?;
         }
         if let Some((grant, name, image)) = &self.destination {
             self.authority.destination(&self.window, grant, name.as_deref(), *image)?;
@@ -510,6 +548,32 @@ impl Operation {
             self.authority.editor(&self.window, grant)?;
         }
         Ok(())
+    }
+    fn resolve(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        self.authority.resolve_images(&self.window, &self.session_id, &self.image_ids, self.write)
+    }
+    pub(super) fn paths(&self) -> Result<Vec<PathBuf>, String> {
+        self.resolve().map(|(_, paths)| paths)
+    }
+    pub(super) fn thumbnail_identity(&self) -> Result<(u64, Option<String>), String> {
+        let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, paths) = self.resolve()?;
+        validate_root(&root)?;
+        let path = validate_source(&root, &paths[0])?;
+        let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+        Ok((metadata.len(), metadata.modified().ok().map(|time| format!("{time:?}"))))
+    }
+    // Curation reads only fixed config storage, keyed by issued paths. They do
+    // not read the photos or their sidecars, but still require a live root and
+    // keep revocation excluded for the entire store read.
+    pub(super) fn run_curation_read<T>(
+        &self,
+        work: impl FnOnce(Vec<String>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, paths) = self.resolve()?;
+        validate_root(&root)?;
+        work(paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect())
     }
     pub fn run<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
@@ -561,6 +625,22 @@ fn active<'a>(
     id: &str,
     write: bool,
 ) -> Result<&'a mut Session, String> {
+    let session = active_identity(registry, window, id, write)?;
+    validate_root(&session.root)?;
+    Ok(session)
+}
+fn validate_root(root: &Path) -> Result<(), String> {
+    if path_key(&directory(root).map_err(|_| error("ROOT_CHANGED"))?) != path_key(root) {
+        return Err(error("ROOT_CHANGED"));
+    }
+    Ok(())
+}
+fn active_identity<'a>(
+    registry: &'a mut Registry,
+    window: &str,
+    id: &str,
+    write: bool,
+) -> Result<&'a mut Session, String> {
     if write {
         main_only(window)?;
     } else if window != "main" && window != "secondary" {
@@ -571,52 +651,91 @@ fn active<'a>(
         .as_mut()
         .filter(|s| s.id == id && s.created.elapsed() < s.lifetime)
         .ok_or_else(|| error("SESSION_EXPIRED"))?;
-    if path_key(&directory(&session.root).map_err(|_| error("ROOT_CHANGED"))?)
-        != path_key(&session.root)
-    {
-        return Err(error("ROOT_CHANGED"));
-    }
     session.used = Instant::now();
     Ok(session)
 }
 fn scan(session: &mut Session, selected: Option<&Path>) -> Result<Snapshot, String> {
+    let root_key = path_key(&session.root);
     let candidates = fs::read_dir(&session.root)
         .map_err(|_| error("PATH_UNAVAILABLE"))?
         .flatten()
-        .map(|entry| entry.path())
+        .filter_map(|entry| live_entry(&entry, &root_key))
         .collect();
-    populate(session, candidates, selected)?;
+    populate_verified(session, candidates, selected);
     session.complete = true;
     snapshot(session)
+}
+// Windows directory enumeration already supplies metadata. Reparse points
+// (including junctions, not just symlinks) must take the canonical fallback.
+fn ordinary_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 == 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        !metadata.file_type().is_symlink()
+    }
+}
+fn live_entry(entry: &fs::DirEntry, root_key: &Path) -> Option<(PathBuf, ImageFile)> {
+    let path = entry.path();
+    let metadata = entry.metadata().ok()?;
+    if ordinary_entry(&metadata) {
+        let image = image_file_from_metadata(&path, &metadata)?;
+        return Some((path, image));
+    }
+    // Aliases may have a different extension from their canonical target.
+    let path = canonical(&path).ok()?;
+    if !path_key(&path).starts_with(root_key) {
+        return None;
+    }
+    let image = image_file_from_path(&path)?;
+    Some((path, image))
 }
 fn populate(
     session: &mut Session,
     candidates: Vec<PathBuf>,
     selected: Option<&Path>,
 ) -> Result<(), String> {
+    let root_key = path_key(&session.root);
+    let candidates = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let path = canonical(&candidate).ok()?;
+            if !path_key(&path).starts_with(&root_key) {
+                return None;
+            }
+            let metadata = image_file_from_path(&path)?;
+            Some((path, metadata))
+        })
+        .collect();
+    populate_verified(session, candidates, selected);
+    Ok(())
+}
+fn populate_verified(
+    session: &mut Session,
+    candidates: Vec<(PathBuf, ImageFile)>,
+    selected: Option<&Path>,
+) {
     let previous: HashMap<PathBuf, String> =
         session.images.iter().map(|(id, record)| (path_key(&record.path), id.clone())).collect();
     let mut images = HashMap::new();
     let mut seen = HashMap::new();
-    for candidate in candidates {
-        let Ok(path) = canonical(&candidate) else { continue };
-        if !contained(&session.root, &path) {
-            continue;
-        }
-        let Some(source_metadata) = image_file_from_path(&path) else { continue };
+    let selected_key = selected.map(path_key);
+    for (path, source_metadata) in candidates {
         let key = path_key(&path);
         let image_id = previous.get(&key).or_else(|| seen.get(&key)).cloned().unwrap_or_else(id);
-        seen.insert(key, image_id.clone());
-        if selected.is_some_and(|selected| path_key(selected) == path_key(&path)) {
+        if selected_key.as_ref() == Some(&key) {
             session.selected = Some(image_id.clone());
         }
+        seen.insert(key, image_id.clone());
         images.insert(image_id, ImageRecord { path, source_metadata });
     }
     session.images = images;
     if session.selected.as_ref().is_some_and(|selected| !session.images.contains_key(selected)) {
         session.selected = None;
     }
-    Ok(())
 }
 fn snapshot(session: &Session) -> Result<Snapshot, String> {
     let mut images: Vec<_> = session

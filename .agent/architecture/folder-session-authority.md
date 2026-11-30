@@ -8,7 +8,8 @@ boundary protects application IPC and removes the direct opener reveal bypass.
 ## Trust and lifetime
 
 Only the main window can request authority. Backend native file/folder pickers, native OS drop
-events, and process startup arguments (CLI/file association) create sessions. A renderer-supplied
+events, and process startup arguments (CLI/file association) create sessions. Startup discovery and
+folder enumeration run in a blocking worker. A renderer-supplied
 recent path requires a backend native confirmation showing the backend canonical path. Native
 approvals/pickers have one non-queued busy slot, released on success, cancellation, or error.
 An emitted frontend drop/open event cannot create a grant: consuming drops only takes a selection
@@ -32,8 +33,11 @@ from replacing a newer session or reopening after close. The fixed `secondary` w
 active-session reads only; it cannot create sessions/grants, watch, edit, transfer, launch, reveal,
 copy to clipboard, or write settings.
 
-Canonical roots and image records live in Rust. Every operation rechecks the root, canonical image,
-file kind/extension, and sidecar containment, including uppercase and appended XMP conventions.
+Canonical roots and image records live in Rust. Before photo/sidecar IO, workers recheck the root,
+canonical image, file kind/extension, and sidecar containment, including uppercase and appended XMP
+conventions. Admission resolves issued opaque IDs without probing photo paths. Read-only curation
+validates the session, window, issued image IDs, and root under the operation lease in a blocking
+worker; it reads only fixed config storage and does not probe photos or sidecars.
 Windows canonical comparisons ignore case and normalize separators. `dunce::canonicalize` retains
 ordinary drive/UNC display and persistence spelling rather than introducing verbatim prefixes.
 Canonical paths are never accepted back as authorization. Existing path-keyed settings, favorites,
@@ -57,7 +61,10 @@ executables, not scripts masquerading as an editor path.
 
 Media admission captures an internal task-local operation (the renderer cannot deserialize it).
 The executor revalidates that operation immediately before IO, including destination/editor grants;
-its coalescing keys include the session ID. A shared read lease allows parallel decodes, while
+its coalescing keys include the session ID. Thumbnail admission obtains mutation-sensitive source
+identity in a blocking worker under a read lease, checking the root and canonical image before its
+stat; the media worker still validates sidecars and obtains a fresh cache identity stat. A shared
+read lease allows parallel decodes, while
 replacement/close/refresh obtains an exclusive lease. This makes queued work fail after revocation
 and prevents revocation mid-operation. Trash/transfer/editor/reveal workers and curation IO apply
 the same guard. Thumbnail cache identity uses a fresh worker-side stat. External processes with
@@ -66,13 +73,17 @@ a filesystem sandbox against concurrent hostile OS-level rename races.
 
 ## Refresh and opening
 
-The native file-open response can issue the selected image immediately with `needsRefresh=true`.
-Folder open uses existing cached index entries when available, canonicalizing and validating every
-candidate under the selected root before issuing IDs. Out-of-root/deleted/unsupported cached entries
-are ignored. A missing cache uses a live scan. Background refresh enumerates the folder, preserves
+The native file-open response issues only the selected image immediately with `needsRefresh=true`,
+without reading the sibling index. Folder open prefers a live scan using enumerated metadata for
+ordinary entries under the canonical root; reparse points and symlinks use canonical validation.
+Only a failed live enumeration may fall back to existing cached index entries, canonicalizing and
+validating every candidate under the selected root before issuing IDs. Superseded opens do not
+fall back. Out-of-root/deleted/unsupported cached entries are ignored. Verified background refreshes
+and the watcher retain persistent index updates. Background refresh enumerates the folder, preserves
 IDs for unchanged canonical paths (including content modification), removes deleted IDs, and writes
 verified entries to the existing index format. A rename intentionally receives a new image ID;
-selection falls back through existing nearest-surviving navigation behavior. Canonical validation
+selection falls back through existing nearest-surviving navigation behavior. File-open and trusted
+startup/drop background refreshes load curation for newly discovered siblings. Canonical validation
 requires a stat per cached candidate; it does not decode images or scan all siblings before returning
 a single-file selection. Watcher payloads are invalidation hints, followed by authoritative refresh;
 they never mint image IDs. Projector synchronization carries session/image references.
