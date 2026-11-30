@@ -90,6 +90,23 @@ describe('direct curation action feedback', () => {
     });
   });
 
+  it('targets the exact selected image when issued paths differ by case or literal backslash', async () => {
+    const paths = [
+      '/photos/A.png',
+      '/photos/a.png',
+      '/photos/album\\photo.png',
+      '/photos/album/photo.png',
+    ];
+    useViewerStore.setState({ images: paths.map((path) => ({ ...imageA, path })) });
+    const toggleFavorite = vi.fn().mockResolvedValue(undefined);
+    for (const path of paths) {
+      await toggleFavoriteFromUi(path, undefined, toggleFavorite);
+      toggleMarkFromUi(path);
+    }
+    expect(toggleFavorite.mock.calls.map(([path]) => path)).toEqual(paths);
+    expect(useViewerStore.getState().markedPaths).toEqual(paths);
+  });
+
   it('keeps the captured filename and slideshow feedback after navigation and slideshow exit', async () => {
     let resolveWrite!: () => void;
     useCurationStore.setState({

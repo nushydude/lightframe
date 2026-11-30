@@ -8,7 +8,8 @@ import { useSettingsStore } from '../state/settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { confirm, save } from '@tauri-apps/plugin-dialog';
+import { confirm } from '@tauri-apps/plugin-dialog';
+import { grantOutput } from '../services/folderSession';
 import * as tauriCommands from '../services/tauriCommands';
 import * as viewerActions from '../services/viewerActions';
 import { useToastStore } from '../state/toastStore';
@@ -16,6 +17,12 @@ import { useToastStore } from '../state/toastStore';
 const projectorState = vi.hoisted(() => ({
   isProjectorOpen: false,
   refreshProjectorState: vi.fn(),
+}));
+
+vi.mock(import('../services/folderSession'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  grantOutput: vi.fn(),
+  imageReference: vi.fn(() => ({ sessionId: 'session', imageId: 'source-image' })),
 }));
 
 vi.mock('../hooks/useProjectorState', () => ({
@@ -1831,7 +1838,7 @@ describe('ViewerChrome', () => {
       isCropMode: true,
       cropRect: { x: 0.1, y: 0.1, width: 0.4, height: 0.4 },
     });
-    vi.mocked(save).mockResolvedValue(null);
+    vi.mocked(grantOutput).mockResolvedValue(null);
     const saveCopySpy = vi.spyOn(tauriCommands, 'saveCroppedCopy');
 
     const image = document.createElement('img');
@@ -1867,7 +1874,10 @@ describe('ViewerChrome', () => {
       imageSmoothing: 20,
       imageSharpening: 30,
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-scaled.jpg');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-scaled.jpg',
+    });
     const scaleSpy = vi.spyOn(tauriCommands, 'saveScaledCopy').mockResolvedValue(undefined);
 
     const image = document.createElement('img');
@@ -1891,7 +1901,7 @@ describe('ViewerChrome', () => {
 
     expect(scaleSpy).toHaveBeenCalledWith(
       'C:/Images/photo.jpg',
-      'C:/Images/photo-scaled.jpg',
+      { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
       600,
       400,
       20,
@@ -1915,7 +1925,10 @@ describe('ViewerChrome', () => {
       imageSmoothing: 20,
       imageSharpening: 30,
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-scaled.jpg');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-scaled.jpg',
+    });
     const scaleSpy = vi.spyOn(tauriCommands, 'saveScaledCopy').mockResolvedValue(undefined);
 
     const image = document.createElement('img');
@@ -1943,6 +1956,7 @@ describe('ViewerChrome', () => {
         kind: 'scaled-copy',
         sourcePath: 'C:/Images/photo.jpg',
         outputPath: 'C:/Images/photo-scaled.jpg',
+        outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
         width: 600,
         height: 400,
         smoothing: 20,
@@ -1958,6 +1972,7 @@ describe('ViewerChrome', () => {
       kind: 'scaled-copy',
       sourcePath: 'C:/Images/other.jpg',
       outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'existing-output-grant', path: 'C:/Images/photo-scaled.jpg' },
       width: 600,
       height: 400,
       smoothing: 0,
@@ -1976,7 +1991,10 @@ describe('ViewerChrome', () => {
       ],
       currentIndex: 0,
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-scaled.jpg');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-scaled.jpg',
+    });
 
     const image = document.createElement('img');
     Object.defineProperty(image, 'naturalWidth', { value: 1200, configurable: true });
@@ -2088,11 +2106,11 @@ describe('ViewerChrome', () => {
       fireEvent.click(saveButton);
     });
 
-    expect(save).not.toHaveBeenCalled();
+    expect(grantOutput).not.toHaveBeenCalled();
     expect(scaleSpy).not.toHaveBeenCalled();
   });
 
-  it('defaults AVIF scaled exports to JPEG and restricts the save dialog filters', async () => {
+  it('defaults AVIF scaled exports to JPEG when requesting a native output grant', async () => {
     useViewerStore.setState({
       currentImagePath: 'C:/Images/photo.avif',
       images: [
@@ -2106,7 +2124,7 @@ describe('ViewerChrome', () => {
       ],
       currentIndex: 0,
     });
-    vi.mocked(save).mockResolvedValue(null);
+    vi.mocked(grantOutput).mockResolvedValue(null);
 
     const image = document.createElement('img');
     Object.defineProperty(image, 'naturalWidth', { value: 1200, configurable: true });
@@ -2124,15 +2142,7 @@ describe('ViewerChrome', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     });
 
-    expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({
-        defaultPath: 'C:/Images/photo-scaled-1200x800.jpg',
-        filters: expect.arrayContaining([
-          expect.objectContaining({ name: 'JPEG image', extensions: ['jpg', 'jpeg'] }),
-          expect.objectContaining({ name: 'PNG image', extensions: ['png'] }),
-        ]),
-      })
-    );
+    expect(grantOutput).toHaveBeenCalledWith('C:/Images/photo-scaled-1200x800.jpg');
   });
 
   it('rejects unsupported scaled export output extensions from the save dialog', async () => {
@@ -2149,7 +2159,10 @@ describe('ViewerChrome', () => {
       ],
       currentIndex: 0,
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-scaled.heic');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-scaled.heic',
+    });
     const scaleSpy = vi.spyOn(tauriCommands, 'saveScaledCopy').mockResolvedValue(undefined);
 
     const image = document.createElement('img');
@@ -2216,7 +2229,7 @@ describe('ViewerChrome', () => {
       fireEvent.click(saveButton);
     });
 
-    expect(save).not.toHaveBeenCalled();
+    expect(grantOutput).not.toHaveBeenCalled();
     expect(useToastStore.getState().toasts).toHaveLength(0);
     expect(scaleSpy).not.toHaveBeenCalled();
   });
@@ -2263,7 +2276,10 @@ describe('ViewerChrome', () => {
       cropRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.3 },
       rotation: 90,
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-cropped.jpg');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-cropped.jpg',
+    });
     const cropSpy = vi.spyOn(tauriCommands, 'saveCroppedCopy').mockResolvedValue(undefined);
 
     const image = document.createElement('img');
@@ -2286,6 +2302,7 @@ describe('ViewerChrome', () => {
         kind: 'cropped-copy',
         sourcePath: 'C:/Images/photo.jpg',
         outputPath: 'C:/Images/photo-cropped.jpg',
+        outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
         cropRect: { x: 120, y: 160, width: 480, height: 240 },
         rotationDegrees: 90,
         status: 'queued',
@@ -2315,7 +2332,10 @@ describe('ViewerChrome', () => {
       cropRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.3 },
       pendingCropPreview: { x: 0.1, y: 0.2, width: 0.4, height: 0.3 },
     });
-    vi.mocked(save).mockResolvedValue('C:/Images/photo-cropped.jpg');
+    vi.mocked(grantOutput).mockResolvedValue({
+      grantId: 'output-grant',
+      path: 'C:/Images/photo-cropped.jpg',
+    });
     const saveCopySpy = vi.spyOn(tauriCommands, 'saveCroppedCopy').mockResolvedValue(undefined);
     const overwriteSpy = vi.spyOn(tauriCommands, 'overwriteWithCrop').mockResolvedValue(undefined);
 
@@ -2328,7 +2348,7 @@ describe('ViewerChrome', () => {
     expect(saveCopySpy).toHaveBeenCalledWith(
       'C:/Images/photo.jpg',
       { x: 120, y: 160, width: 480, height: 240 },
-      'C:/Images/photo-cropped.jpg',
+      { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
       0
     );
     expect(overwriteSpy).not.toHaveBeenCalled();

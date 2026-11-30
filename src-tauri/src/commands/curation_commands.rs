@@ -26,30 +26,21 @@ fn unix_timestamp_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-#[tauri::command]
-pub async fn read_curation_metadata(
-    app: AppHandle,
-) -> Result<HashMap<String, ImageCuration>, String> {
-    let config_dir = curation_config_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || curation::read_curation_metadata(&config_dir))
-        .await
-        .map_err(|error| format!("Curation read worker failed: {error}"))?
-}
-
-#[tauri::command]
 pub async fn read_curation_metadata_for_paths(
     app: AppHandle,
     file_paths: Vec<String>,
 ) -> Result<HashMap<String, ImageCuration>, String> {
     let config_dir = curation_config_dir(&app)?;
+    let operation = crate::authority::current_operation();
     tauri::async_runtime::spawn_blocking(move || {
-        curation::read_curation_metadata_for_paths(&config_dir, &file_paths)
+        crate::authority::run_captured(operation, || {
+            curation::read_curation_metadata_for_paths(&config_dir, &file_paths)
+        })
     })
     .await
     .map_err(|error| format!("Curation read worker failed: {error}"))?
 }
 
-#[tauri::command]
 pub async fn write_image_curation(
     app: AppHandle,
     file_path: String,
@@ -61,37 +52,25 @@ pub async fn write_image_curation(
         return Err("file_path must not be empty".to_string());
     }
 
-    let _lock = lock_curation_metadata()?;
-    let config_dir = curation_config_dir(&app)?;
-    curation::write_curation_updates(
-        &config_dir,
+    write_image_curation_batch(
+        app,
         vec![ImageCurationUpdate { file_path: normalized_path, favorite, rating }],
-        unix_timestamp_seconds(),
     )
+    .await
 }
 
-#[tauri::command]
 pub async fn write_image_curation_batch(
     app: AppHandle,
     updates: Vec<ImageCurationUpdate>,
 ) -> Result<(), String> {
-    let _lock = lock_curation_metadata()?;
-    let config_dir = curation_config_dir(&app)?;
-    curation::write_curation_updates(&config_dir, updates, unix_timestamp_seconds())
-}
-
-#[tauri::command]
-pub async fn clear_image_curation(app: AppHandle, file_path: String) -> Result<(), String> {
-    let normalized_path = file_path.trim().to_string();
-    if normalized_path.is_empty() {
-        return Err("file_path must not be empty".to_string());
-    }
-
-    let _lock = lock_curation_metadata()?;
-    let config_dir = curation_config_dir(&app)?;
-    curation::write_curation_updates(
-        &config_dir,
-        vec![ImageCurationUpdate { file_path: normalized_path, favorite: false, rating: 0 }],
-        unix_timestamp_seconds(),
-    )
+    let operation = crate::authority::current_operation();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::authority::run_captured(operation, || {
+            let _lock = lock_curation_metadata()?;
+            let config_dir = curation_config_dir(&app)?;
+            curation::write_curation_updates(&config_dir, updates, unix_timestamp_seconds())
+        })
+    })
+    .await
+    .map_err(|error| format!("Curation write worker failed: {error}"))?
 }

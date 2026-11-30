@@ -35,6 +35,57 @@ vi.mock('../services/tauriCommands', () => ({
   getParentFolder: vi.fn(),
 }));
 
+// Backend snapshots replace path scanning as the initial authority phase. These
+// adapters preserve the existing staged-refresh regression fixtures below.
+vi.mock(import('../services/folderSession'), async (original) => {
+  const actual = await original();
+  const commands = await import('../services/tauriCommands');
+  const dialog = await import('@tauri-apps/plugin-dialog');
+  return {
+    ...actual,
+    closeFolderSession: vi.fn().mockResolvedValue(undefined),
+    openFolderSession: vi.fn(async (path?: string) => {
+      const folderPath = path ?? (await dialog.open({ directory: true, multiple: false }));
+      if (!folderPath || typeof folderPath !== 'string') return null;
+      const cached = (await commands.readFolderIndex(folderPath)) ?? [];
+      const images = cached.length ? cached : await commands.refreshFolderIndex(folderPath);
+      return {
+        sessionId: `session-${folderPath}`,
+        folderPath,
+        images: images ?? [],
+        needsRefresh: cached.length > 0,
+      };
+    }),
+    openFileSession: vi.fn(async (path?: string) => {
+      const filePath =
+        path ??
+        (await dialog.open({
+          multiple: false,
+          filters: [{ name: 'Images', extensions: [...SUPPORTED_IMAGE_EXTENSIONS] }],
+        }));
+      if (!filePath || typeof filePath !== 'string') return null;
+      const folderPath = commands.getParentFolder(filePath);
+      return {
+        sessionId: `session-${folderPath}`,
+        folderPath,
+        needsRefresh: true,
+        selectedImageId: 'selected',
+        images: [
+          {
+            image_id: 'selected',
+            session_id: `session-${folderPath}`,
+            path: filePath,
+            file_name: filePath.split('/').pop() ?? '',
+            extension: 'jpg',
+            size_bytes: 0,
+            modified_at: null,
+          },
+        ],
+      };
+    }),
+  };
+});
+
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: vi.fn(),
   confirm: vi.fn(),
@@ -1157,6 +1208,10 @@ describe('useImageNavigation', () => {
     });
     await waitFor(() => expect(moveToTrash).toHaveBeenCalledTimes(1));
 
+    vi.mocked(refreshFolderIndex).mockResolvedValue(
+      images.filter((image) => image.path !== 'c:/test/b.jpg')
+    );
+
     act(() => {
       watcherHandler?.({
         folderPath: 'c:/test',
@@ -1326,6 +1381,10 @@ describe('useImageNavigation', () => {
         completionOrder === 'command-first' ? 'c:/test/f.jpg' : 'c:/test/d.jpg'
       );
 
+      vi.mocked(refreshFolderIndex).mockResolvedValue(
+        images.filter((image) => image.path !== 'c:/test/d.jpg')
+      );
+
       act(() => {
         watcherHandler?.({
           folderPath: 'c:/test',
@@ -1418,6 +1477,10 @@ describe('useImageNavigation', () => {
     });
     await waitFor(() => expect(moveToTrash).toHaveBeenCalledTimes(1));
 
+    vi.mocked(refreshFolderIndex).mockResolvedValue(
+      images.filter((image) => image.path !== 'c:/test/h.jpg')
+    );
+
     act(() => {
       watcherHandler?.({
         folderPath: 'c:/test',
@@ -1485,6 +1548,14 @@ describe('useImageNavigation', () => {
     });
     await waitFor(() => expect(watcherHandler).toBeDefined());
     expect(useViewerStore.getState().currentImagePath).toBe('c:/test/d.jpg');
+
+    vi.mocked(refreshFolderIndex).mockResolvedValue(
+      images.map((image) =>
+        image.path === 'c:/test/d.jpg'
+          ? { ...image, path: 'c:/test/d-renamed.jpg', file_name: 'd-renamed.jpg' }
+          : image
+      )
+    );
 
     act(() => {
       watcherHandler?.({

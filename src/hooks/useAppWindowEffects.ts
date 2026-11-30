@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { isDirectory, updateRecentFoldersJumpList } from '../services/tauriCommands';
+import { updateRecentFoldersJumpList } from '../services/tauriCommands';
+import { consumeDropSession } from '../services/folderSession';
+import { beginSessionIngress, installOpenedSession } from './useImageNavigation';
 import { applyThemePreference } from '../services/themePreference';
 import { configureImageAssetCache } from '../services/imageAssetCache';
 import { configureThumbnailCache } from '../services/thumbnailCache';
@@ -13,6 +15,7 @@ import {
 import { updatePersistedMarkedFolders } from '../services/markedSelectionPersistence';
 import { mainWindowTitle } from '../services/windowTitle';
 import { useSettingsStore } from '../state/settingsStore';
+import { useViewerStore } from '../state/viewerStore';
 import type { PerformanceMode } from '../types/settings';
 import type { ImageCuration } from '../types/curation';
 
@@ -66,8 +69,6 @@ export function useRecentFoldersJumpList({
 }
 
 export function useDragAndDrop({
-  openFolder,
-  openImage,
   setIsDragOver,
 }: {
   openFolder: (path: string) => Promise<void>;
@@ -75,28 +76,39 @@ export function useDragAndDrop({
   setIsDragOver: (value: boolean) => void;
 }) {
   useEffect(() => {
-    const unlistenDrag = listen<{ paths: string[] }>('tauri://drag-drop', async (event) => {
+    let disposed = false;
+    let pendingIngress: ReturnType<typeof beginSessionIngress> | undefined;
+    const unlistenDrag = listen('tauri://drag-drop', async () => {
+      if (disposed) return;
       setIsDragOver(false);
-      const paths = event.payload.paths;
-      if (!paths || paths.length === 0) return;
-
+      const ingress = beginSessionIngress(() => disposed);
+      pendingIngress = ingress;
       try {
-        if (await isDirectory(paths[0])) await openFolder(paths[0]);
-        else await openImage(paths[0]);
+        const snapshot = await consumeDropSession();
+        if (snapshot) await installOpenedSession(snapshot, ingress);
       } catch (error) {
-        console.error('Failed to stat dragged file:', error);
-        await openImage(paths[0]);
+        if (ingress.isCurrent()) {
+          console.error('Failed to open native drop:', error);
+        }
+      } finally {
+        if (ingress.isCurrent()) useViewerStore.getState().setFolderScanning(false);
       }
     });
-    const unlistenDragEnter = listen('tauri://drag-enter', () => setIsDragOver(true));
-    const unlistenDragLeave = listen('tauri://drag-leave', () => setIsDragOver(false));
+    const unlistenDragEnter = listen('tauri://drag-enter', () => {
+      if (!disposed) setIsDragOver(true);
+    });
+    const unlistenDragLeave = listen('tauri://drag-leave', () => {
+      if (!disposed) setIsDragOver(false);
+    });
 
     return () => {
+      disposed = true;
+      pendingIngress?.cancel();
       void unlistenDrag.then((fn) => fn());
       void unlistenDragEnter.then((fn) => fn());
       void unlistenDragLeave.then((fn) => fn());
     };
-  }, [openFolder, openImage, setIsDragOver]);
+  }, [setIsDragOver]);
 }
 
 export function useControlsVisibility({

@@ -1,5 +1,5 @@
 import { useEffect, useState, type RefObject } from 'react';
-import { save } from '@tauri-apps/plugin-dialog';
+import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { getFileName, getImageMetadata, saveScaledCopy } from '../services/tauriCommands';
 import { useEditQueueStore } from '../state/editQueueStore';
 import { useToastStore } from '../state/toastStore';
@@ -23,17 +23,8 @@ const SOURCE_EXTENSIONS = new Set([
 const OUTPUT_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'tif']);
 const SOURCE_MESSAGE = 'Scaled export supports JPEG, PNG, GIF, WebP, BMP, TIFF, and AVIF sources.';
 const OUTPUT_MESSAGE = 'Scaled export can save JPEG, PNG, GIF, WebP, BMP, or TIFF files.';
-const SAVE_FILTERS = [
-  { name: 'JPEG image', extensions: ['jpg', 'jpeg'] },
-  { name: 'PNG image', extensions: ['png'] },
-  { name: 'WebP image', extensions: ['webp'] },
-  { name: 'TIFF image', extensions: ['tif', 'tiff'] },
-  { name: 'BMP image', extensions: ['bmp'] },
-  { name: 'GIF image', extensions: ['gif'] },
-];
-
 interface PreparedScaledCopy {
-  outputPath: string;
+  outputGrant: ResourceGrant;
   width: number;
   height: number;
 }
@@ -235,16 +226,15 @@ export function QualityExportMenu({
       return null;
     }
 
-    const outputPath = await save({
-      filters: SAVE_FILTERS,
-      defaultPath: defaultOutputPath(currentImagePath, parsedWidth, parsedHeight),
-    });
-    if (!outputPath) return null;
-    if (!OUTPUT_EXTENSIONS.has(pathExtension(outputPath))) {
+    const outputGrant = await grantOutput(
+      defaultOutputPath(currentImagePath, parsedWidth, parsedHeight)
+    );
+    if (!outputGrant) return null;
+    if (!OUTPUT_EXTENSIONS.has(pathExtension(outputGrant.path))) {
       pushToast({ title: 'Scale Copy', kind: 'error', message: OUTPUT_MESSAGE });
       return null;
     }
-    return { outputPath, width: parsedWidth, height: parsedHeight };
+    return { outputGrant, width: parsedWidth, height: parsedHeight };
   };
 
   const queueCopy = async () => {
@@ -253,7 +243,8 @@ export function QualityExportMenu({
     const result = enqueueEditJob({
       kind: 'scaled-copy',
       sourcePath: currentImagePath,
-      outputPath: prepared.outputPath,
+      outputPath: prepared.outputGrant.path,
+      outputGrant: prepared.outputGrant,
       width: prepared.width,
       height: prepared.height,
       smoothing,
@@ -272,7 +263,7 @@ export function QualityExportMenu({
     try {
       await saveScaledCopy(
         currentImagePath,
-        prepared.outputPath,
+        prepared.outputGrant,
         prepared.width,
         prepared.height,
         smoothing,
@@ -281,7 +272,7 @@ export function QualityExportMenu({
       pushToast({
         title: 'Scaled Copy Saved',
         kind: 'success',
-        message: `Saved scaled copy to ${prepared.outputPath}`,
+        message: `Saved scaled copy to ${prepared.outputGrant.path}`,
       });
     } catch (error) {
       console.error('Failed to save scaled copy:', error);

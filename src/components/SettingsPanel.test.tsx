@@ -5,8 +5,52 @@ import { SettingsPanel } from './SettingsPanel';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
+import { grantDestination, grantExternalEditor } from '../services/folderSession';
+import * as tauriCommands from '../services/tauriCommands';
+
+vi.mock(import('../services/folderSession'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  grantDestination: vi.fn(),
+  grantExternalEditor: vi.fn(),
+}));
 
 describe('SettingsPanel', () => {
+  it('stores the display path selected by the native destination grant dialog', async () => {
+    const updateSettings = vi
+      .spyOn(useSettingsStore.getState(), 'updateSettings')
+      .mockResolvedValue(true);
+    vi.mocked(grantDestination).mockResolvedValue({ grantId: 'dest-grant', path: 'D:/Picks' });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({
+        quickDestinations: [expect.objectContaining({ path: 'D:/Picks', label: 'Picks' })],
+      })
+    );
+    expect(grantDestination).toHaveBeenCalledWith();
+    updateSettings.mockRestore();
+  });
+
+  it('stores the editor display hint selected by the native editor grant dialog', async () => {
+    const updateSettings = vi
+      .spyOn(useSettingsStore.getState(), 'updateSettings')
+      .mockResolvedValue(true);
+    vi.mocked(grantExternalEditor).mockResolvedValue({
+      grantId: 'editor-grant',
+      path: 'C:/Apps/editor.exe',
+    });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Choose app' }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({
+        externalEditorPath: 'C:/Apps/editor.exe',
+        externalEditorLabel: 'editor',
+      })
+    );
+    expect(grantExternalEditor).toHaveBeenCalledWith();
+    updateSettings.mockRestore();
+  });
+
   beforeEach(() => {
     useSettingsStore.setState((state) => ({
       ...state,
@@ -63,6 +107,22 @@ describe('SettingsPanel', () => {
       expect(screen.getByText('Format Support')).toBeInTheDocument();
     });
   });
+
+  it.each([true, false])(
+    'reports diagnostics saved only when native saving succeeds (%s)',
+    async (saved) => {
+      const saveSnapshot = vi
+        .spyOn(tauriCommands, 'saveDiagnosticsSnapshot')
+        .mockResolvedValueOnce(saved);
+      render(<SettingsPanel />);
+      const saveButton = screen.getByRole('button', { name: 'Save JSON' });
+      fireEvent.click(saveButton);
+      await waitFor(() => expect(saveSnapshot).toHaveBeenCalledWith(expect.any(String)));
+      await waitFor(() => expect(saveButton).toBeEnabled());
+      expect(screen.queryByText('Diagnostics saved') !== null).toBe(saved);
+      saveSnapshot.mockRestore();
+    }
+  );
 
   it('renders the update channel setting', async () => {
     render(<SettingsPanel />);

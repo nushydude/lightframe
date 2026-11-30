@@ -7,7 +7,7 @@ pub use settings_commands::*;
 use crate::atomic_file::{build_unique_sibling_path, replace_file_safely};
 pub use crate::image_metadata::ExifData;
 use crate::media_executor::{MediaExecutor, MediaRequest, Priority};
-use crate::{folder_index, image_resource_policy, native_codecs, thumbnails};
+use crate::{image_resource_policy, native_codecs, thumbnails};
 use image::{GenericImageView, ImageDecoder};
 use libjpeg_turbo_rs::{MarkerCopyMode, TransformOp, TransformOptions};
 use serde::{Deserialize, Serialize};
@@ -734,11 +734,8 @@ fn filesystem_timestamp_token(timestamp: SystemTime) -> String {
 }
 
 /// Check if a path is a directory
-#[tauri::command]
-pub fn is_dir(path: String) -> bool {
-    Path::new(&path).is_dir()
-}
 
+#[cfg(test)]
 fn scan_folder_blocking(folder_path: String) -> Result<Vec<ImageFile>, String> {
     let path = Path::new(&folder_path);
     if !path.is_dir() {
@@ -774,92 +771,6 @@ fn scan_folder_blocking(folder_path: String) -> Result<Vec<ImageFile>, String> {
     sort_scanned_images(&mut images);
 
     Ok(images.into_iter().map(|scanned| scanned.image).collect())
-}
-
-fn resolve_folder_index_path(app: &AppHandle) -> Option<PathBuf> {
-    match app.path().app_cache_dir() {
-        Ok(cache_dir) => Some(folder_index::index_root(&cache_dir)),
-        Err(err) => {
-            eprintln!(
-                "Failed to resolve app cache directory for folder index: {}. Proceeding without persistent folder cache.",
-                err
-            );
-            None
-        }
-    }
-}
-
-/// Scan a folder for supported image files
-#[tauri::command]
-pub async fn scan_folder(folder_path: String) -> Result<Vec<ImageFile>, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_folder_blocking(folder_path))
-        .await
-        .map_err(|err| format!("Scan folder worker failed: {}", err))?
-}
-
-fn read_folder_index_blocking(
-    folder_path: String,
-    index_path: Option<PathBuf>,
-) -> Result<Vec<ImageFile>, String> {
-    let path = Path::new(&folder_path);
-    if !path.is_dir() {
-        return Err(format!("'{}' is not a valid directory", folder_path));
-    }
-
-    let Some(index_path) = index_path else {
-        return Ok(Vec::new());
-    };
-
-    Ok(folder_index::read_folder_images(&index_path, path))
-}
-
-/// Read cached folder contents from the persistent folder index, if available
-#[tauri::command]
-pub async fn read_folder_index(
-    app: AppHandle,
-    folder_path: String,
-) -> Result<Vec<ImageFile>, String> {
-    let index_path = resolve_folder_index_path(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        read_folder_index_blocking(folder_path, index_path)
-    })
-    .await
-    .map_err(|err| format!("Read folder index worker failed: {}", err))?
-}
-
-fn refresh_folder_index_blocking(
-    folder_path: String,
-    index_path: Option<PathBuf>,
-) -> Result<Vec<ImageFile>, String> {
-    let scanned_images = scan_folder_blocking(folder_path.clone())?;
-
-    if let Some(index_path) = index_path {
-        let folder_path_buf = PathBuf::from(&folder_path);
-        if let Err(err) =
-            folder_index::write_folder_images(&index_path, &folder_path_buf, &scanned_images)
-        {
-            eprintln!(
-                "Failed to update persistent folder index for '{}': {}. Returning live scan results anyway.",
-                folder_path, err
-            );
-        }
-    }
-
-    Ok(scanned_images)
-}
-
-/// Refresh folder contents from disk and update the persistent folder index
-#[tauri::command]
-pub async fn refresh_folder_index(
-    app: AppHandle,
-    folder_path: String,
-) -> Result<Vec<ImageFile>, String> {
-    let index_path = resolve_folder_index_path(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_folder_index_blocking(folder_path, index_path)
-    })
-    .await
-    .map_err(|err| format!("Refresh folder index worker failed: {}", err))?
 }
 
 /// Get image metadata (dimensions, format, file size)
@@ -1122,10 +1033,12 @@ pub async fn get_codec_health(
 #[tauri::command]
 pub async fn clear_generated_image_cache(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
     scope: GeneratedCacheCommandScope,
 ) -> Result<thumbnails::GeneratedCacheSummary, String> {
+    crate::authority::main_only(window.label())?;
     let app_cache_dir =
         app.path().app_cache_dir().map_err(|e| format!("Failed to get app cache dir: {}", e))?;
     executor
@@ -1136,7 +1049,8 @@ pub async fn clear_generated_image_cache(
 }
 
 #[tauri::command]
-pub async fn retry_native_codecs() -> Result<usize, String> {
+pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, String> {
+    crate::authority::main_only(window.label())?;
     Ok(thumbnails::clear_raw_native_decode_failure_cache())
 }
 
@@ -1241,7 +1155,6 @@ fn try_lossless_jpeg_rotation_bytes(
 }
 
 /// Get image metadata (dimensions, format, file size)
-#[tauri::command]
 pub async fn get_image_metadata(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -1255,7 +1168,6 @@ pub async fn get_image_metadata(
 }
 
 /// Read a same-basename LoRA caption sidecar (`.txt`, then `.caption`) when present.
-#[tauri::command]
 pub async fn get_image_caption(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -1269,7 +1181,6 @@ pub async fn get_image_caption(
 }
 
 /// Read bounded ComfyUI Prompt/workflow text from PNG chunks without decoding image pixels.
-#[tauri::command]
 pub async fn get_embedded_comfy_metadata(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -1331,7 +1242,6 @@ fn get_preview_image_blocking_admitted(
     )
 }
 
-#[tauri::command]
 pub async fn get_preview_image(
     app: AppHandle,
     executor: tauri::State<'_, MediaExecutor>,
@@ -1432,7 +1342,6 @@ fn tile_source_dimensions(path: &Path) -> Result<(u32, u32), String> {
     )
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)] // Preserve existing IPC fields plus executor/request metadata.
 pub async fn get_image_tile(
     app: AppHandle,
@@ -1466,49 +1375,6 @@ pub async fn get_image_tile(
             )
         })
         .await
-}
-
-fn diagnostics_export_path(path: &str) -> Result<PathBuf, String> {
-    let normalized_path = path.trim();
-    if normalized_path.is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-
-    let target_path = PathBuf::from(normalized_path);
-    let file_name = target_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "Diagnostics path must include a valid file name".to_string())?;
-
-    if !file_name.starts_with("lightframe-diagnostics-") || !file_name.ends_with(".json") {
-        return Err(
-            "Diagnostics export must use a lightframe-diagnostics-*.json file name".to_string()
-        );
-    }
-
-    let parent = target_path.parent().ok_or_else(|| {
-        "Diagnostics export must target a file inside an existing folder".to_string()
-    })?;
-    if !parent.is_dir() {
-        return Err("Diagnostics export folder does not exist".to_string());
-    }
-
-    Ok(target_path)
-}
-
-#[tauri::command]
-pub async fn save_diagnostics_snapshot(path: String, content: String) -> Result<(), String> {
-    let target_path = diagnostics_export_path(&path)?;
-    if content.len() > 4 * 1024 * 1024 {
-        return Err("Diagnostics export is unexpectedly large".to_string());
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        fs::write(&target_path, content)
-            .map_err(|e| format!("Failed to save diagnostics snapshot: {}", e))
-    })
-    .await
-    .map_err(|err| format!("Diagnostics export worker failed: {}", err))?
 }
 
 fn build_copy_name(file_stem: &str, extension: &str, attempt: u32) -> String {
@@ -1623,6 +1489,16 @@ fn existing_matching_destination(
     let preferred_path = build_destination_candidate_path(source_path, destination_folder, None)?;
     if !destination_entry_exists(&preferred_path)? {
         return Ok(None);
+    }
+
+    // Content deduplication must never read through a destination alias outside
+    // the native-selected directory (including an existing reparse-point file).
+    let resolved = dunce::canonicalize(&preferred_path).map_err(|error| error.to_string())?;
+    let parent = dunce::canonicalize(destination_folder).map_err(|error| error.to_string())?;
+    if !crate::authority::contained(&parent, &resolved)
+        || crate::authority::path_key(&resolved) != crate::authority::path_key(&preferred_path)
+    {
+        return Err("AUTHORITY_OUTPUT_ALIAS".into());
     }
 
     if paths_match(source_path, &preferred_path)
@@ -1802,7 +1678,7 @@ fn move_image_to_folder_blocking(
     Err("Unable to resolve a unique destination file name".to_string())
 }
 
-fn transfer_images_to_folder_blocking(
+pub(crate) fn transfer_images_to_folder_blocking(
     file_paths: Vec<String>,
     destination_folder: String,
     mode: ImageTransferMode,
@@ -1827,49 +1703,6 @@ fn transfer_images_to_folder_blocking(
     }
 
     ImageTransferResult { successes, failures }
-}
-
-/// Move a file to the OS trash / recycle bin
-#[tauri::command]
-pub async fn move_to_trash(file_path: String) -> Result<(), String> {
-    trash::delete(&file_path).map_err(|e| format!("Failed to move file to trash: {}", e))
-}
-
-#[tauri::command]
-pub async fn copy_image_to_folder(
-    file_path: String,
-    destination_folder: String,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        copy_image_to_folder_blocking(file_path, destination_folder)
-    })
-    .await
-    .map_err(|err| format!("Copy image worker failed: {}", err))?
-}
-
-#[tauri::command]
-pub async fn move_image_to_folder(
-    file_path: String,
-    destination_folder: String,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        move_image_to_folder_blocking(file_path, destination_folder)
-    })
-    .await
-    .map_err(|err| format!("Move image worker failed: {}", err))?
-}
-
-#[tauri::command]
-pub async fn transfer_images_to_folder(
-    file_paths: Vec<String>,
-    destination_folder: String,
-    mode: ImageTransferMode,
-) -> Result<ImageTransferResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        transfer_images_to_folder_blocking(file_paths, destination_folder, mode)
-    })
-    .await
-    .map_err(|err| format!("Transfer images worker failed: {}", err))
 }
 
 /// Copy an image file to the OS clipboard
@@ -1902,7 +1735,6 @@ fn copy_image_to_clipboard_blocking(file_path: String) -> Result<(), String> {
 }
 
 /// Copy an image file to the OS clipboard
-#[tauri::command]
 pub async fn copy_image_to_clipboard(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -1915,7 +1747,7 @@ pub async fn copy_image_to_clipboard(
         .await
 }
 
-fn open_in_external_application_blocking(
+pub(crate) fn open_in_external_application_blocking(
     file_path: String,
     application_path: String,
 ) -> Result<(), String> {
@@ -1952,19 +1784,6 @@ fn open_in_external_application_blocking(
         .map_err(|err| format!("Failed to launch external application: {}", err))?;
 
     Ok(())
-}
-
-/// Open an image in a specific external application
-#[tauri::command]
-pub async fn open_in_external_application(
-    file_path: String,
-    application_path: String,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        open_in_external_application_blocking(file_path, application_path)
-    })
-    .await
-    .map_err(|err| format!("Open external application worker failed: {}", err))?
 }
 
 /// Rotate an image file on disk and save it
@@ -2048,7 +1867,6 @@ fn save_rotated_image_blocking(file_path: String, rotation_degrees: i32) -> Resu
 }
 
 /// Rotate an image file on disk and save it
-#[tauri::command]
 pub async fn save_rotated_image(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -2515,7 +2333,6 @@ fn overwrite_with_crop_blocking(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn save_cropped_copy(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -2531,7 +2348,6 @@ pub async fn save_cropped_copy(
         .await
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)] // Preserve existing IPC fields plus executor/request metadata.
 pub async fn save_scaled_copy(
     executor: tauri::State<'_, MediaExecutor>,
@@ -2550,7 +2366,6 @@ pub async fn save_scaled_copy(
         .await
 }
 
-#[tauri::command]
 pub async fn overwrite_with_crop(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
@@ -2585,7 +2400,6 @@ fn get_thumbnail_blocking(
 }
 
 /// Generate a small cached thumbnail asset for high-performance navigation
-#[tauri::command]
 pub async fn get_thumbnail(
     app: AppHandle,
     executor: tauri::State<'_, MediaExecutor>,
@@ -2603,7 +2417,9 @@ pub async fn get_thumbnail(
     ));
     executor
         .execute(request, Priority::VisibleThumbnail, key, move || {
-            get_thumbnail_blocking(file_path, size_bytes, modified_at, app_cache_dir, generation)
+            // The queue may outlive a watcher event. Cache identity always uses a
+            // fresh filesystem stat at execution, never renderer metadata hints.
+            get_thumbnail_blocking(file_path, None, None, app_cache_dir, generation)
         })
         .await
 }
@@ -2611,7 +2427,6 @@ pub async fn get_thumbnail(
 /// Extract EXIF metadata from an image.
 pub use crate::image_metadata::get_exif_metadata_blocking;
 
-#[tauri::command]
 pub async fn get_exif_metadata(
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,

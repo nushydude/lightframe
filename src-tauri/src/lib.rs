@@ -1,4 +1,5 @@
 mod atomic_file;
+mod authority;
 mod commands;
 mod curation;
 mod display_inhibition;
@@ -34,8 +35,17 @@ fn release_slideshow_display_inhibition(
 
 #[tauri::command]
 async fn update_recent_folders_jump_list(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     recent_folders: Vec<commands::RecentFolder>,
 ) -> Result<Vec<String>, String> {
+    authority::main_only(window.label())?;
+    if app.config().identifier != "com.lightframe.app" {
+        return Ok(Vec::new());
+    }
+    let Some(recent_folders) = authority::history::jump_list_entries(&app, recent_folders)? else {
+        return Ok(Vec::new());
+    };
     tauri::async_runtime::spawn_blocking(move || {
         windows_jump_list::update_recent_folders_jump_list(recent_folders)
     })
@@ -64,9 +74,12 @@ pub fn run() {
     executor.install_global();
     builder
         .manage(executor)
+        .manage(authority::Authority::default())
         .manage(display_inhibition::DisplayInhibition::default())
-        .setup(|_| {
-            windows_shortcuts::repair_lightframe_shortcuts_async();
+        .setup(|app| {
+            if app.config().identifier == "com.lightframe.app" {
+                windows_shortcuts::repair_lightframe_shortcuts_async();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -74,7 +87,15 @@ pub fn run() {
                 return;
             }
 
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if let Some(path) = paths.first() {
+                    let state = window.app_handle().state::<authority::Authority>();
+                    let _ = state.queue_native_drop("main", path);
+                }
+            }
+
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                window.app_handle().state::<authority::Authority>().revoke_window("main");
                 if let Some(inhibition) =
                     window.app_handle().try_state::<display_inhibition::DisplayInhibition>()
                 {
@@ -91,41 +112,45 @@ pub fn run() {
             media_executor::cancel_media_request,
             media_executor::configure_media_executor,
             media_executor::get_media_executor_stats,
-            commands::is_dir,
-            commands::scan_folder,
-            folder_watcher::watch_folder,
-            folder_watcher::unwatch_folder,
-            commands::read_folder_index,
-            commands::refresh_folder_index,
-            commands::get_image_metadata,
-            commands::get_image_caption,
-            commands::get_embedded_comfy_metadata,
+            authority::commands::open_folder_session,
+            authority::commands::open_file_session,
+            authority::commands::get_folder_session,
+            authority::commands::refresh_folder_session,
+            authority::commands::close_folder_session,
+            authority::commands::take_startup_session,
+            authority::commands::consume_drop_session,
+            authority::commands::grant_destination,
+            authority::commands::grant_output,
+            authority::commands::grant_external_editor,
+            authority::commands::watch_folder,
+            authority::commands::unwatch_folder,
+            authority::commands::get_image_metadata,
+            authority::commands::get_image_caption,
+            authority::commands::get_embedded_comfy_metadata,
             commands::get_codec_health,
             commands::clear_generated_image_cache,
             commands::retry_native_codecs,
-            commands::get_preview_image,
-            commands::get_image_tile,
+            authority::commands::get_preview_image,
+            authority::commands::get_image_tile,
             commands::read_settings,
             commands::write_settings,
             update_channels::check_update_channel,
-            commands::save_diagnostics_snapshot,
-            commands::read_curation_metadata,
-            commands::read_curation_metadata_for_paths,
-            commands::write_image_curation,
-            commands::write_image_curation_batch,
-            commands::clear_image_curation,
-            commands::move_to_trash,
-            commands::copy_image_to_folder,
-            commands::move_image_to_folder,
-            commands::transfer_images_to_folder,
-            commands::copy_image_to_clipboard,
-            commands::open_in_external_application,
-            commands::get_exif_metadata,
-            commands::save_rotated_image,
-            commands::save_cropped_copy,
-            commands::save_scaled_copy,
-            commands::overwrite_with_crop,
-            commands::get_thumbnail,
+            authority::commands::save_diagnostics_snapshot,
+            authority::commands::read_curation_metadata_for_paths,
+            authority::commands::write_image_curation,
+            authority::commands::write_image_curation_batch,
+            authority::commands::clear_image_curation,
+            authority::commands::move_to_trash,
+            authority::commands::transfer_images_to_folder,
+            authority::commands::copy_image_to_clipboard,
+            authority::commands::open_in_external_application,
+            authority::commands::reveal_image,
+            authority::commands::get_exif_metadata,
+            authority::commands::save_rotated_image,
+            authority::commands::save_cropped_copy,
+            authority::commands::save_scaled_copy,
+            authority::commands::overwrite_with_crop,
+            authority::commands::get_thumbnail,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

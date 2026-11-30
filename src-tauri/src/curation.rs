@@ -10,6 +10,132 @@ const STORE_DIRECTORY_NAME: &str = "curation";
 const JOURNAL_FILE_NAME: &str = "pending.json";
 const LOCK_FILE_NAME: &str = "store.lock";
 
+// Derived Windows alias lookup only: fixed 2 MiB per store, at most two stores.
+// Membership collisions can add shard reads; full exact/unique matching below
+// still decides identity. The persisted curation format is unchanged.
+#[cfg(windows)]
+const ALIAS_FILTER_WORDS: usize = 1024;
+#[cfg(windows)]
+#[derive(Default)]
+struct AliasShardFilter {
+    bits: Vec<u64>,
+    populated: bool,
+}
+#[cfg(windows)]
+impl AliasShardFilter {
+    fn from_metadata(metadata: HashMap<String, ImageCuration>) -> Self {
+        let mut filter =
+            Self { bits: vec![0; ALIAS_FILTER_WORDS], populated: !metadata.is_empty() };
+        for entry in metadata.values() {
+            for position in alias_positions(&entry.path) {
+                filter.bits[position / 64] |= 1 << (position % 64);
+            }
+        }
+        filter
+    }
+    fn may_contain(&self, positions: [usize; 3]) -> bool {
+        self.populated
+            && positions
+                .iter()
+                .all(|position| self.bits[position / 64] & (1 << (position % 64)) != 0)
+    }
+}
+#[cfg(windows)]
+fn alias_positions(path: &str) -> [usize; 3] {
+    let hash =
+        normalize_lookup_path(path).as_bytes().iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+    [hash, hash.rotate_left(21), hash.rotate_left(43)]
+        .map(|value| value as usize & (ALIAS_FILTER_WORDS * 64 - 1))
+}
+#[cfg(windows)]
+type ShardStamp = Option<(u64, Option<std::time::SystemTime>)>;
+#[cfg(windows)]
+struct AliasShardIndex {
+    filters: Vec<AliasShardFilter>,
+    stamps: Vec<ShardStamp>,
+}
+#[cfg(windows)]
+static ALIAS_SHARD_INDEXES: Mutex<std::collections::VecDeque<(PathBuf, AliasShardIndex)>> =
+    Mutex::new(std::collections::VecDeque::new());
+#[cfg(windows)]
+fn shard_stamp(path: &Path) -> ShardStamp {
+    fs::metadata(path).ok().map(|metadata| (metadata.len(), metadata.modified().ok()))
+}
+#[cfg(windows)]
+fn refresh_alias_shard(config_dir: &Path, index: &mut AliasShardIndex, id: u8) {
+    let path = shard_path(config_dir, id);
+    let metadata = read_shard_metadata_file(&path).unwrap_or_else(|error| {
+        eprintln!("{error}. Skipping unavailable curation alias shard.");
+        HashMap::new()
+    });
+    index.filters[id as usize] = AliasShardFilter::from_metadata(metadata);
+    index.stamps[id as usize] = shard_stamp(&path);
+}
+#[cfg(windows)]
+fn refresh_changed_alias_shards(config_dir: &Path, index: &mut AliasShardIndex) -> usize {
+    let mut refreshed = 0;
+    for id in 0..=u8::MAX {
+        if index.filters[id as usize].bits.is_empty()
+            || index.stamps[id as usize] != shard_stamp(&shard_path(config_dir, id))
+        {
+            refresh_alias_shard(config_dir, index, id);
+            refreshed += 1;
+        }
+    }
+    refreshed
+}
+#[cfg(windows)]
+fn alias_candidate_shards(config_dir: &Path, paths: &[String]) -> HashSet<u8> {
+    let key = crate::authority::path_key(config_dir);
+    let mut indexes = ALIAS_SHARD_INDEXES.lock().unwrap_or_else(|error| error.into_inner());
+    let position = indexes.iter().position(|(stored, _)| stored == &key);
+    let mut index = position
+        .and_then(|position| indexes.remove(position))
+        .map(|(_, index)| index)
+        .unwrap_or_else(|| AliasShardIndex {
+            filters: (0..256).map(|_| AliasShardFilter::default()).collect(),
+            stamps: vec![None; 256],
+        });
+    refresh_changed_alias_shards(config_dir, &mut index);
+    let positions: Vec<_> = paths.iter().map(|path| alias_positions(path)).collect();
+    let shards = index
+        .filters
+        .iter()
+        .enumerate()
+        .filter_map(|(id, filter)| {
+            positions.iter().any(|positions| filter.may_contain(*positions)).then_some(id as u8)
+        })
+        .collect();
+    indexes.push_front((key, index));
+    indexes.truncate(2);
+    shards
+}
+#[cfg(windows)]
+fn refresh_written_alias_shards(config_dir: &Path, updates: &[ImageCurationUpdate]) {
+    let key = crate::authority::path_key(config_dir);
+    let mut indexes = ALIAS_SHARD_INDEXES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, index)) = indexes.iter_mut().find(|(stored, _)| stored == &key) {
+        for id in updates.iter().map(|update| shard_id(&update.file_path)).collect::<HashSet<_>>() {
+            refresh_alias_shard(config_dir, index, id);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn unique_alias_targets(paths: &[String]) -> HashMap<String, Option<String>> {
+    let mut targets = HashMap::new();
+    for path in paths {
+        let entry =
+            targets.entry(normalize_lookup_path(path)).or_insert_with(|| Some(path.clone()));
+        if entry.as_ref() != Some(path) {
+            *entry = None;
+        }
+    }
+    targets
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(crate) struct ImageCuration {
     pub path: String,
@@ -71,6 +197,7 @@ fn shard_path(config_dir: &Path, id: u8) -> PathBuf {
     store_directory(config_dir).join(format!("{id:02x}.json"))
 }
 
+#[cfg(test)]
 fn parse_shard_id(path: &Path) -> Option<u8> {
     let file_name = path.file_name()?.to_str()?;
     let hex = file_name.strip_suffix(".json")?;
@@ -516,6 +643,7 @@ fn prepare_store(config_dir: &Path) -> Result<(), String> {
     recover_pending_journal(config_dir)
 }
 
+#[cfg(test)]
 pub(crate) fn read_curation_metadata(
     config_dir: &Path,
 ) -> Result<HashMap<String, ImageCuration>, String> {
@@ -531,38 +659,130 @@ pub(crate) fn read_curation_metadata_for_paths(
 ) -> Result<HashMap<String, ImageCuration>, String> {
     let _store_lock = acquire_store_lock(config_dir)?;
     prepare_store(config_dir)?;
+    #[cfg(not(windows))]
     let requested = file_paths
         .iter()
         .map(|path| path.trim())
         .filter(|path| !path.is_empty())
         .map(normalize_lookup_path)
         .collect::<HashSet<_>>();
-    let shard_ids = file_paths
-        .iter()
-        .flat_map(|path| [path.clone(), path.replace('\\', "/"), path.to_lowercase()])
-        .map(|path| shard_id(path.trim()))
-        .collect::<HashSet<_>>();
+    #[cfg(not(windows))]
+    let shard_ids = file_paths.iter().map(|path| shard_id(path.trim())).collect::<HashSet<_>>();
+    #[cfg(windows)]
+    let shard_ids = alias_candidate_shards(config_dir, file_paths);
+    #[cfg(windows)]
+    let requested_aliases: HashSet<_> =
+        file_paths.iter().map(|path| normalize_lookup_path(path)).collect();
     let mut metadata = HashMap::new();
     for id in shard_ids {
         let path = shard_path(config_dir, id);
         match read_shard_metadata_file(&path) {
-            Ok(shard) => metadata.extend(
-                shard
-                    .into_iter()
-                    .filter(|(_, value)| requested.contains(&normalize_lookup_path(&value.path))),
-            ),
+            Ok(shard) => {
+                #[cfg(not(windows))]
+                metadata.extend(
+                    shard.into_iter().filter(|(_, value)| {
+                        requested.contains(&normalize_lookup_path(&value.path))
+                    }),
+                );
+                #[cfg(windows)]
+                metadata.extend(shard.into_iter().filter(|(_, entry)| {
+                    requested_aliases.contains(&normalize_lookup_path(&entry.path))
+                }));
+            }
             Err(error) => {
                 eprintln!("{error}. Skipping this shard while loading healthy curation data.")
             }
         }
     }
-    Ok(metadata)
+    #[cfg(windows)]
+    {
+        Ok(resolve_windows_curation_aliases(metadata, file_paths))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(metadata)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_curation_aliases(
+    metadata: HashMap<String, ImageCuration>,
+    requested: &[String],
+) -> HashMap<String, ImageCuration> {
+    let exact: HashSet<_> = requested.iter().collect();
+    let targets = unique_alias_targets(requested);
+    let mut resolved = HashMap::<String, (bool, ImageCuration)>::new();
+    for entry in metadata.into_values() {
+        let is_exact = exact.contains(&entry.path);
+        let target = if is_exact {
+            Some(&entry.path)
+        } else {
+            targets.get(&normalize_lookup_path(&entry.path)).and_then(Option::as_ref)
+        };
+        let Some(target) = target else { continue };
+        let replace = resolved.get(target).is_none_or(|(previous_exact, previous)| {
+            (is_exact && !previous_exact)
+                || (is_exact == *previous_exact
+                    && (entry.updated_at, &entry.path) > (previous.updated_at, &previous.path))
+        });
+        if replace {
+            resolved.insert(target.clone(), (is_exact, entry));
+        }
+    }
+    resolved
+        .into_iter()
+        .map(|(path, (_, mut entry))| {
+            entry.path = path.clone();
+            (path, entry)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn remove_historical_alias_updates(
+    config_dir: &Path,
+    updates: Vec<ImageCurationUpdate>,
+) -> Vec<ImageCurationUpdate> {
+    let paths: Vec<_> = updates.iter().map(|update| update.file_path.clone()).collect();
+    let exact: HashSet<_> = paths.iter().collect();
+    let targets = unique_alias_targets(&paths);
+    let mut clears = Vec::new();
+    for id in alias_candidate_shards(config_dir, &paths) {
+        if let Ok(metadata) = read_shard_metadata_file(&shard_path(config_dir, id)) {
+            for entry in metadata.into_values() {
+                if !exact.contains(&entry.path)
+                    && targets.get(&normalize_lookup_path(&entry.path)).is_some_and(Option::is_some)
+                {
+                    clears.push(ImageCurationUpdate {
+                        file_path: entry.path,
+                        favorite: false,
+                        rating: 0,
+                    });
+                }
+            }
+        }
+    }
+    clears.extend(updates);
+    clears
 }
 
 fn normalize_lookup_path(path: &str) -> String {
-    path.trim().replace('\\', "/").to_lowercase()
+    #[cfg(windows)]
+    {
+        let path = path.trim().replace('\\', "/").to_lowercase();
+        if let Some(unc) = path.strip_prefix("//?/unc/") {
+            format!("//{unc}")
+        } else {
+            path.strip_prefix("//?/").unwrap_or(&path).to_owned()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.trim().to_owned()
+    }
 }
 
+#[cfg(test)]
 fn read_curation_metadata_locked(
     config_dir: &Path,
 ) -> Result<HashMap<String, ImageCuration>, String> {
@@ -598,12 +818,16 @@ pub(crate) fn write_curation_updates(
 
     let _store_lock = acquire_store_lock(config_dir)?;
     prepare_store(config_dir)?;
+    #[cfg(windows)]
+    let updates = remove_historical_alias_updates(config_dir, updates);
     let journal = CurationJournal { updated_at, updates };
     let journal_content = serde_json::to_string(&journal)
         .map_err(|error| format!("Failed to serialize curation journal: {error}"))?;
     let path = journal_path(config_dir);
     write_text_file_atomically(&path, &journal_content, "curation journal")?;
     apply_updates(config_dir, &journal)?;
+    #[cfg(windows)]
+    refresh_written_alias_shards(config_dir, &journal.updates);
     fs::remove_file(&path).map_err(|error| format!("Failed to clear curation journal: {error}"))
 }
 
@@ -615,6 +839,96 @@ mod tests {
 
     fn update(path: &str, favorite: bool, rating: i32) -> ImageCurationUpdate {
         ImageCurationUpdate { file_path: path.to_string(), favorite, rating }
+    }
+
+    #[cfg(windows)]
+    fn seed_historical_records(config: &Path, records: &[(&str, u8, u64)]) {
+        prepare_store(config).unwrap();
+        let mut shards = HashMap::<u8, HashMap<String, ImageCuration>>::new();
+        for (path, rating, updated_at) in records {
+            shards.entry(shard_id(path)).or_default().insert(
+                (*path).into(),
+                ImageCuration {
+                    path: (*path).into(),
+                    favorite: true,
+                    rating: *rating,
+                    updated_at: *updated_at,
+                },
+            );
+        }
+        for (id, records) in shards {
+            write_metadata_file(&shard_path(config, id), &records).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_historical_aliases_restore_edit_and_clear_without_data_migration() {
+        let dir = tempdir().unwrap();
+        let canonical = r"C:\Photos\Portrait.png";
+        let historical = "c:/PHOTOS/portrait.PNG";
+        seed_historical_records(dir.path(), &[(historical, 4, 10)]);
+        let requested = vec![canonical.to_owned()];
+        let restored = read_curation_metadata_for_paths(dir.path(), &requested).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[canonical].path, canonical);
+        assert_eq!(restored[canonical].rating, 4);
+        assert!(restored[canonical].favorite);
+
+        write_curation_updates(dir.path(), vec![update(canonical, false, 2)], 20).unwrap();
+        let edited = read_curation_metadata_for_paths(dir.path(), &requested).unwrap();
+        assert_eq!(edited[canonical].rating, 2);
+        assert!(!edited[canonical].favorite);
+        assert!(!read_curation_metadata(dir.path()).unwrap().contains_key(historical));
+        write_curation_updates(dir.path(), vec![update(canonical, false, 0)], 30).unwrap();
+        assert!(read_curation_metadata_for_paths(dir.path(), &requested).unwrap().is_empty());
+        assert!(read_curation_metadata(dir.path()).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_resolution_prefers_exact_and_requires_unique_authorized_target() {
+        let dir = tempdir().unwrap();
+        let canonical = r"C:\Photos\Portrait.png";
+        let historical = "c:/PHOTOS/portrait.PNG";
+        seed_historical_records(dir.path(), &[(canonical, 2, 10), (historical, 5, 20)]);
+        let exact = read_curation_metadata_for_paths(dir.path(), &[canonical.into()]).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[canonical].rating, 2);
+        let ambiguous = read_curation_metadata_for_paths(
+            dir.path(),
+            &[r"C:\PHOTOS\PORTRAIT.PNG".into(), "c:/photos/Portrait.png".into()],
+        )
+        .unwrap();
+        assert!(ambiguous.is_empty());
+        let unrelated =
+            read_curation_metadata_for_paths(dir.path(), &[r"C:\Photos\Another.png".into()])
+                .unwrap();
+        assert!(unrelated.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_shard_index_reuses_unchanged_shards_and_refreshes_only_changed_data() {
+        let dir = tempdir().unwrap();
+        let historical = "c:/PHOTOS/portrait.PNG";
+        seed_historical_records(dir.path(), &[(historical, 4, 10)]);
+        let mut index = AliasShardIndex {
+            filters: (0..256).map(|_| AliasShardFilter::default()).collect(),
+            stamps: vec![None; 256],
+        };
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 256);
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 0);
+        assert!(index.filters[shard_id(historical) as usize]
+            .may_contain(alias_positions(r"C:\Photos\Portrait.png")));
+        fs::remove_file(shard_path(dir.path(), shard_id(historical))).unwrap();
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 1);
+        assert!(!index.filters[shard_id(historical) as usize]
+            .may_contain(alias_positions(r"C:\Photos\Portrait.png")));
+        assert_eq!(
+            index.filters.iter().map(|filter| filter.bits.len() * size_of::<u64>()).sum::<usize>(),
+            2 * 1024 * 1024
+        );
     }
 
     #[test]

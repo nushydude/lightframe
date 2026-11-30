@@ -301,8 +301,18 @@ impl MediaExecutor {
         if priority == Priority::ExplicitEdit {
             request.priority = priority;
         }
-        let receiver =
-            self.enqueue(request, key, Box::new(move || work().map(|v| Arc::new(v) as Value)))?;
+        let operation = crate::authority::current_operation();
+        let key = key.map(|key| match &operation {
+            Some(operation) => format!("{}:{key}", operation.session_id),
+            None => key,
+        });
+        let receiver = self.enqueue(
+            request,
+            key,
+            Box::new(move || {
+                crate::authority::run_captured(operation, work).map(|v| Arc::new(v) as Value)
+            }),
+        )?;
         let result = receiver.await.map_err(|_| "Media worker disconnected".to_string())??;
         result.downcast_ref::<T>().cloned().ok_or_else(|| "Media result type mismatch".into())
     }

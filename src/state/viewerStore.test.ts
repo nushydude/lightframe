@@ -73,17 +73,17 @@ describe('viewerStore', () => {
     expect(useViewerStore.getState().gridThumbnailSize).toBe(140);
   });
 
-  it('adds and removes selected marks by normalized identity without pruning unrelated paths', () => {
+  it('adds and removes selected marks by exact identity without pruning unrelated paths', () => {
     useViewerStore.setState({ markedPaths: ['C:/images/outside-search.jpg', 'D:/other.jpg'] });
     useViewerStore.getState().updateMarkedPaths(['c:\\images\\selected.jpg'], true);
-    useViewerStore.getState().updateMarkedPaths(['C:/IMAGES/SELECTED.JPG'], true);
+    useViewerStore.getState().updateMarkedPaths(['c:\\images\\selected.jpg'], true);
     expect(useViewerStore.getState().markedPaths).toEqual([
       'C:/images/outside-search.jpg',
       'D:/other.jpg',
       'c:\\images\\selected.jpg',
     ]);
 
-    useViewerStore.getState().updateMarkedPaths(['C:/images/selected.jpg'], false);
+    useViewerStore.getState().updateMarkedPaths(['c:\\images\\selected.jpg'], false);
     expect(useViewerStore.getState().markedPaths).toEqual([
       'C:/images/outside-search.jpg',
       'D:/other.jpg',
@@ -570,7 +570,7 @@ describe('viewerStore', () => {
     expect(useViewerStore.getState().markedPaths).toEqual(['c:/folder/keep.jpg']);
   });
 
-  it('canonicalizes retained marked paths to the current image path format', () => {
+  it('does not transfer marks to a distinct differently spelled image', () => {
     useViewerStore.setState({
       markedPaths: ['C:\\Folder\\KEEP.JPG'],
       images: [
@@ -594,10 +594,10 @@ describe('viewerStore', () => {
       },
     ]);
 
-    expect(useViewerStore.getState().markedPaths).toEqual(['c:/folder/keep.jpg']);
+    expect(useViewerStore.getState().markedPaths).toEqual([]);
   });
 
-  it('toggles and removes marked paths using normalized path matching', () => {
+  it('toggles and removes marked paths using exact issued paths', () => {
     useViewerStore.setState({
       images: [
         {
@@ -608,13 +608,13 @@ describe('viewerStore', () => {
           modified_at: null,
         },
       ],
-      markedPaths: ['C:\\Folder\\KEEP.JPG'],
+      markedPaths: ['c:/folder/keep.jpg'],
     });
 
     useViewerStore.getState().toggleMarkedPath('c:/folder/keep.jpg');
     expect(useViewerStore.getState().markedPaths).toEqual([]);
 
-    useViewerStore.setState({ markedPaths: ['C:\\Folder\\KEEP.JPG'] });
+    useViewerStore.setState({ markedPaths: ['c:/folder/keep.jpg'] });
     useViewerStore.getState().removeImagesByPaths(['c:/folder/keep.jpg']);
     expect(useViewerStore.getState().markedPaths).toEqual([]);
   });
@@ -641,7 +641,7 @@ describe('viewerStore', () => {
 
     useViewerStore
       .getState()
-      .setMarkedPaths(['C:\\Folder\\KEEP.JPG', 'c:/folder/missing.jpg', 'c:/folder/other.jpg']);
+      .setMarkedPaths(['c:/folder/keep.jpg', 'c:/folder/missing.jpg', 'c:/folder/other.jpg']);
 
     expect(useViewerStore.getState().markedPaths).toEqual([
       'c:/folder/keep.jpg',

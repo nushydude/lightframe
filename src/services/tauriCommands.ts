@@ -1,4 +1,8 @@
-import { convertFileSrc as tauriConvertFileSrc, invoke } from '@tauri-apps/api/core';
+import {
+  convertFileSrc as tauriConvertFileSrc,
+  invoke as tauriInvoke,
+  type InvokeArgs,
+} from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
@@ -8,13 +12,33 @@ import {
   PhysicalSize,
   type Monitor,
 } from '@tauri-apps/api/window';
-import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import {
+  imageReference,
+  folderReference,
+  refreshFolderSession,
+  getFolderSession,
+  reportSessionError,
+  grantDestination,
+  grantExternalEditor,
+} from './folderSession';
+import type { ImageReference, ResourceGrant } from './folderSession';
 import type { ImageFile, ImageMetadata } from '../types/image';
 import type { ImageCuration } from '../types/curation';
 import type { AppSettings } from '../types/settings';
 import { settingsFromRust, settingsToRust } from '../types/settings';
 import { projectorWindowTitle } from './windowTitle';
 import { invokeNativeMedia, type MediaWorkContext } from './nativeMedia';
+
+async function invoke<T>(command: string, args?: InvokeArgs): Promise<T> {
+  try {
+    return await (args === undefined ? tauriInvoke<T>(command) : tauriInvoke<T>(command, args));
+  } catch (error) {
+    if (args && typeof args === 'object' && 'sessionId' in args)
+      reportSessionError(args.sessionId, error);
+    throw error;
+  }
+}
 
 export interface ExifData {
   make?: string;
@@ -187,14 +211,9 @@ export async function updateRecentFoldersJumpList(
   });
 }
 
-/** Check if a path is a directory */
-export async function isDirectory(path: string): Promise<boolean> {
-  return invoke<boolean>('is_dir', { path });
-}
-
 /** Watch a folder and emit debounced change payloads */
 export async function watchFolder(folderPath: string, watchId: string): Promise<void> {
-  return invoke('watch_folder', { folderPath, watchId });
+  return invoke('watch_folder', { sessionId: folderReference(folderPath), watchId });
 }
 
 /** Stop watching the active folder */
@@ -209,19 +228,21 @@ export async function listenToFolderWatcherChanges(
   return listen<FolderWatcherPayload>(FOLDER_WATCHER_EVENT, (event) => onChange(event.payload));
 }
 
-/** Scan a folder for supported image files, returned in natural sort order */
+/** Compatibility adapter: refresh an already authorized folder session. */
 export async function scanFolder(folderPath: string): Promise<ImageFile[]> {
-  return invoke<ImageFile[]>('scan_folder', { folderPath });
+  return refreshFolderIndex(folderPath);
 }
 
-/** Read cached folder contents from the persistent folder index */
+/** Compatibility adapter: read the already authorized session snapshot. */
 export async function readFolderIndex(folderPath: string): Promise<ImageFile[]> {
-  return invoke<ImageFile[]>('read_folder_index', { folderPath });
+  return (await getFolderSession(folderReference(folderPath))).images;
 }
 
 /** Refresh a folder from disk and update the persistent folder index */
 export async function refreshFolderIndex(folderPath: string): Promise<ImageFile[]> {
-  return invoke<ImageFile[]>('refresh_folder_index', { folderPath });
+  const sessionId = folderReference(folderPath);
+  const snapshot = await refreshFolderSession(sessionId);
+  return snapshot.images;
 }
 
 /** Get metadata (dimensions, format, file size) for an image */
@@ -231,7 +252,7 @@ export async function getImageMetadata(
 ): Promise<ImageMetadata> {
   return invokeNativeMedia<ImageMetadata>(
     'get_image_metadata',
-    { filePath },
+    { ...imageReference(filePath) },
     { priority: 'current-metadata', ...context }
   );
 }
@@ -243,7 +264,7 @@ export async function getImageCaption(
 ): Promise<ImageCaption | null> {
   return invokeNativeMedia<ImageCaption | null>(
     'get_image_caption',
-    { filePath },
+    { ...imageReference(filePath) },
     { priority: 'current-metadata', ...context }
   );
 }
@@ -255,7 +276,7 @@ export async function getEmbeddedComfyMetadata(
 ): Promise<EmbeddedComfyMetadata> {
   return invokeNativeMedia<EmbeddedComfyMetadata>(
     'get_embedded_comfy_metadata',
-    { filePath },
+    { ...imageReference(filePath) },
     { priority: 'current-metadata', ...context }
   );
 }
@@ -291,7 +312,7 @@ export async function getPreviewImage(
   return invokeNativeMedia<GeneratedImageAsset>(
     'get_preview_image',
     {
-      filePath,
+      ...imageReference(filePath),
       maxDimension,
       invalidationBust,
     },
@@ -312,7 +333,7 @@ export async function getImageTile(
   return invokeNativeMedia<GeneratedImageAsset>(
     'get_image_tile',
     {
-      filePath,
+      ...imageReference(filePath),
       sourceWidth,
       sourceHeight,
       tileSize,
@@ -335,20 +356,28 @@ export async function writeSettings(settings: AppSettings): Promise<void> {
 }
 
 /** Save a diagnostics snapshot JSON file */
-export async function saveDiagnosticsSnapshot(path: string, content: string): Promise<void> {
-  return invoke('save_diagnostics_snapshot', { path, content });
+export async function saveDiagnosticsSnapshot(content: string): Promise<boolean> {
+  return invoke('save_diagnostics_snapshot', { content });
 }
 
 /** Read persisted curation metadata (favorite + rating) for scanned images */
 export async function readCurationMetadata(): Promise<Record<string, ImageCuration>> {
-  return invoke<Record<string, ImageCuration>>('read_curation_metadata');
+  return {};
 }
 
 /** Read curation metadata only for the supplied active-folder or startup paths. */
 export async function readCurationMetadataForPaths(
   filePaths: string[]
 ): Promise<Record<string, ImageCuration>> {
-  return invoke<Record<string, ImageCuration>>('read_curation_metadata_for_paths', { filePaths });
+  if (!filePaths.length) return {};
+  const refs = filePaths.map(imageReference);
+  const sessionId = refs[0].sessionId;
+  if (refs.some((ref) => ref.sessionId !== sessionId))
+    throw new Error('Images must share a session');
+  return invoke<Record<string, ImageCuration>>('read_curation_metadata_for_paths', {
+    sessionId,
+    imageIds: refs.map((ref) => ref.imageId),
+  });
 }
 
 /** Write favorite/rating metadata for a single image path */
@@ -357,7 +386,7 @@ export async function writeImageCuration(
   favorite: boolean,
   rating: number
 ): Promise<void> {
-  return invoke('write_image_curation', { filePath, favorite, rating });
+  return invoke('write_image_curation', { ...imageReference(filePath), favorite, rating });
 }
 
 /** Write favorite/rating metadata for multiple image paths in one backend pass */
@@ -366,35 +395,58 @@ export async function writeImageCurationBatch(updates: ImageCurationUpdate[]): P
     return;
   }
 
-  return invoke('write_image_curation_batch', { updates });
+  const refs = updates.map((update) => ({
+    ...imageReference(update.filePath),
+    favorite: update.favorite,
+    rating: update.rating,
+  }));
+  const sessionId = refs[0].sessionId;
+  if (refs.some((ref) => ref.sessionId !== sessionId))
+    throw new Error('Images must share a session');
+  return invoke('write_image_curation_batch', {
+    sessionId,
+    updates: refs.map(({ imageId, favorite, rating }) => ({ imageId, favorite, rating })),
+  });
 }
 
 /** Remove curation metadata for a single image path */
 export async function clearImageCuration(filePath: string): Promise<void> {
-  return invoke('clear_image_curation', { filePath });
+  return invoke('clear_image_curation', { ...imageReference(filePath) });
 }
 
 /** Move a file to the OS trash / recycle bin */
 export async function moveToTrash(filePath: string): Promise<void> {
-  return invoke('move_to_trash', { filePath });
+  return invoke('move_to_trash', { ...imageReference(filePath) });
 }
 
 /** Copy or move multiple image files into a destination folder in one backend task */
 export async function transferImagesToFolder(
   filePaths: string[],
   destinationFolder: string,
-  mode: 'copy' | 'move'
+  mode: 'copy' | 'move',
+  destinationGrant?: ResourceGrant
 ): Promise<ImageTransferResult> {
+  const refs = filePaths.map(imageReference);
+  if (!refs.length) return { successes: [], failures: [] };
+  if (refs.some((ref) => ref.sessionId !== refs[0].sessionId))
+    throw new Error('Images must share a session');
+  const grant = destinationGrant ?? (await grantDestination(destinationFolder));
+  if (!grant) throw new Error('Destination selection canceled');
   return invoke<ImageTransferResult>('transfer_images_to_folder', {
-    filePaths,
-    destinationFolder,
+    sessionId: refs[0].sessionId,
+    imageIds: refs.map((ref) => ref.imageId),
+    destinationGrantId: grant.grantId,
     mode,
   });
 }
 
 /** Copy an image file to the OS clipboard */
 export async function copyImageToClipboard(filePath: string): Promise<void> {
-  return invokeNativeMedia('copy_image_to_clipboard', { filePath }, { priority: 'explicit-edit' });
+  return invokeNativeMedia(
+    'copy_image_to_clipboard',
+    { ...imageReference(filePath) },
+    { priority: 'explicit-edit' }
+  );
 }
 
 /** Extract EXIF metadata from an image file */
@@ -404,7 +456,7 @@ export async function getExifMetadata(
 ): Promise<ExifData> {
   return invokeNativeMedia<ExifData>(
     'get_exif_metadata',
-    { filePath },
+    { ...imageReference(filePath) },
     { priority: 'current-metadata', ...context }
   );
 }
@@ -413,29 +465,35 @@ export async function getExifMetadata(
 export async function saveRotatedImage(filePath: string, rotationDegrees: number): Promise<void> {
   return invokeNativeMedia(
     'save_rotated_image',
-    { filePath, rotationDegrees },
+    { ...imageReference(filePath), rotationDegrees },
     { priority: 'explicit-edit' }
   );
 }
 
 /** Save a cropped copy of an image without overwriting the original */
 export async function saveCroppedCopy(
-  filePath: string,
+  filePath: string | ImageReference,
   cropRect: CropRect,
-  outputPath: string,
+  outputPath: ResourceGrant,
   rotationDegrees?: number
 ): Promise<void> {
   return invokeNativeMedia(
     'save_cropped_copy',
-    { filePath, cropRect, outputPath, rotationDegrees },
+    {
+      ...(typeof filePath === 'string' ? imageReference(filePath) : filePath),
+      cropRect,
+      destinationGrantId: outputPath.grantId,
+      fileName: getFileName(outputPath.path),
+      rotationDegrees,
+    },
     { priority: 'explicit-edit' }
   );
 }
 
 /** Save a high-quality scaled copy of an image without overwriting the original */
 export async function saveScaledCopy(
-  filePath: string,
-  outputPath: string,
+  filePath: string | ImageReference,
+  outputPath: ResourceGrant,
   width: number,
   height: number,
   smoothing: number,
@@ -444,8 +502,9 @@ export async function saveScaledCopy(
   return invokeNativeMedia(
     'save_scaled_copy',
     {
-      filePath,
-      outputPath,
+      ...(typeof filePath === 'string' ? imageReference(filePath) : filePath),
+      destinationGrantId: outputPath.grantId,
+      fileName: getFileName(outputPath.path),
       width,
       height,
       smoothing,
@@ -463,7 +522,7 @@ export async function overwriteWithCrop(
 ): Promise<void> {
   return invokeNativeMedia(
     'overwrite_with_crop',
-    { filePath, cropRect, rotationDegrees },
+    { ...imageReference(filePath), cropRect, rotationDegrees },
     { priority: 'explicit-edit' }
   );
 }
@@ -477,14 +536,14 @@ export async function getThumbnail(
 ): Promise<GeneratedImageAsset> {
   return invokeNativeMedia<GeneratedImageAsset>(
     'get_thumbnail',
-    { filePath, sizeBytes, modifiedAt },
+    { ...imageReference(filePath), sizeBytes, modifiedAt },
     { priority: 'visible-thumbnail', ...context }
   );
 }
 
 /** Reveal a file in the OS file manager (Windows Explorer, Finder, etc.) */
 export async function revealInExplorer(filePath: string): Promise<void> {
-  return revealItemInDir(filePath);
+  return invoke('reveal_image', { ...imageReference(filePath) });
 }
 
 /** Open a file path in a specific external application */
@@ -492,7 +551,12 @@ export async function openInExternalApplication(
   filePath: string,
   applicationPath: string
 ): Promise<void> {
-  return invoke('open_in_external_application', { filePath, applicationPath });
+  const grant = await grantExternalEditor(applicationPath);
+  if (!grant) return;
+  return invoke('open_in_external_application', {
+    ...imageReference(filePath),
+    externalEditorGrantId: grant.grantId,
+  });
 }
 
 function isSameMonitor(a: Monitor | null, b: Monitor): boolean {
@@ -592,7 +656,10 @@ export async function emitStateSync(
   imagePath: string | null,
   source: StateSyncSource
 ): Promise<void> {
-  return emit('state-sync', { imagePath, source });
+  return emit('state-sync', {
+    ...(imagePath ? imageReference(imagePath) : { sessionId: null, imageId: null }),
+    source,
+  });
 }
 
 /** Ask the main window to send its current state */

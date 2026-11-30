@@ -2588,6 +2588,7 @@ version = "8.7.21"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "dunce",
  "flate2",
  "image",
  "kamadak-exif",
@@ -2610,6 +2611,7 @@ dependencies = [
  "tokio",
  "trash",
  "url",
+ "uuid",
  "windows 0.62.2",
 ]
 

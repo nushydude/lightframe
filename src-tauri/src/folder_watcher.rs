@@ -70,6 +70,7 @@ struct FolderWatcherSession {
     sender: Sender<WatcherMessage>,
     worker: Option<JoinHandle<()>>,
     watch_id: String,
+    session_id: String,
 }
 
 impl FolderWatcherSession {
@@ -81,18 +82,24 @@ impl FolderWatcherSession {
     }
 }
 
-#[tauri::command]
-pub fn watch_folder(app: AppHandle, folder_path: String, watch_id: String) -> Result<(), String> {
+pub fn watch_folder(
+    app: AppHandle,
+    folder_path: String,
+    watch_id: String,
+    operation: crate::authority::Operation,
+) -> Result<(), String> {
     let folder_path = PathBuf::from(folder_path);
     if !folder_path.is_dir() {
         return Err(format!("'{}' is not a valid directory", folder_path.display()));
     }
 
-    let session = create_watcher_session(app, folder_path, watch_id)?;
-    let previous = {
+    // Install under the revocation lease, then join the old worker outside it.
+    // Joining while holding a read lease can deadlock with a waiting close writer.
+    let previous = operation.run(|| {
+        let session = create_watcher_session(app, folder_path, watch_id, operation.clone())?;
         let mut active = active_watcher().lock().unwrap_or_else(|err| err.into_inner());
-        active.replace(session)
-    };
+        Ok(active.replace(session))
+    })?;
 
     if let Some(previous) = previous {
         previous.shutdown();
@@ -101,7 +108,6 @@ pub fn watch_folder(app: AppHandle, folder_path: String, watch_id: String) -> Re
     Ok(())
 }
 
-#[tauri::command]
 pub fn unwatch_folder(watch_id: Option<String>) -> Result<(), String> {
     if let Some(watch_id) = watch_id {
         unwatch_active_folder_by_id(&watch_id);
@@ -112,20 +118,25 @@ pub fn unwatch_folder(watch_id: Option<String>) -> Result<(), String> {
 }
 
 pub fn unwatch_active_folder() {
-    shutdown_active_watcher(None);
+    shutdown_active_watcher(None, None);
+}
+
+pub fn unwatch_folder_session(session_id: &str) {
+    shutdown_active_watcher(None, Some(session_id));
 }
 
 fn unwatch_active_folder_by_id(watch_id: &str) {
-    shutdown_active_watcher(Some(watch_id));
+    shutdown_active_watcher(Some(watch_id), None);
 }
 
-fn shutdown_active_watcher(expected_watch_id: Option<&str>) {
+fn shutdown_active_watcher(expected_watch_id: Option<&str>, expected_session_id: Option<&str>) {
     let previous = {
         let mut active = active_watcher().lock().unwrap_or_else(|err| err.into_inner());
         let should_take = active
             .as_ref()
             .map(|session| {
-                expected_watch_id.map(|watch_id| session.watch_id == watch_id).unwrap_or(true)
+                expected_watch_id.is_none_or(|watch_id| session.watch_id == watch_id)
+                    && expected_session_id.is_none_or(|session_id| session.session_id == session_id)
             })
             .unwrap_or(false);
 
@@ -150,6 +161,7 @@ fn create_watcher_session(
     app: AppHandle,
     folder_path: PathBuf,
     watch_id: String,
+    operation: crate::authority::Operation,
 ) -> Result<FolderWatcherSession, String> {
     let (sender, receiver) = mpsc::channel::<WatcherMessage>();
     let watcher_sender = sender.clone();
@@ -166,12 +178,25 @@ fn create_watcher_session(
         .map_err(|err| format!("Failed to watch folder '{}': {}", folder_path.display(), err))?;
 
     let worker_folder_path = folder_path.clone();
-    let worker = thread::spawn(move || run_watcher_worker(app, worker_folder_path, receiver));
+    let session_id = operation.session_id.clone();
+    let worker =
+        thread::spawn(move || run_watcher_worker(app, worker_folder_path, receiver, operation));
 
-    Ok(FolderWatcherSession { _watcher: watcher, sender, worker: Some(worker), watch_id })
+    Ok(FolderWatcherSession {
+        _watcher: watcher,
+        sender,
+        worker: Some(worker),
+        watch_id,
+        session_id,
+    })
 }
 
-fn run_watcher_worker(app: AppHandle, folder_path: PathBuf, receiver: Receiver<WatcherMessage>) {
+fn run_watcher_worker(
+    app: AppHandle,
+    folder_path: PathBuf,
+    receiver: Receiver<WatcherMessage>,
+    operation: crate::authority::Operation,
+) {
     while let Ok(WatcherMessage::Event(first_event)) = receiver.recv() {
         let mut results = vec![first_event];
         let mut should_shutdown = false;
@@ -199,7 +224,10 @@ fn run_watcher_worker(app: AppHandle, folder_path: PathBuf, receiver: Receiver<W
             break;
         }
 
-        publish_watcher_batch(&app, &folder_path, results);
+        let _ = operation.run(|| {
+            publish_watcher_batch(&app, &folder_path, results);
+            Ok(())
+        });
     }
 }
 
@@ -213,7 +241,10 @@ fn publish_watcher_batch(
 
     for result in raw_results {
         match result {
-            Ok(event) => {
+            Ok(mut event) => {
+                let previous_count = event.paths.len();
+                event.paths.retain(|path| safe_watcher_path(folder_path, path));
+                requires_full_refresh |= previous_count != event.paths.len();
                 let classification = classify_notify_event(&event);
                 changes.extend(classification.changes);
                 requires_full_refresh |= classification.requires_full_refresh;
@@ -257,6 +288,16 @@ fn publish_watcher_batch(
 
     if let Some(changes) = index_changes {
         update_persistent_folder_index(app, folder_path, &changes);
+    }
+}
+
+fn safe_watcher_path(root: &Path, path: &Path) -> bool {
+    match dunce::canonicalize(path) {
+        Ok(path) => crate::authority::contained(root, &path),
+        Err(_) => path
+            .parent()
+            .and_then(|parent| dunce::canonicalize(parent).ok())
+            .is_some_and(|parent| crate::authority::contained(root, &parent)),
     }
 }
 
@@ -590,6 +631,30 @@ fn path_string(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_session_teardown_preserves_the_replacement_watcher() {
+        let watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+        let (sender, _receiver) = mpsc::channel();
+        {
+            let mut active = active_watcher().lock().unwrap();
+            assert!(active.is_none());
+            *active = Some(FolderWatcherSession {
+                _watcher: watcher,
+                sender,
+                worker: None,
+                watch_id: "replacement-watch".into(),
+                session_id: "replacement-session".into(),
+            });
+        }
+        unwatch_folder_session("discarded-session");
+        assert_eq!(
+            active_watcher().lock().unwrap().as_ref().unwrap().session_id,
+            "replacement-session"
+        );
+        unwatch_folder_session("replacement-session");
+        assert!(active_watcher().lock().unwrap().is_none());
+    }
     use notify::event::{CreateKind, DataChange, MetadataKind, RemoveKind};
     use tempfile::tempdir;
 

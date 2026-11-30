@@ -9,7 +9,8 @@ import {
   type ReactNode,
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { confirm, save } from '@tauri-apps/plugin-dialog';
+import { confirm } from '@tauri-apps/plugin-dialog';
+import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { ExifPanel } from './ExifPanel';
 import { ImageCaptionOverlay } from './ImageCaptionOverlay';
 import { parseComfyPrompt } from '../services/comfyPrompt';
@@ -101,7 +102,7 @@ const RATING_VALUES = [0, 1, 2, 3, 4, 5] as const;
 type SecondaryActionGroup = 'file' | 'organize' | 'workspace' | 'view';
 
 interface PreparedCroppedCopy {
-  outputPath: string;
+  outputGrant: ResourceGrant;
   cropRect: CropRect;
 }
 
@@ -827,15 +828,15 @@ export function ViewerChrome({
     const dotIndex = originalName.lastIndexOf('.');
     const baseName = dotIndex >= 0 ? originalName.slice(0, dotIndex) : originalName;
     const extension = dotIndex >= 0 ? originalName.slice(dotIndex) : '';
-    const outputPath = await save({
-      defaultPath: currentImagePath.replace(originalName, `${baseName}-cropped${extension}`),
-    });
+    const outputGrant = await grantOutput(
+      currentImagePath.replace(originalName, `${baseName}-cropped${extension}`)
+    );
 
-    if (!outputPath) {
+    if (!outputGrant) {
       return null;
     }
 
-    return { outputPath, cropRect: pixelCropRect };
+    return { outputGrant, cropRect: pixelCropRect };
   };
 
   const handleQueueCroppedCopy = async () => {
@@ -847,7 +848,8 @@ export function ViewerChrome({
     const result = enqueueEditJob({
       kind: 'cropped-copy',
       sourcePath: currentImagePath,
-      outputPath: preparedCopy.outputPath,
+      outputPath: preparedCopy.outputGrant.path,
+      outputGrant: preparedCopy.outputGrant,
       cropRect: preparedCopy.cropRect,
       rotationDegrees: rotation,
     });
@@ -873,7 +875,7 @@ export function ViewerChrome({
       await saveCroppedCopy(
         currentImagePath,
         preparedCopy.cropRect,
-        preparedCopy.outputPath,
+        preparedCopy.outputGrant,
         rotation
       );
       if (options?.clearPendingEditsOnSuccess) {
@@ -882,7 +884,7 @@ export function ViewerChrome({
       pushToast({
         title: 'Cropped Copy Saved',
         kind: 'success',
-        message: `Saved cropped copy to ${preparedCopy.outputPath}`,
+        message: `Saved cropped copy to ${preparedCopy.outputGrant.path}`,
       });
     } catch (err) {
       console.error('Failed to save cropped copy:', err);

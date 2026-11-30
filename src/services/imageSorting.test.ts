@@ -89,7 +89,7 @@ describe('sortImages', () => {
     sortSpy.mockRestore();
   });
 
-  it('reconciles random order with normalized paths', () => {
+  it('reconciles random order with exact issued paths', () => {
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
     const randomImages = [
       { ...images[0], path: 'C:/Images/retained.jpg', file_name: 'retained.jpg' },
@@ -97,9 +97,7 @@ describe('sortImages', () => {
     ];
 
     try {
-      const reconciled = sortImages(randomImages, 'random', undefined, [
-        'c:\\images\\retained.jpg',
-      ]);
+      const reconciled = sortImages(randomImages, 'random', undefined, ['C:/Images/retained.jpg']);
       expect(reconciled.map((image) => image.file_name)).toEqual(['added.jpg', 'retained.jpg']);
     } finally {
       randomSpy.mockRestore();

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { reportSessionError } from './folderSession';
 import type { ImageWorkPriority } from './imageWorkScheduler';
 
 type NativePriority = Exclude<ImageWorkPriority, 'foreground-thumbnail'> | 'explicit-edit';
@@ -57,6 +58,7 @@ export async function invokeNativeMedia<T>(
     if (signal?.aborted) throw abortError();
     return value;
   } catch (error) {
+    reportSessionError(args.sessionId, error);
     if (signal?.aborted) throw abortError();
     throw error;
   } finally {

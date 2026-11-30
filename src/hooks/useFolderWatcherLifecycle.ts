@@ -6,11 +6,7 @@ import {
   watchFolder,
   type FolderWatcherPayload,
 } from '../services/tauriCommands';
-import { invalidateImageAsset } from '../services/imageAssetCache';
-import { invalidateThumbnail } from '../services/thumbnailCache';
-import { reconcileFolderWatcherPayload } from '../services/folderWatcherReconciliation';
 import { useViewerStore } from '../state/viewerStore';
-import { useSettingsStore } from '../state/settingsStore';
 
 type ApplyFolderImages = (
   images: ImageFile[],
@@ -35,7 +31,7 @@ type FolderWatcherLifecycleOptions = {
 };
 
 function normalizePathKey(path: string): string {
-  return path.replace(/\\/g, '/').toLowerCase();
+  return path;
 }
 
 /** Owns watcher subscription, queued refreshes, and incremental payload application. */
@@ -44,9 +40,6 @@ export function useFolderWatcherLifecycle({
   folderPath,
   autoRefreshFolder,
   isFolderScanning,
-  randomOrderRef,
-  folderPathIndexRef,
-  applyFolderImages,
   refreshFolderFromDisk,
 }: FolderWatcherLifecycleOptions) {
   const pendingWatcherRefreshFolderRef = useRef<string | null>(null);
@@ -66,50 +59,11 @@ export function useFolderWatcherLifecycle({
         return;
       }
 
-      const settings = useSettingsStore.getState().settings;
-      const reconciliation = reconcileFolderWatcherPayload({
-        payload,
-        images: state.allImages.length > 0 ? state.allImages : state.images,
-        currentIndex: state.currentIndex,
-        currentImagePath: state.currentImagePath,
-        sortOrder: settings.sortOrder,
-        sortDirection: settings.sortDirection,
-        randomOrder: randomOrderRef.current,
-        pathIndex: folderPathIndexRef.current,
-      });
-
-      if (reconciliation.requiresFullRefresh) {
-        void refreshFolderFromDisk();
-        return;
-      }
-
-      if (settings.sortOrder === 'random') {
-        randomOrderRef.current = reconciliation.images.map((image) => image.path);
-      }
-
-      for (const path of reconciliation.invalidatedPaths) {
-        invalidateThumbnail(path);
-        invalidateImageAsset(path);
-      }
-
-      if (
-        state.currentImagePath &&
-        reconciliation.invalidatedPaths.some(
-          (path) => normalizePathKey(path) === normalizePathKey(state.currentImagePath ?? '')
-        )
-      ) {
-        useViewerStore.setState({ cacheBuster: Date.now() });
-      }
-
-      applyFolderImages(reconciliation.images, {
-        emptyMessage: 'No supported images found in the current folder',
-        preferredIndex: reconciliation.preferredIndex,
-        preferredPath: reconciliation.preferredPath,
-        pathIndex: folderPathIndexRef.current,
-        preserveCurrentSelectionOnMissingPreferredPath: state.curationFilter !== 'all',
-      });
+      // Watcher payload paths and records are untrusted hints. Only the backend
+      // refresh may add or replace authorized image identities.
+      void refreshFolderFromDisk();
     },
-    [applyFolderImages, folderPathIndexRef, randomOrderRef, refreshFolderFromDisk]
+    [refreshFolderFromDisk]
   );
 
   const handleFolderWatcherPayloadRef = useRef(handleFolderWatcherPayload);

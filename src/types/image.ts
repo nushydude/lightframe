@@ -1,4 +1,6 @@
 export interface ImageFile {
+  image_id?: string;
+  session_id?: string;
   path: string;
   file_name: string;
   extension: string;

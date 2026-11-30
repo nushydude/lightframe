@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { registerSession } from './folderSession';
 import {
   acquireSlideshowDisplayInhibition,
   getImageCaption,
@@ -24,6 +25,21 @@ describe('tauriCommands path helpers', () => {
 
 describe('tauriCommands caption wrapper', () => {
   it('requests a same-basename image caption', async () => {
+    registerSession({
+      sessionId: 'session',
+      folderPath: 'C:/Images',
+      images: [
+        {
+          image_id: 'image',
+          session_id: 'session',
+          path: 'C:/Images/photo.png',
+          file_name: 'photo.png',
+          extension: 'png',
+          size_bytes: 1,
+          modified_at: null,
+        },
+      ],
+    });
     vi.mocked(invoke).mockResolvedValue({
       text: 'portrait, soft light',
       sidecar_path: 'C:/Images/photo.txt',
@@ -37,7 +53,8 @@ describe('tauriCommands caption wrapper', () => {
     expect(vi.mocked(invoke).mock.calls[vi.mocked(invoke).mock.calls.length - 1]).toEqual([
       'get_image_caption',
       {
-        filePath: 'C:/Images/photo.png',
+        sessionId: 'session',
+        imageId: 'image',
         request: {
           requestId: expect.any(String),
           priority: 'current-metadata',

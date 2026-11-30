@@ -1,4 +1,5 @@
-import { confirm, open } from '@tauri-apps/plugin-dialog';
+import { confirm } from '@tauri-apps/plugin-dialog';
+import { grantDestination, type ResourceGrant } from './folderSession';
 import {
   copyImageToClipboard,
   getFileName,
@@ -56,13 +57,20 @@ export interface QuickTransferResult {
   failureCount: number;
 }
 
+type GrantedQuickDestination = QuickDestination & { grant?: ResourceGrant };
+
 export async function transferImagesToDestination(
   imagePaths: string[],
-  destination: QuickDestination,
+  destination: GrantedQuickDestination,
   mode: 'copy' | 'move'
 ): Promise<QuickTransferResult> {
   try {
-    const result = await transferImagesToFolder(imagePaths, destination.path, mode);
+    const result = await transferImagesToFolder(
+      imagePaths,
+      destination.path,
+      mode,
+      destination.grant
+    );
     return {
       ...result,
       failureCount: result.failures.length,
@@ -246,13 +254,13 @@ export async function copyCurrentImageFileName(currentImagePath: string | null):
   }
 }
 
-export async function chooseQuickDestinationFolder(): Promise<QuickDestination | null> {
-  const selected = await open({ directory: true, multiple: false });
-  if (!selected || typeof selected !== 'string') {
+export async function chooseQuickDestinationFolder(): Promise<GrantedQuickDestination | null> {
+  const selected = await grantDestination();
+  if (!selected) {
     return null;
   }
 
-  const normalizedPath = selected.trim();
+  const normalizedPath = selected.path.trim();
   if (!normalizedPath) {
     return null;
   }
@@ -263,6 +271,7 @@ export async function chooseQuickDestinationFolder(): Promise<QuickDestination |
     id: `adhoc-${Date.now()}`,
     label,
     path: normalizedPath,
+    grant: selected,
   };
 }
 
