@@ -5,7 +5,7 @@
 - Priority: P1
 - Type: release correctness and CI infrastructure
 - Status: Planned revalidation
-- Current boundary: The July version mismatch is historical, not a current confirmed defect. The October 12 research recorded four-manifest alignment at 8.7.16 and October 22 reconciliation confirmed alignment at 8.7.20. November 14 reconciliation at `431f9f5` confirms 8.7.21 alignment after PR #229; revalidate that fact, the lockfile root entry, release tags, and same-SHA gate behavior against `origin/main` without expanding this task into unrelated release supply-chain work.
+- Current boundary (2026-11-30, `a2c59ad`): all three source manifests and the Cargo.lock root are aligned at 8.7.24 after PR #242. Earlier 8.7.16/8.7.20/8.7.21 alignments are historical. PR #229 merged on 2026-10-31, before the November 14 reconciliation. `quality:version` still omits Cargo.lock and tags. The `v*` trigger creates `app-v<manifest-version>` drafts without a complete same-SHA gate. Task 56 remains open. See [current release policy](../../../docs/LIFECYCLE.md) before treating the requirements below as implemented behavior.
 - Dependencies: none
 - Expected branch: `codex/version-release-gate-correctness`
 - Required final gate: `pnpm run ci:local`
@@ -26,7 +26,7 @@ October application's current mismatch.
 
 - The October 12 research recorded `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and
   the root `lightframe` entry in `src-tauri/Cargo.lock` aligned at 8.7.16.
-- At the historical reconciliation revision `cb06f9c` (2026-10-22), all four were 8.7.20; at current reconciliation revision `431f9f5` (2026-11-14), all four are 8.7.21. `scripts/check-version-sync.mjs` still checks only package/Cargo TOML/Tauri configuration, and `.github/workflows/release.yml` builds on `v*` without the full same-SHA gate. These are remaining scope, not a present version mismatch.
+- At the historical reconciliation revision `cb06f9c` (2026-10-22), all four were 8.7.20. At the prior reconciliation revision `431f9f5` (2026-11-14), all four were 8.7.21. At `a2c59ad` (2026-11-30), all four are 8.7.24. `scripts/check-version-sync.mjs` still checks only package/Cargo TOML/Tauri configuration, and `.github/workflows/release.yml` builds on `v*` without the full same-SHA gate. These remain required gates. The current version entries agree.
 - Recheck all four manifests and the lockfile root entry on the selected `origin/main`; preserve the
   current alignment as a regression assertion.
 - The remaining planned work is tag/version validation, lockfile-check coverage, updater metadata,

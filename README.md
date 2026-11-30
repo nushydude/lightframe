@@ -5,8 +5,9 @@ LightFrame is a fast, Windows-first desktop image viewer and photo review app bu
 startup, responsive keyboard navigation, large-folder review, and practical curation tools without
 turning the viewer into a full photo manager.
 
-The app version is maintained in `package.json` and synchronized with the native package and
-Tauri configuration by the frontend quality gate.
+The app version is maintained in `package.json`. The frontend gate's `quality:version` check
+validates agreement with `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`. Follow the
+[release policy](docs/LIFECYCLE.md) when updating versions.
 
 ## Current State
 
@@ -97,10 +98,10 @@ paths when supported.
 ## Installation
 
 Windows builds are published from tagged releases as draft GitHub releases. Download the latest
-Windows installer from the [Releases page](../../releases) when a release has been published.
+Windows installer from the [Releases page](https://github.com/nushydude/lightframe/releases) when a release has been published.
 
-Because LightFrame is a newer open-source Windows app, Windows SmartScreen may show a "Windows
-protected your PC" warning. Choose **More info** and then **Run anyway** if you trust the build.
+Review the published release and its installer source before running it. Windows may display
+SmartScreen warnings. Updater artifact signatures are separate from Windows application trust.
 
 ## Development
 
@@ -124,17 +125,17 @@ Run the frontend-only dev server:
 pnpm dev
 ```
 
+This serves the frontend at `http://localhost:1420`. File access, dialogs, window controls,
+updates, and other desktop operations require `pnpm tauri dev`. A complete product preview requires the Tauri desktop shell. See [runtime and architecture](docs/architecture.md).
+
 Build the frontend:
 
 ```bash
 pnpm run build
 ```
 
-Build a Tauri application package:
-
-```bash
-pnpm tauri build
-```
+Follow the [local desktop packaging guide](.agent/workflows/local-deployment.md) to build
+installer bundles with a local-only override or the authorized release-signing configuration.
 
 Run the Windows packaged-startup smoke test after building an unpackaged release executable:
 
@@ -170,12 +171,12 @@ pnpm run ci:local
 CI also runs a Windows packaged-startup smoke job for pull requests, `main`, and release-work
 branches. It builds the release executable, launches it with seeded window-position settings, and
 fails if the app exits, never shows a main window, or records a fresh Windows crash event.
+The Windows smoke job and tag release build also run the Windows generated-cleanup fixture suite
+before building. See the [storage and release policy](docs/LIFECYCLE.md) for cleanup and retention.
 
-Pull requests also run two dependency gates: OSV-Scanner `v2.3.8` checks `pnpm-lock.yaml`, and
-RustSec `audit-check@v2.0.0` checks `src-tauri/Cargo.lock`. Both fail on every non-exempt
-vulnerability. RustSec advisories `RUSTSEC-2026-0194` and `RUSTSEC-2026-0195` are temporarily
-exempt because the latest `little_exif` release pins the affected `quick-xml` line; issue #101 tracks
-its upgrade or replacement and the exception must be reviewed by 2026-10-15. Any future exception
+CI also runs OSV-Scanner against `pnpm-lock.yaml` and RustSec against `src-tauri/Cargo.lock`.
+The current [workflow](.github/workflows/ci.yml) has no advisory ignores. The old vulnerable
+`quick-xml` dependency and its exceptions were removed. Any future exception
 must likewise include a linked tracking issue, an applicability rationale, and a review-by date next
 to the ignore entry. Dependabot owns weekly updates for GitHub Actions, npm, and Cargo pins.
 The pnpm `esbuild` override keeps Vite 7 on the first patched `0.28.x` release; remove it only when
@@ -186,13 +187,18 @@ The repository installs local git hooks with `pnpm install`. The pre-commit hook
 
 ## Release Channels
 
-Stable releases use tags such as `v8.2.2`. The release workflow creates a draft GitHub release and
+Pushing a `v*` tag triggers the release build. The workflow creates an `app-v<manifest-version>`
+draft release (a separate tag from the triggering `v*` tag), and
 the app's Stable update channel reads GitHub's latest published stable updater manifest.
 
-Preview releases use semver prerelease tags such as `v8.3.0-beta.1`. They are created as prerelease
-drafts; when a maintainer publishes one, `.github/workflows/preview-channel.yml` copies its
+Preview builds conventionally use semver prerelease versions/tags such as `v8.8.0-beta.1`.
+The workflow marks a draft as prerelease when the triggering tag contains `-`. It does not validate
+tag/manifest agreement or wait for the exact commit's CI checks. Before publication, maintainers
+must verify these manually as described in [the release policy](docs/LIFECYCLE.md).
+When a maintainer publishes an `app-v*` prerelease, `.github/workflows/preview-channel.yml` copies its
 `latest.json` into the fixed `app-preview-channel` prerelease. Users who opt into Preview in
-Settings check that manifest instead of the stable `/latest` release.
+Settings check both that manifest and the stable `/latest` release and receive the newest version
+above the installed version. If one feed fails, the other can still supply an update.
 
 ## Project Structure
 
@@ -211,6 +217,8 @@ Settings check that manifest instead of the stable `/latest` release.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contribution guidance.
+The [documentation index](docs/README.md) links current product, architecture, security,
+release, and decision references, and identifies historical roadmap material.
 
 ## License
 

@@ -1,3 +1,10 @@
+# Historical state archive — February 2026
+
+This preserved archive describes an earlier web/monorepo context, including packages, services,
+paths and deployment steps that are not part of the current LightFrame desktop repository.
+It is provenance only, not executable guidance. Use the [current documentation index](../../docs/README.md)
+and [AGENTS.md](../../AGENTS.md) for present architecture and workflow.
+
 ## Task State: #1585 Refactor User Tiers to Constants (2026-02-20)
 
 ### Goal

@@ -1,6 +1,6 @@
 # LightFrame October 2026 roadmap
 
-The current program is [`AUDIT-2026-10-12-ARTCRAFT.md`](AUDIT-2026-10-12-ARTCRAFT.md). It preserves the October 12 GPT 6 Astra/high research record and adds a 2026-11-14 reconciliation against `431f9f5` (8.7.21), superseding the October 22 status snapshot at `cb06f9c`. Current code/merge evidence governs implementation status; the historical research does not establish completion. It supersedes the July audit’s blanket execution order for October work. [`AUDIT-2026-07-26.md`](AUDIT-2026-07-26.md) and [`AUDIT-2026-07-14.md`](AUDIT-2026-07-14.md) remain historical records.
+The current program is [`AUDIT-2026-10-12-ARTCRAFT.md`](AUDIT-2026-10-12-ARTCRAFT.md). It preserves the October 12 GPT 6 Astra/high research record, with implementation status reconciled on 2026-11-30 against `a2c59ad` (8.7.24), superseding the November 14 and October 22 snapshots. Current code/merge evidence governs implementation status. The historical research does not establish completion. It supersedes the July audit’s blanket execution order for October work. [`AUDIT-2026-07-26.md`](AUDIT-2026-07-26.md) and [`AUDIT-2026-07-14.md`](AUDIT-2026-07-14.md) remain historical records. Current runtime/product guidance is in the [documentation index](../../docs/README.md).
 
 The October program indexes 27 canonical plans, IDs 67–93, (23 recovered here; existing 67, 68, 69, and 84 retain their specification bodies), plus revised ownership/status for selected existing owners 50–66. Each plan is one delivery responsibility with a direct dependency line, acceptance criteria, focused checks, and the required final gate. These are local canonical task files, not GitHub issues or sidebar chats. Selecting a plan later creates one fresh worktree/branch/PR through `agent-task start`; this documentation change creates no feature worktrees.
 
@@ -42,13 +42,13 @@ The 67/68/84 specifications retain their original preimplementation context as d
 
 | ID  | Plan                                                                                                  | October treatment                                                           |
 | --- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| 50  | [Remove vulnerable quick-xml](tasks/50-remove-vulnerable-quick-xml.md)                                | Implemented; reverify PR #212/current lock; retain historical specification |
-| 51  | [Folder session path authority](tasks/51-folder-session-path-authority.md)                            | Planned prerequisite; preserves privileged path/session authority           |
+| 50  | [Remove vulnerable quick-xml](tasks/50-remove-vulnerable-quick-xml.md)                                | Implemented. July remediation/current lock verified. Retain historical specification |
+| 51  | [Folder session path authority](tasks/51-folder-session-path-authority.md)                            | Implemented foundation — PR #237 and performance follow-up #241              |
 | 52  | [Tauri capability and asset isolation](tasks/52-tauri-capability-and-asset-isolation.md)              | Planned prerequisite; preserves least privilege                             |
 | 53  | [Native decode and edit guardrails](tasks/53-native-decode-and-edit-guardrails.md)                    | Implemented foundation — PR #218; revalidate new coverage                   |
 | 54  | [Bounded native media executor](tasks/54-bounded-native-media-executor.md)                            | Implemented foundation — PR #221; pool and cache epochs                     |
 | 55  | [Browser runtime and Tauri E2E](tasks/55-browser-compatible-runtime-boundary-and-e2e.md)              | Partially implemented; reverify and add real Windows shell coverage         |
-| 56  | [Version/release gate correctness](tasks/56-version-lock-and-release-gate-correctness.md)             | Planned revalidation; 8.7.21 aligned; release gate remains                  |
+| 56  | [Version/release gate correctness](tasks/56-version-lock-and-release-gate-correctness.md)             | Planned remaining gates. 8.7.24 aligned. Lock/tag/same-SHA validation absent  |
 | 57  | [Release supply chain and Windows trust](tasks/57-release-supply-chain-and-windows-trust.md)          | Planned after version facts                                                 |
 | 58  | [Typed IPC and Rust domain modules](tasks/58-typed-ipc-and-rust-domain-modules.md)                    | Partially implemented; extend single-crate boundary checks                  |
 | 59  | [Unified actions and viewer decomposition](tasks/59-unified-action-model-and-viewer-decomposition.md) | Partially implemented; preserve one action registry                         |
@@ -76,7 +76,7 @@ The original numerical backlog remains design history. Its number does not imply
 
 ## Dependency phases
 
-1. **Safety and evidence:** reverify 50/56; complete 51 and 52; revalidate implemented 53/84; start 85 and 86 without feature dependencies.
+1. **Safety and evidence:** reverify 50/56. Reuse implemented 51 and complete 52. Revalidate implemented 53/84. Start 85 and 86 without feature dependencies.
 2. **Bounded platform:** revalidate implemented 54 (including cache epochs/root retirement); complete 55, 58 (typed IPC and deliberate layering violation), and 59.
 3. **Media and identity:** reuse implemented 67/68/69; add 70 against current 53/54/84, and 71 after evidence foundation 85; then 61/62/64 and 73. Further TIFF-family coverage needs its own pinned evidence; every decoder remains subject to 53 and 54.
 4. **Review and continuity:** 75 first, then 76 and 83; 61/62/64 precede them. Compare/survey (90/91) follow stable actions, review workflow 62, and history 76 where redo is retained.
