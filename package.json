@@ -1,7 +1,7 @@
 {
   "name": "lightframe",
   "private": true,
-  "version": "8.7.24",
+  "version": "8.7.25",
   "type": "module",
   "packageManager": "pnpm@10.33.2",
   "scripts": {
