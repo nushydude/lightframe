@@ -16,6 +16,7 @@ dist-ssr
 # Local Codex task worktrees and orchestration state
 .worktrees/
 .agent/runtime/
+.agent/scratch/
 
 # Editor directories and files
 .vscode/*

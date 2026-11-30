@@ -59,3 +59,10 @@ After manual preservation/resolution, retry `close`; recovery never recursively 
 
 When authoring new constraints, prefer updating a focused workflow or skill and keeping the command
 it references available in `package.json`.
+
+Definition of done also includes storage closeout from `docs/LIFECYCLE.md`: task-owned scratch,
+focused and scope-gate evidence, independent review, generated inventory and cleanup outcome.
+Preserve recovery evidence outside a worktree before closing it. Preserve evidence on failure.
+Use `node scripts/storage-inventory.mjs` without migrating state. Stop checkout jobs before cleanup.
+After confirmed merge close the recorded exact task and preserve any `CLEANUP_PENDING` leftovers.
+Hosted release inventory is read-only. Retrospective removal needs separate explicit authorization.

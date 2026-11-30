@@ -29,7 +29,7 @@ function Invoke-FixtureGit {
 }
 
 function New-FixtureRepository {
-    param([string]$Name, [string]$Ignore = "src-tauri/target/`ndist/`ndist-ssr/`nnode_modules/`nlogs/`n.codex/`n")
+    param([string]$Name, [string]$Ignore = "src-tauri/target/`ndist/`ndist-ssr/`nnode_modules/`nlogs/`n.codex/`n.agent/scratch/`n.agent/runtime/`n")
     $root = Join-Path $fixture $Name
     Write-FixtureFile (Join-Path $root 'package.json') '{"name":"lightframe"}'
     Write-FixtureFile (Join-Path $root '.gitignore') $Ignore
@@ -37,6 +37,7 @@ function New-FixtureRepository {
     $null = New-Item -ItemType Directory -Path (Join-Path $root 'scripts') -Force
     Copy-Item -LiteralPath $source -Destination (Join-Path $root 'scripts/cleanup-generated.ps1')
     $null = Invoke-FixtureGit $root @('init', '-q')
+    $null = Invoke-FixtureGit $root @('config', 'core.safecrlf', 'false')
     $null = Invoke-FixtureGit $root @('config', 'user.email', 'cleanup-test@example.invalid')
     $null = Invoke-FixtureGit $root @('config', 'user.name', 'Cleanup fixture')
     $null = Invoke-FixtureGit $root @('add', '.')
@@ -46,7 +47,7 @@ function New-FixtureRepository {
 
 function Add-Caches {
     param([string]$Root)
-    foreach ($path in @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite')) {
+    foreach ($path in @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite', '.agent/scratch')) {
         Write-FixtureFile (Join-Path $Root "$path/nested/cache.bin")
     }
 }
@@ -69,6 +70,8 @@ try {
     Write-FixtureFile (Join-Path $root 'src/uncommitted.txt') 'unfinished work'
     Write-FixtureFile (Join-Path $root 'logs/test.log') 'evidence'
     Write-FixtureFile (Join-Path $root '.codex/notes.txt') 'agent notes'
+    Write-FixtureFile (Join-Path $root '.agent/runtime/task/state.json') 'recovery evidence'
+    Write-FixtureFile (Join-Path $root 'test-corpus/keep.bin') 'committed fixture boundary'
     Write-FixtureFile (Join-Path $root 'node_modules/library/index.js') 'dependency'
     $before = (Invoke-FixtureGit $root @('status', '--porcelain')) -join "`n"
     $head = (Invoke-FixtureGit $root @('rev-parse', 'HEAD')) -join ''
@@ -79,14 +82,32 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $root 'dist/nested/cache.bin')) 'WhatIf deleted files.'
     $cases++
     $null = Invoke-Cleanup $root @('-Apply')
-    foreach ($path in @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite')) {
+    foreach ($path in @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite', '.agent/scratch')) {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $path))) "Cache not removed: $path"
     }
-    foreach ($path in @('src/keep.txt', 'src/uncommitted.txt', 'logs/test.log', '.codex/notes.txt', 'node_modules/library/index.js', '.git')) {
+    foreach ($path in @('src/keep.txt', 'src/uncommitted.txt', 'logs/test.log', '.codex/notes.txt', '.agent/runtime/task/state.json', 'test-corpus/keep.bin', 'node_modules/library/index.js', '.git')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $root $path)) "Protected file removed: $path"
     }
     Assert-True (((Invoke-FixtureGit $root @('status', '--porcelain')) -join "`n") -eq $before) 'Git working state changed.'
     Assert-True (((Invoke-FixtureGit $root @('rev-parse', 'HEAD')) -join '') -eq $head) 'Commit changed.'
+    $cases++
+
+    $empty = Invoke-Cleanup $root @('-Apply')
+    Assert-True ($empty.Contains('No generated caches found')) 'Cleanup is not idempotent.'
+    $cases++
+
+    $scratchTracked = New-FixtureRepository 'tracked-scratch'
+    Add-Caches $scratchTracked
+    $null = Invoke-FixtureGit $scratchTracked @('add', '-f', '.agent/scratch/nested/cache.bin')
+    $failure = Invoke-Cleanup $scratchTracked @('-Apply') 1
+    Assert-True ($failure.Contains('Refusing tracked files')) 'Tracked scratch was not rejected.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $scratchTracked 'dist')) 'Scratch refusal allowed partial deletion.'
+    $cases++
+
+    $scratchUnignored = New-FixtureRepository 'unignored-scratch' "dist/`n"
+    Write-FixtureFile (Join-Path $scratchUnignored '.agent/scratch/user.txt')
+    $failure = Invoke-Cleanup $scratchUnignored @('-Apply') 1
+    Assert-True ($failure.Contains('Target must be ignored')) 'Unignored scratch was not rejected.'
     $cases++
 
     $linked = Join-Path $fixture 'linked checkout with spaces'
@@ -148,6 +169,17 @@ try {
         Assert-True ((Get-Content -LiteralPath (Join-Path $external 'keep.txt') -Raw) -eq 'external data') 'External data changed.'
         $cases++
     }
+    $scratchLinkRoot = New-FixtureRepository 'scratch-junction'
+    $scratchExternal = Join-Path $fixture 'scratch-external'
+    Write-FixtureFile (Join-Path $scratchExternal 'keep.txt') 'protected'
+    $scratchJunction = Join-Path $scratchLinkRoot '.agent/scratch'
+    $null = New-Item -ItemType Directory -Path (Split-Path $scratchJunction -Parent) -Force
+    $null = New-Item -ItemType Junction -Path $scratchJunction -Target $scratchExternal
+    $junctions.Add($scratchJunction)
+    $failure = Invoke-Cleanup $scratchLinkRoot @('-Apply') 1
+    Assert-True ($failure.Contains('Refusing linked')) 'Scratch junction was not rejected.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $scratchExternal 'keep.txt')) 'Scratch link touched external content.'
+    $cases++
     Write-Host "PASS: $cases cleanup cases (preview, WhatIf, apply, worktrees, tracked files, ignore rules, and junction boundaries)."
 } finally {
     # Detach only the junctions created above, without traversing them.
