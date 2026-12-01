@@ -73,7 +73,7 @@ describe('ViewerChrome', () => {
     vi.spyOn(tauriCommands, 'getEmbeddedComfyMetadata').mockResolvedValue({
       prompt_json: null,
       workflow_json: null,
-      source: 'No supported embedded ComfyUI PNG metadata found',
+      source: 'No supported embedded ComfyUI metadata found',
     });
     useToastStore.getState().clearToasts();
     document.body.innerHTML = '';
@@ -2607,5 +2607,141 @@ describe('ViewerChrome', () => {
     expect(useSettingsStore.getState().settings.promptProjectorGridOnOpen).toBe(false);
     expect(useSettingsStore.getState().settings.openProjectorInGridView).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('closes the Image Info panel on Escape and stops propagation to window shortcuts', async () => {
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+    });
+    vi.spyOn(tauriCommands, 'getExifMetadata').mockResolvedValue({
+      raw: { ComponentsConfiguration: 'YCbCr' },
+    });
+
+    const windowEscapeListener = vi.fn();
+    window.addEventListener('keydown', windowEscapeListener);
+
+    try {
+      render(<ViewerChrome {...defaultProps} />);
+
+      fireEvent.click(screen.getByLabelText('Toggle image info panel'));
+      expect(
+        await screen.findByRole('complementary', { name: 'Image metadata' })
+      ).toBeInTheDocument();
+
+      const longTagLabel = await screen.findByText('ComponentsConfiguration');
+      expect(longTagLabel).toHaveAttribute('title', 'ComponentsConfiguration');
+
+      const escapeEvent = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        document.dispatchEvent(escapeEvent);
+      });
+
+      expect(escapeEvent.defaultPrevented).toBe(true);
+      expect(windowEscapeListener).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole('complementary', { name: 'Image metadata' })
+      ).not.toBeInTheDocument();
+    } finally {
+      window.removeEventListener('keydown', windowEscapeListener);
+    }
+  });
+
+  it('closes open menus before closing the Image Info panel on Escape', async () => {
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+    });
+    vi.spyOn(tauriCommands, 'getExifMetadata').mockResolvedValue({ raw: {} });
+
+    render(<ViewerChrome {...defaultProps} />);
+
+    fireEvent.click(screen.getByLabelText('Toggle image info panel'));
+    expect(
+      await screen.findByRole('complementary', { name: 'Image metadata' })
+    ).toBeInTheDocument();
+
+    const moreButton = screen.getByLabelText('More actions');
+    const moreMenu = moreButton.closest('details') as HTMLDetailsElement;
+    fireEvent.click(moreButton);
+    expect(moreMenu.open).toBe(true);
+
+    // First Escape closes the open overflow menu while keeping Image Info open
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(moreMenu.open).toBe(false);
+    expect(screen.getByRole('complementary', { name: 'Image metadata' })).toBeInTheDocument();
+
+    // Second Escape closes the Image Info panel
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('complementary', { name: 'Image metadata' })).not.toBeInTheDocument();
+  });
+
+  it('does not close the Image Info panel on Escape while Settings is open', async () => {
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+    });
+    vi.spyOn(tauriCommands, 'getExifMetadata').mockResolvedValue({ raw: {} });
+
+    const windowEscapeListener = vi.fn();
+    window.addEventListener('keydown', windowEscapeListener);
+
+    try {
+      render(<ViewerChrome {...defaultProps} />);
+
+      fireEvent.click(screen.getByLabelText('Toggle image info panel'));
+      expect(
+        await screen.findByRole('complementary', { name: 'Image metadata' })
+      ).toBeInTheDocument();
+
+      act(() => {
+        useViewerStore.setState({ showSettings: true });
+      });
+
+      const escapeEvent = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        document.dispatchEvent(escapeEvent);
+      });
+
+      expect(windowEscapeListener).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('complementary', { name: 'Image metadata' })).toBeInTheDocument();
+    } finally {
+      window.removeEventListener('keydown', windowEscapeListener);
+    }
   });
 });

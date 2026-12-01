@@ -205,7 +205,7 @@ export function ExifPanel({
         <section className="exif-section exif-generation-section" aria-label="Generation settings">
           <h3 className="exif-section-title">Generation Prompt &amp; Settings</h3>
           <p className="exif-caption-source">
-            {comfyMetadata?.source ?? 'Embedded ComfyUI PNG metadata'}
+            {comfyMetadata?.source ?? 'Embedded ComfyUI metadata'}
           </p>
           {comfyLoading && <p className="exif-empty">Reading embedded generation metadata…</p>}
           {!comfyLoading && (!comfyPrompt || comfyPrompt.status !== 'supported') && (
@@ -342,7 +342,9 @@ export function ExifPanel({
                     .sort(([a], [b]) => a.localeCompare(b))
                     .map(([key, val]) => (
                       <div className="exif-row" key={key}>
-                        <dt className="exif-label">{key}</dt>
+                        <dt className="exif-label" title={key}>
+                          {key}
+                        </dt>
                         <dd className="exif-value">{val}</dd>
                       </div>
                     ))}

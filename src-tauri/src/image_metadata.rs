@@ -1434,6 +1434,101 @@ fn bounded_metadata_display(value: impl std::fmt::Display, limit: u64) -> Result
     Ok(output.value)
 }
 
+fn is_printable_user_comment(text: &str) -> bool {
+    text.chars().all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn decode_exif_user_comment(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let (prefix, payload) = bytes.split_at(8);
+    match prefix {
+        b"ASCII\0\0\0" | b"\0\0\0\0\0\0\0\0" => {
+            let trimmed = match payload.iter().rposition(|byte| *byte != 0) {
+                Some(last) => &payload[..=last],
+                None => &[],
+            };
+            let text = std::str::from_utf8(trimmed).ok()?;
+            is_printable_user_comment(text).then(|| text.to_string())
+        }
+        b"UNICODE\0" => {
+            if payload.len() % 2 != 0 {
+                return None;
+            }
+            let (use_little_endian, utf16_bytes) = if payload.starts_with(&[0xFF, 0xFE]) {
+                (true, &payload[2..])
+            } else if payload.starts_with(&[0xFE, 0xFF]) {
+                (false, &payload[2..])
+            } else {
+                (little_endian, payload)
+            };
+            let mut code_units: Vec<u16> = utf16_bytes
+                .chunks_exact(2)
+                .map(|pair| {
+                    if use_little_endian {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect();
+            while code_units.last() == Some(&0) {
+                code_units.pop();
+            }
+            let text = String::from_utf16(&code_units).ok()?;
+            is_printable_user_comment(&text).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn read_jpeg_exif_user_comment(path: &Path, max_bytes: usize) -> Option<String> {
+    let _source_lease =
+        image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
+            .map_err(policy_error)
+            .ok()?;
+    image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
+        .map_err(policy_error)
+        .ok()?;
+    let bytes = match scan_jpeg_exif(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(error) => {
+            if matches!(error, TiffCompactError::Budget) {
+                image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+            }
+            return None;
+        }
+    };
+    let exifreader = exif::Reader::new();
+    let exif = with_admitted_tiff(bytes, |bytes| {
+        exifreader.read_raw(bytes).map_err(|_| "No EXIF data found".to_string())
+    })
+    .ok()?;
+    for field in exif.fields() {
+        if field.tag == exif::Tag::UserComment {
+            if let exif::Value::Undefined(ref bytes, _) = field.value {
+                let decoded = decode_exif_user_comment(bytes, exif.little_endian())?;
+                if decoded.len() > max_bytes {
+                    image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+                    return None;
+                }
+                image_resource_policy::validate_metadata_bytes(
+                    decoded.len() as u64,
+                    &image_resource_policy::PolicyLimits::for_operation(
+                        OperationClass::MetadataOnly,
+                    ),
+                )
+                .map_err(policy_error)
+                .ok()?;
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
 fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
     let _source_lease =
         image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
@@ -1459,7 +1554,17 @@ fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
         let remaining = MAX_EMBEDDED_METADATA_READ_BYTES
             .saturating_sub(expanded_bytes)
             .saturating_sub(tag.len() as u64);
-        let value = bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?;
+        let value = match (field.tag, &field.value) {
+            (exif::Tag::UserComment, exif::Value::Undefined(ref bytes, _)) => {
+                match decode_exif_user_comment(bytes, exif.little_endian()) {
+                    Some(decoded) => bounded_metadata_display(decoded, remaining)?,
+                    None => {
+                        bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?
+                    }
+                }
+            }
+            _ => bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?,
+        };
         expanded_bytes =
             expanded_bytes.saturating_add(value.len() as u64).saturating_add(tag.len() as u64);
         image_resource_policy::validate_metadata_bytes(
@@ -2097,7 +2202,7 @@ pub(crate) mod tests {
         file.write_all(&0_u32.to_be_bytes()).unwrap();
     }
 
-    fn write_jpeg_with_exif(path: &Path, exif: &[u8]) {
+    pub(crate) fn write_jpeg_with_exif(path: &Path, exif: &[u8]) {
         let mut file = fs::File::create(path).unwrap();
         file.write_all(b"\xff\xd8").unwrap();
         file.write_all(b"\xff\xe0").unwrap();
@@ -2366,5 +2471,125 @@ pub(crate) mod tests {
         let high_iso = dir.path().join("high-iso.jpg");
         write_jpeg_with_exif(&high_iso, &tiff);
         assert_eq!(read_embedded_exif_metadata(&high_iso).unwrap().iso, Some(102_400));
+    }
+
+    pub(crate) fn build_tiff_with_user_comment(payload: &[u8], big_endian: bool) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        push_u16(&mut tiff, 42, big_endian);
+        push_u32(&mut tiff, 8, big_endian);
+
+        // IFD0 at offset 8: 1 entry (ExifIFDPointer = 0x8769 -> offset 26)
+        push_u16(&mut tiff, 1, big_endian);
+        push_u16(&mut tiff, 0x8769, big_endian);
+        push_u16(&mut tiff, 4, big_endian); // LONG
+        push_u32(&mut tiff, 1, big_endian);
+        push_u32(&mut tiff, 26, big_endian);
+        push_u32(&mut tiff, 0, big_endian); // next IFD
+
+        // Exif IFD at offset 26: 1 entry (UserComment = 0x9286, UNDEFINED = 7)
+        push_u16(&mut tiff, 1, big_endian);
+        push_u16(&mut tiff, 0x9286, big_endian);
+        push_u16(&mut tiff, 7, big_endian); // UNDEFINED
+        push_u32(&mut tiff, u32::try_from(payload.len()).unwrap(), big_endian);
+        if payload.len() <= 4 {
+            let mut inline = [0u8; 4];
+            inline[..payload.len()].copy_from_slice(payload);
+            tiff.extend_from_slice(&inline);
+            push_u32(&mut tiff, 0, big_endian);
+        } else {
+            let value_offset = 26 + 2 + 12 + 4;
+            push_u32(&mut tiff, value_offset, big_endian);
+            push_u32(&mut tiff, 0, big_endian);
+            tiff.extend_from_slice(payload);
+        }
+        tiff
+    }
+
+    #[test]
+    fn user_comment_decodes_ascii_unicode_and_unspecified_utf8() {
+        let dir = tempdir().unwrap();
+
+        // ASCII prefix with trailing NULs
+        let mut ascii_payload = b"ASCII\0\0\0".to_vec();
+        ascii_payload.extend_from_slice(b"Hello ComfyUI\0\0");
+        let ascii_jpg = dir.path().join("ascii.jpg");
+        write_jpeg_with_exif(&ascii_jpg, &build_tiff_with_user_comment(&ascii_payload, false));
+        let ascii_exif = read_embedded_exif_metadata(&ascii_jpg).unwrap();
+        assert_eq!(ascii_exif.raw.get("UserComment").map(String::as_str), Some("Hello ComfyUI"));
+
+        // UNICODE prefix using TIFF little-endian
+        let mut unicode_le = b"UNICODE\0".to_vec();
+        for unit in "Café 123\0".encode_utf16() {
+            unicode_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let unicode_le_jpg = dir.path().join("unicode-le.jpg");
+        write_jpeg_with_exif(&unicode_le_jpg, &build_tiff_with_user_comment(&unicode_le, false));
+        let unicode_le_exif = read_embedded_exif_metadata(&unicode_le_jpg).unwrap();
+        assert_eq!(unicode_le_exif.raw.get("UserComment").map(String::as_str), Some("Café 123"));
+
+        // UNICODE prefix using TIFF big-endian
+        let mut unicode_be = b"UNICODE\0".to_vec();
+        for unit in "Prompt 日本語".encode_utf16() {
+            unicode_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let unicode_be_jpg = dir.path().join("unicode-be.jpg");
+        write_jpeg_with_exif(&unicode_be_jpg, &build_tiff_with_user_comment(&unicode_be, true));
+        let unicode_be_exif = read_embedded_exif_metadata(&unicode_be_jpg).unwrap();
+        assert_eq!(
+            unicode_be_exif.raw.get("UserComment").map(String::as_str),
+            Some("Prompt 日本語")
+        );
+
+        // UNICODE prefix with explicit UTF-16BE BOM inside little-endian TIFF
+        let mut unicode_bom = b"UNICODE\0".to_vec();
+        unicode_bom.extend_from_slice(&[0xFE, 0xFF]);
+        for unit in "BOM text".encode_utf16() {
+            unicode_bom.extend_from_slice(&unit.to_be_bytes());
+        }
+        let unicode_bom_jpg = dir.path().join("unicode-bom.jpg");
+        write_jpeg_with_exif(&unicode_bom_jpg, &build_tiff_with_user_comment(&unicode_bom, false));
+        let unicode_bom_exif = read_embedded_exif_metadata(&unicode_bom_jpg).unwrap();
+        assert_eq!(unicode_bom_exif.raw.get("UserComment").map(String::as_str), Some("BOM text"));
+
+        // Unspecified prefix with valid printable UTF-8
+        let mut unspec_payload = b"\0\0\0\0\0\0\0\0".to_vec();
+        unspec_payload.extend_from_slice("Plain UTF-8 — ok\0".as_bytes());
+        let unspec_jpg = dir.path().join("unspec.jpg");
+        write_jpeg_with_exif(&unspec_jpg, &build_tiff_with_user_comment(&unspec_payload, false));
+        let unspec_exif = read_embedded_exif_metadata(&unspec_jpg).unwrap();
+        assert_eq!(
+            unspec_exif.raw.get("UserComment").map(String::as_str),
+            Some("Plain UTF-8 — ok")
+        );
+    }
+
+    #[test]
+    fn user_comment_falls_back_to_display_for_binary_or_invalid_text() {
+        let dir = tempdir().unwrap();
+
+        // Invalid UTF-8 after unspecified prefix
+        let invalid_utf8 = [0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0xfd, 0x01];
+        let invalid_jpg = dir.path().join("invalid-utf8.jpg");
+        write_jpeg_with_exif(&invalid_jpg, &build_tiff_with_user_comment(&invalid_utf8, false));
+        let invalid_exif = read_embedded_exif_metadata(&invalid_jpg).unwrap();
+        let invalid_val = invalid_exif.raw.get("UserComment").unwrap();
+        assert!(invalid_val.starts_with("0x"), "expected hex fallback, got: {invalid_val}");
+
+        // Odd-length UNICODE payload falls back cleanly
+        let odd_unicode = b"UNICODE\0abc";
+        let odd_jpg = dir.path().join("odd-unicode.jpg");
+        write_jpeg_with_exif(&odd_jpg, &build_tiff_with_user_comment(odd_unicode, false));
+        let odd_exif = read_embedded_exif_metadata(&odd_jpg).unwrap();
+        let odd_val = odd_exif.raw.get("UserComment").unwrap();
+        assert!(odd_val.starts_with("0x"), "expected hex fallback, got: {odd_val}");
+
+        // Non-printable control byte in ASCII payload falls back cleanly
+        let control_ascii = b"ASCII\0\0\0bad\x07byte";
+        let control_jpg = dir.path().join("control-ascii.jpg");
+        write_jpeg_with_exif(&control_jpg, &build_tiff_with_user_comment(control_ascii, false));
+        let control_exif = read_embedded_exif_metadata(&control_jpg).unwrap();
+        let control_val = control_exif.raw.get("UserComment").unwrap();
+        assert!(control_val.starts_with("0x"), "expected hex fallback, got: {control_val}");
     }
 }

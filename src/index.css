@@ -3732,7 +3732,7 @@ body,
 
 .exif-row {
   display: grid;
-  grid-template-columns: 100px 1fr;
+  grid-template-columns: minmax(0, 108px) minmax(0, 1fr);
   gap: 8px;
   padding: 5px 0;
   border-bottom: 1px solid var(--border);
@@ -3748,12 +3748,16 @@ body,
   color: var(--text-muted);
   font-weight: 500;
   padding-top: 1px;
+  min-width: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .exif-value {
   font-size: 12px;
   color: var(--text-primary);
+  min-width: 0;
   word-break: break-word;
   line-height: 1.4;
 }

@@ -485,7 +485,7 @@ export function ViewerChrome({
     };
 
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') {
+      if (event.key !== 'Escape' || event.defaultPrevented) {
         return;
       }
 
@@ -497,6 +497,26 @@ export function ViewerChrome({
       if (closedOverflow || closedContext) {
         event.preventDefault();
         event.stopPropagation();
+        return;
+      }
+
+      const {
+        showSettings,
+        showCommandPalette,
+        isCropMode: currentCropMode,
+        viewMode: currentViewMode,
+      } = useViewerStore.getState();
+      if (
+        showExif &&
+        !showSettings &&
+        !showCommandPalette &&
+        !currentCropMode &&
+        currentViewMode !== 'compare' &&
+        !showProjectorGridPrompt
+      ) {
+        setShowExif(false);
+        event.preventDefault();
+        event.stopPropagation();
       }
     };
 
@@ -506,7 +526,14 @@ export function ViewerChrome({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [closeContextMenu, closeOverflowMenus, contextMenu.open, menuRefs]);
+  }, [
+    closeContextMenu,
+    closeOverflowMenus,
+    contextMenu.open,
+    menuRefs,
+    showExif,
+    showProjectorGridPrompt,
+  ]);
 
   useEffect(() => {
     const handleContextMenu = (event: MouseEvent) => {
