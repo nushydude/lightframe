@@ -12,7 +12,7 @@ import { readFolderIndex, refreshFolderIndex, scanFolder } from '../services/tau
 import { invalidateImageAsset } from '../services/imageAssetCache';
 import { invalidateThumbnail } from '../services/thumbnailCache';
 import { sortImages } from '../services/imageSorting';
-import { rememberRecentFolder, type AppSettings } from '../types/settings';
+import { rememberRecentFolder } from '../types/settings';
 import type { CurationFilter } from '../services/curationFilter';
 import {
   beginFolderOpenTelemetry,
@@ -253,8 +253,6 @@ export function useImageNavigation() {
   const randomSortKeyRef = useRef<string | null>(null);
   const randomFolderRef = useRef<string | null>(null);
   const folderPathIndexRef = useRef<Map<string, bigint>>(new Map());
-  const effectiveSortDirectionRef = useRef(sortDirection);
-  const lastSortOrderRef = useRef<AppSettings['sortOrder'] | null>(null);
 
   const isCurrentGeneration = useCallback(
     (generation: number) => useViewerStore.getState().loadGeneration === generation,
@@ -271,25 +269,12 @@ export function useImageNavigation() {
       randomSortKeyRef.current = null;
     }
     const sortKey = `${sortOrder}:${sortDirection}`;
-    const effectiveSortDirection =
-      lastSortOrderRef.current !== sortOrder &&
-      sortOrder !== 'name' &&
-      sortDirection === 'ascending'
-        ? 'descending'
-        : sortDirection;
-    effectiveSortDirectionRef.current = effectiveSortDirection;
-    lastSortOrderRef.current = sortOrder;
     if (randomSortKeyRef.current !== sortKey) {
       randomSortKeyRef.current = sortKey;
       randomOrderRef.current = null;
     }
 
-    const sorted = sortImages(
-      sourceImages,
-      sortOrder,
-      effectiveSortDirection,
-      randomOrderRef.current
-    );
+    const sorted = sortImages(sourceImages, sortOrder, sortDirection, randomOrderRef.current);
     if (sortOrder === 'random' && randomOrderRef.current === null) {
       randomOrderRef.current = sorted.map((image) => image.path);
     }
@@ -331,7 +316,7 @@ export function useImageNavigation() {
     const sorted = sortImages(
       folderImages,
       settings.sortOrder,
-      effectiveSortDirectionRef.current,
+      settings.sortDirection,
       randomOrderRef.current
     );
     if (settings.sortOrder === 'random') {
