@@ -387,6 +387,7 @@ describe('thumbnailCache', () => {
       onLoaded: keptListener,
       isActive: () => true,
     });
+    const inFlight = paths.map((path) => loadThumbnail(path).catch(() => undefined));
 
     evictThumbnailsExcept(new Set(['C:/images/c.jpg']));
     configureThumbnailCache({
@@ -401,7 +402,7 @@ describe('thumbnailCache', () => {
     deferredByPath.get('C:/images/c.jpg')?.resolve({ file_path: 'C:/cache/c.jpg', cache_key: 'C' });
     deferredByPath.get('C:/images/d.jpg')?.resolve({ file_path: 'C:/cache/d.jpg', cache_key: 'D' });
 
-    await Promise.all(paths.map((path) => loadThumbnail(path).catch(() => undefined)));
+    await Promise.all(inFlight);
 
     expect(getCachedThumbnail('C:/images/a.jpg')).toBeUndefined();
     expect(getCachedThumbnail('C:/images/b.jpg')).toBeUndefined();
@@ -409,6 +410,40 @@ describe('thumbnailCache', () => {
     expect(getCachedThumbnail('C:/images/d.jpg')).toBeUndefined();
     expect(droppedListener).not.toHaveBeenCalled();
     expect(keptListener).toHaveBeenCalledTimes(1);
+
+    clearThumbnailCacheForTests();
+  });
+
+  it('re-schedules a cancelled thumbnail immediately when scrolled back into range', async () => {
+    const {
+      clearThumbnailCacheForTests,
+      evictThumbnailsExcept,
+      getCachedThumbnail,
+      preloadThumbnails,
+    } = await loadThumbnailCacheModule();
+
+    const firstDeferred = createDeferred<{ file_path: string; cache_key: string }>();
+    const secondDeferred = createDeferred<{ file_path: string; cache_key: string }>();
+    let callCount = 0;
+    getThumbnailMock.mockImplementation(() => {
+      callCount += 1;
+      return callCount === 1 ? firstDeferred.promise : secondDeferred.promise;
+    });
+
+    const path = 'C:/images/reenter.jpg';
+    const onReloaded = vi.fn();
+
+    preloadThumbnails([path]);
+    evictThumbnailsExcept(new Set());
+    preloadThumbnails([path], { onLoaded: onReloaded, isActive: () => true });
+
+    firstDeferred.reject(new Error('cancelled'));
+    secondDeferred.resolve({ file_path: 'C:/cache/reenter.jpg', cache_key: 'REENTER' });
+
+    await vi.waitFor(() => {
+      expect(getCachedThumbnail(path)).toBe('asset://localhost/C:/cache/reenter.jpg?v=REENTER');
+      expect(onReloaded).toHaveBeenCalledWith(path);
+    });
 
     clearThumbnailCacheForTests();
   });

@@ -162,11 +162,13 @@ function reconcileMarkedPaths(markedPaths: string[], images: ImageFile[]): strin
   const activePathsByKey = new Map(
     images.map((image) => [normalizePathKey(image.path), image.path])
   );
+  const seen = new Set<string>();
   const reconciledPaths: string[] = [];
 
   for (const path of markedPaths) {
     const canonicalPath = activePathsByKey.get(normalizePathKey(path));
-    if (canonicalPath && !reconciledPaths.includes(canonicalPath)) {
+    if (canonicalPath && !seen.has(canonicalPath)) {
+      seen.add(canonicalPath);
       reconciledPaths.push(canonicalPath);
     }
   }

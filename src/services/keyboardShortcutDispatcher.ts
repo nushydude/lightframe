@@ -48,7 +48,7 @@ export interface ApplicationShortcutContext {
 function dispatchFileShortcut(event: KeyboardEvent, context: ApplicationShortcutContext): boolean {
   const { handlers } = context;
   if (!event.ctrlKey) return false;
-  if (event.key === 'o') {
+  if (!event.shiftKey && !event.altKey && ['o', 'O'].includes(event.key)) {
     event.preventDefault();
     handlers.openFilePicker();
     return true;
@@ -58,7 +58,7 @@ function dispatchFileShortcut(event: KeyboardEvent, context: ApplicationShortcut
     if (context.currentImagePath) void handlers.openCurrentImageInEditor();
     return true;
   }
-  if (event.shiftKey && event.key === 'O') {
+  if (event.shiftKey && !event.altKey && ['o', 'O'].includes(event.key)) {
     event.preventDefault();
     void revealCurrentImage(context.currentImagePath);
     return true;
@@ -206,7 +206,13 @@ function dispatchCurationActionShortcut(
   context: ApplicationShortcutContext
 ): boolean {
   const { handlers } = context;
-  if (['g', 'G'].includes(event.key) && context.currentImagePath) {
+  if (
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    ['g', 'G'].includes(event.key) &&
+    context.currentImagePath
+  ) {
     event.preventDefault();
     handlers.toggleGridView();
     return true;
@@ -254,8 +260,22 @@ export function dispatchApplicationShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
 ): boolean {
-  if (dispatchApplicationModifierShortcut(event, context)) return true;
   if (context.showCommandPalette) return true;
+  if (context.showSettings) {
+    if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key === ',') {
+      event.preventDefault();
+      context.setShowSettings(false);
+      return true;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      context.lastUnhandledEscapeAtRef.current = null;
+      context.setShowSettings(false);
+      return true;
+    }
+    return true;
+  }
+  if (dispatchApplicationModifierShortcut(event, context)) return true;
   if (dispatchEscapeShortcut(event, context)) return true;
   if (dispatchWindowShortcut(event, context)) return true;
   return dispatchDirectApplicationShortcut(event, context);
@@ -381,6 +401,9 @@ function dispatchNavigationShortcut(event: KeyboardEvent, context: ViewerShortcu
 }
 
 function dispatchViewerCommandShortcut(event: KeyboardEvent, context: ViewerShortcutContext): void {
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  }
   const { handlers } = context;
   const action = {
     Home: handlers.goFirst,
@@ -398,7 +421,7 @@ function dispatchViewerCommandShortcut(event: KeyboardEvent, context: ViewerShor
     R: () => useViewerStore.getState().rotateClockwise(),
   }[event.key];
 
-  if (!action || ((event.key === '0' || event.key === '1' || event.key === '-') && event.ctrlKey)) {
+  if (!action) {
     return;
   }
   event.preventDefault();

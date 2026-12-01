@@ -202,17 +202,18 @@ function applyLocalUpdates(
 ): void {
   set((state) => {
     const index = getMutableCurationIndex(state);
+    const nextFavoritePaths = new Set(state.favoritePaths);
     for (const update of updates) {
       const nextEntry = shouldPersist(update.favorite, update.rating)
         ? buildEntry(update.filePath, update.favorite, update.rating)
         : null;
       setCurationIndexEntry(index, update.filePath, nextEntry);
       const favoritePath = nextEntry?.path ?? update.filePath;
-      if (update.favorite) state.favoritePaths.add(favoritePath);
-      else state.favoritePaths.delete(favoritePath);
+      if (update.favorite) nextFavoritePaths.add(favoritePath);
+      else nextFavoritePaths.delete(favoritePath);
     }
     const view = createCurationView(index);
-    return { curationByPath: view, curationView: view, favoritePaths: state.favoritePaths };
+    return { curationByPath: view, curationView: view, favoritePaths: nextFavoritePaths };
   });
 }
 
@@ -220,21 +221,20 @@ function mergeScopedCuration(
   state: CurationState,
   normalized: Record<string, ImageCuration>,
   filePaths: string[]
-): Record<string, ImageCuration> {
+): { view: Record<string, ImageCuration>; favoritePaths: Set<string> } {
   const index = getMutableCurationIndex(state);
+  const nextFavoritePaths = new Set(state.favoritePaths);
   for (const filePath of uniqueValidPaths(filePaths)) {
     const current = curationIndexEntry(index, filePath);
     setCurationIndexEntry(index, filePath, null);
-    if (current?.favorite) state.favoritePaths.delete(current.path);
+    if (current?.favorite) nextFavoritePaths.delete(current.path);
   }
   for (const entry of Object.values(normalized)) {
     setCurationIndexEntry(index, entry.path, entry);
-    if (entry.favorite) state.favoritePaths.add(entry.path);
+    if (entry.favorite) nextFavoritePaths.add(entry.path);
   }
   const view = createCurationView(index);
-  state.curationView = view;
-  state.curationByPath = view;
-  return view;
+  return { view, favoritePaths: nextFavoritePaths };
 }
 
 function commitLoadedCuration(
@@ -245,8 +245,8 @@ function commitLoadedCuration(
 ): void {
   if (filePaths && filePaths.length > 0) {
     const state = get();
-    const view = mergeScopedCuration(state, normalized, filePaths);
-    set({ curationByPath: view, curationView: view });
+    const { view, favoritePaths } = mergeScopedCuration(state, normalized, filePaths);
+    set({ curationByPath: view, curationView: view, favoritePaths });
     return;
   }
   const index = createCurationIndex(normalized);

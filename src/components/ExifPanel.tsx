@@ -59,6 +59,8 @@ export function ExifPanel({
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
 
+    setData(null);
+    setImageMetadata(null);
     setLoading(true);
     setShowLoadingIndicator(false);
     setError(null);
@@ -79,6 +81,8 @@ export function ExifPanel({
 
         if (metadataResult.status === 'fulfilled') {
           setImageMetadata(metadataResult.value);
+        } else {
+          setImageMetadata(null);
         }
 
         if (exifResult.status === 'fulfilled') {
@@ -91,6 +95,7 @@ export function ExifPanel({
           return;
         }
 
+        setData(null);
         setError('No EXIF data found in this image.');
       })
       .finally(() => {
