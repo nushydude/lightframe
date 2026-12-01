@@ -2,9 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { Window } from '@tauri-apps/api/window';
 import { useSettingsStore } from '../state/settingsStore';
-import { CurationPersistenceError } from '../state/curationStore';
 import { useViewerStore } from '../state/viewerStore';
-import { takeStartupSession } from '../services/folderSession';
+import { takeStartupSession, type FolderSessionSnapshot } from '../services/folderSession';
 import {
   beginSessionIngress,
   discardOpenedSession,
@@ -26,7 +25,6 @@ type StartupLifecycleOptions = {
   isMainWindow: boolean;
   isProjectorWindow: boolean;
   loadSettings: () => Promise<unknown>;
-  loadCuration: () => Promise<unknown>;
   openFolder: (folderPath: string) => Promise<unknown>;
   openImage: (imagePath: string) => Promise<unknown>;
   openImageForStartup: (imagePath: string) => Promise<unknown>;
@@ -69,10 +67,11 @@ async function restoreStartupWindowBeforeShow({
   }
 }
 
-async function openStartupTarget(ingress: ReturnType<typeof beginSessionIngress>) {
-  if (!ingress.isCurrent()) return;
-  const startedAt = performance.now();
-  const snapshot = await takeStartupSession();
+async function applyStartupSnapshot(
+  snapshot: FolderSessionSnapshot | null,
+  startedAt: number,
+  ingress: ReturnType<typeof beginSessionIngress>
+) {
   if (!ingress.isCurrent()) {
     if (snapshot) await discardOpenedSession(snapshot);
     return;
@@ -90,7 +89,6 @@ export function useAppStartupLifecycle({
   isMainWindow,
   isProjectorWindow,
   loadSettings,
-  loadCuration,
   openImage,
   setError,
 }: StartupLifecycleOptions) {
@@ -117,6 +115,14 @@ export function useAppStartupLifecycle({
 
     async function init() {
       const settingsLoadStartedAt = performance.now();
+      const startupTargetStartedAt = performance.now();
+      const startupSessionPromise = isMainWindow
+        ? takeStartupSession().then(
+            (snapshot) => ({ ok: true as const, snapshot }),
+            (error: unknown) => ({ ok: false as const, error })
+          )
+        : null;
+      let startupSessionConsumed = false;
       try {
         await restoreStartupWindowBeforeShow({
           appWindow,
@@ -125,20 +131,28 @@ export function useAppStartupLifecycle({
           loadSettings,
           isCancelled: () => isCancelled,
         });
-        if (isMainWindow) await openStartupTarget(ingress);
+        if (startupSessionPromise) {
+          const result = await startupSessionPromise;
+          if (!result.ok) {
+            throw result.error;
+          }
+          startupSessionConsumed = true;
+          await applyStartupSnapshot(result.snapshot, startupTargetStartedAt, ingress);
+        }
       } catch (error) {
+        if (startupSessionPromise && !startupSessionConsumed) {
+          void startupSessionPromise.then((result) => {
+            if (result.ok && result.snapshot) {
+              return discardOpenedSession(result.snapshot);
+            }
+            return undefined;
+          });
+        }
         if (ingress.isCurrent()) {
           console.error('Failed to parse CLI args on startup:', error);
           setError(`Failed to parse CLI args on startup: ${error}`);
         }
       } finally {
-        if (ingress.isCurrent() && !useViewerStore.getState().folderPath) {
-          await loadCuration().catch((error: unknown) => {
-            if (!(error instanceof CurationPersistenceError)) {
-              console.error('Failed to load curation metadata:', error);
-            }
-          });
-        }
         if (ingress.isCurrent()) {
           useViewerStore.getState().setFolderScanning(false);
           recordStartupSettingsAndCurationLoadTelemetry(performance.now() - settingsLoadStartedAt);
@@ -168,7 +182,7 @@ export function useAppStartupLifecycle({
       ingress.cancel();
       if (unlisten) unlisten();
     };
-  }, [appWindow, isMainWindow, isProjectorWindow, loadCuration, loadSettings, openImage, setError]);
+  }, [appWindow, isMainWindow, isProjectorWindow, loadSettings, openImage, setError]);
 
   useEffect(() => {
     if (!isMainWindow || startupShowAttempted) return;

@@ -665,8 +665,8 @@ pub(crate) fn get_or_create_thumbnail_with_generation(
 
     generation.checkpoint()?;
     match generate_best_thumbnail_jpeg(file_path) {
-        Ok((jpeg_bytes, backend)) => {
-            match backend {
+        Ok(generated) => {
+            match generated.backend {
                 ThumbnailGenerationBackend::Native => {
                     NATIVE_THUMBNAIL_COUNT.fetch_add(1, Ordering::Relaxed);
                 }
@@ -680,8 +680,8 @@ pub(crate) fn get_or_create_thumbnail_with_generation(
                 cache_available,
                 &cache_hash,
                 GeneratedImageFormat::Jpeg,
-                &jpeg_bytes,
-                None,
+                &generated.bytes,
+                generated.dimensions,
             )
         }
         Err(error) => {
@@ -864,9 +864,9 @@ pub(crate) fn get_or_create_preview_with_generation(
         GeneratedImageFormat::Png
     } else {
         (if crate::raw_preview::is_bounded_raw(file_path) {
-            encode_generated_jpeg(&preview, &mut buffer, icc_profile)
+            encode_generated_jpeg(preview, &mut buffer, icc_profile)
         } else {
-            image::DynamicImage::ImageRgb8(preview.to_rgb8())
+            image::DynamicImage::ImageRgb8(preview.into_rgb8())
                 .write_to(&mut buffer, image::ImageFormat::Jpeg)
         })
         .map_err(|e| format!("Failed to encode preview image: {}", e))?;
@@ -1056,7 +1056,7 @@ fn build_versioned_cache_key(
     parts.join("|")
 }
 
-fn generate_thumbnail_jpeg(file_path: &Path) -> Result<Vec<u8>, image::ImageError> {
+fn generate_thumbnail_jpeg(file_path: &Path) -> Result<(Vec<u8>, (u32, u32)), image::ImageError> {
     let (img, icc_profile) = if crate::raw_preview::is_bounded_raw(file_path) {
         load_embedded_raw_image(file_path, OperationClass::Thumbnail, Some(THUMBNAIL_SIZE))?
     } else {
@@ -1072,29 +1072,43 @@ fn generate_thumbnail_jpeg(file_path: &Path) -> Result<Vec<u8>, image::ImageErro
     image_checkpoint()?;
     let thumb = img.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE);
     image_checkpoint()?;
+    let dimensions = (thumb.width(), thumb.height());
     image_resource_policy::validate_output_dimensions(
-        thumb.width(),
-        thumb.height(),
+        dimensions.0,
+        dimensions.1,
         &image_resource_policy::PolicyLimits::for_operation(OperationClass::Thumbnail),
     )
     .map_err(|error| reduced_jpeg_policy_error(OperationClass::Thumbnail, error))?;
 
     let mut buffer = std::io::Cursor::new(Vec::new());
     if crate::raw_preview::is_bounded_raw(file_path) {
-        encode_generated_jpeg(&thumb, &mut buffer, icc_profile)?;
+        encode_generated_jpeg(thumb, &mut buffer, icc_profile)?;
     } else {
         thumb.write_to(&mut buffer, image::ImageFormat::Jpeg)?;
     }
-    Ok(buffer.into_inner())
+    Ok((buffer.into_inner(), dimensions))
+}
+
+#[derive(Debug)]
+struct GeneratedThumbnailJpeg {
+    bytes: Vec<u8>,
+    dimensions: Option<(u32, u32)>,
+    backend: ThumbnailGenerationBackend,
 }
 
 fn generate_best_thumbnail_jpeg(
     file_path: &Path,
-) -> Result<(Vec<u8>, ThumbnailGenerationBackend), image::ImageError> {
+) -> Result<GeneratedThumbnailJpeg, image::ImageError> {
     image_checkpoint()?;
     if native_codecs::should_prefer_native_thumbnail(file_path) {
         match native_codecs::generate_thumbnail_jpeg(file_path, THUMBNAIL_SIZE) {
-            Ok(bytes) => return Ok((bytes, ThumbnailGenerationBackend::Native)),
+            Ok(bytes) => {
+                return Ok(GeneratedThumbnailJpeg {
+                    bytes,
+                    dimensions: None,
+                    backend: ThumbnailGenerationBackend::Native,
+                })
+            }
             Err(native_codecs::NativeError::Policy(error)) => {
                 return Err(image::ImageError::IoError(std::io::Error::other(error)))
             }
@@ -1108,7 +1122,11 @@ fn generate_best_thumbnail_jpeg(
         }
     }
 
-    generate_thumbnail_jpeg(file_path).map(|bytes| (bytes, ThumbnailGenerationBackend::Rust))
+    generate_thumbnail_jpeg(file_path).map(|(bytes, dimensions)| GeneratedThumbnailJpeg {
+        bytes,
+        dimensions: Some(dimensions),
+        backend: ThumbnailGenerationBackend::Rust,
+    })
 }
 
 fn get_cached_jpeg_tile_source(
@@ -1557,7 +1575,7 @@ fn load_embedded_raw_image(
 }
 
 fn encode_generated_jpeg(
-    image: &DynamicImage,
+    image: DynamicImage,
     output: &mut std::io::Cursor<Vec<u8>>,
     profile: Option<Vec<u8>>,
 ) -> Result<(), image::ImageError> {
@@ -1566,9 +1584,9 @@ fn encode_generated_jpeg(
         encoder.set_icc_profile(profile).map_err(image::ImageError::Unsupported)?;
     }
     if let DynamicImage::ImageLuma8(gray) = image {
-        encoder.encode_image(gray)
+        encoder.encode_image(&gray)
     } else {
-        encoder.encode_image(&image.to_rgb8())
+        encoder.encode_image(&image.into_rgb8())
     }
 }
 
@@ -1765,7 +1783,7 @@ fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, Stri
     .to_image();
     let mut oriented_tile = image::DynamicImage::ImageRgb8(exact_tile);
     oriented_tile.apply_orientation(orientation);
-    let oriented_tile = oriented_tile.to_rgb8();
+    let oriented_tile = oriented_tile.into_rgb8();
 
     crate::media_executor::checkpoint()?;
     libjpeg_turbo_rs::compress(
@@ -2084,9 +2102,30 @@ fn store_generated_asset(
     write_cache_file(generation, &asset_path, bytes).map_err(|error| {
         format!("Failed to write generated cache file '{}': {}", asset_path.display(), error)
     })?;
-    record_cache_write(root, bytes.len() as u64, cleanup_cache_best_effort);
+    let size_bytes = bytes.len() as u64;
+    record_cache_write(root, size_bytes, cleanup_cache_best_effort);
 
-    Ok(build_generated_image_asset(&asset_path, cache_hash, format, dimensions))
+    let resolved_dimensions =
+        dimensions.or_else(|| generated_asset_dimensions_from_bytes(bytes, format));
+    Ok(build_generated_image_asset_with_size(
+        &asset_path,
+        cache_hash,
+        format,
+        resolved_dimensions,
+        Some(size_bytes),
+    ))
+}
+
+fn generated_asset_dimensions_from_bytes(
+    bytes: &[u8],
+    format: GeneratedImageFormat,
+) -> Option<(u32, u32)> {
+    let image_format = match format {
+        GeneratedImageFormat::Svg => return Some((THUMBNAIL_SIZE, THUMBNAIL_SIZE)),
+        GeneratedImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        GeneratedImageFormat::Png => image::ImageFormat::Png,
+    };
+    ImageReader::with_format(std::io::Cursor::new(bytes), image_format).into_dimensions().ok()
 }
 
 fn build_generated_image_asset(
@@ -2291,6 +2330,7 @@ fn write_cache_file(
         cache_file.file_name().and_then(|value| value.to_str()).unwrap_or("generated-image"),
         tmp_suffix
     ));
+    let mut renamed = false;
     let result = (|| {
         fs::write(&tmp_path, bytes)?;
         generation.validate_source().map_err(std::io::Error::other)?;
@@ -2301,9 +2341,13 @@ fn write_cache_file(
         if cache_file.is_file() {
             return Ok(());
         }
-        fs::rename(&tmp_path, cache_file)
+        fs::rename(&tmp_path, cache_file)?;
+        renamed = true;
+        Ok(())
     })();
-    let _ = fs::remove_file(&tmp_path);
+    if !renamed {
+        let _ = fs::remove_file(&tmp_path);
+    }
     result
 }
 
@@ -2462,26 +2506,17 @@ fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
             Ok(metadata) => metadata,
             Err(_) => return None,
         };
-        if entry_metadata.file_type().is_symlink() || !entry_metadata.file_type().is_file() {
+        if entry_metadata.file_type().is_symlink()
+            || !entry_metadata.file_type().is_file()
+            || is_windows_reparse_point(&entry_metadata)
+        {
             continue;
         }
 
-        let canonical = match fs::canonicalize(&entry_path) {
-            Ok(p) => p,
-            Err(_) => return None,
-        };
-        if !canonical.starts_with(&root) {
-            continue;
-        }
-
-        let metadata = match fs::metadata(&canonical) {
-            Ok(m) => m,
-            Err(_) => return None,
-        };
-        let size = metadata.len();
+        let size = entry_metadata.len();
         total_bytes = total_bytes.saturating_add(size);
-        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-        entries.push((canonical, modified, size));
+        let modified = entry_metadata.modified().unwrap_or(UNIX_EPOCH);
+        entries.push((entry_path, modified, size));
     }
 
     if entries.len() <= MAX_CACHE_ENTRIES && total_bytes <= MAX_CACHE_BYTES {
@@ -2509,6 +2544,22 @@ fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
     }
     generation.checkpoint().ok()?;
     Some((remaining_entries, total_bytes))
+}
+
+fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 fn is_redirected_cache_root(cache_root: &Path) -> bool {
@@ -2603,7 +2654,7 @@ mod tests {
                 image::Rgb([80, 120, 160]),
             ));
             let mut output = std::io::Cursor::new(Vec::new());
-            encode_generated_jpeg(&image, &mut output, Some(profile.clone())).unwrap();
+            encode_generated_jpeg(image, &mut output, Some(profile.clone())).unwrap();
             fs::write(&jpeg, output.into_inner()).unwrap();
             write_orientation(&jpeg, embedded_orientation);
             let mut bytes =
@@ -2699,7 +2750,7 @@ mod tests {
                 image::Rgb([80, 120, 160]),
             ));
             let mut output = std::io::Cursor::new(Vec::new());
-            encode_generated_jpeg(&image, &mut output, profile.clone()).unwrap();
+            encode_generated_jpeg(image, &mut output, profile.clone()).unwrap();
             fs::write(&jpeg, output.into_inner()).unwrap();
             write_orientation(&jpeg, 6);
             fs::write(&source, crate::raw_preview::tests::container(&fs::read(&jpeg).unwrap()))

@@ -23,7 +23,7 @@ struct AliasShardFilter {
 }
 #[cfg(windows)]
 impl AliasShardFilter {
-    fn from_metadata(metadata: HashMap<String, ImageCuration>) -> Self {
+    fn from_metadata(metadata: &HashMap<String, ImageCuration>) -> Self {
         let mut filter =
             Self { bits: vec![0; ALIAS_FILTER_WORDS], populated: !metadata.is_empty() };
         for entry in metadata.values() {
@@ -70,7 +70,7 @@ fn refresh_alias_shard(config_dir: &Path, index: &mut AliasShardIndex, id: u8) {
         eprintln!("{error}. Skipping unavailable curation alias shard.");
         HashMap::new()
     });
-    index.filters[id as usize] = AliasShardFilter::from_metadata(metadata);
+    index.filters[id as usize] = AliasShardFilter::from_metadata(&metadata);
     index.stamps[id as usize] = shard_stamp(&path);
 }
 #[cfg(windows)]
@@ -113,13 +113,17 @@ fn alias_candidate_shards(config_dir: &Path, paths: &[String]) -> HashSet<u8> {
     shards
 }
 #[cfg(windows)]
-fn refresh_written_alias_shards(config_dir: &Path, updates: &[ImageCurationUpdate]) {
+fn update_alias_shard_from_metadata(
+    config_dir: &Path,
+    id: u8,
+    metadata: &HashMap<String, ImageCuration>,
+) {
     let key = crate::authority::path_key(config_dir);
     let mut indexes = ALIAS_SHARD_INDEXES.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((_, index)) = indexes.iter_mut().find(|(stored, _)| stored == &key) {
-        for id in updates.iter().map(|update| shard_id(&update.file_path)).collect::<HashSet<_>>() {
-            refresh_alias_shard(config_dir, index, id);
-        }
+        let path = shard_path(config_dir, id);
+        index.filters[id as usize] = AliasShardFilter::from_metadata(metadata);
+        index.stamps[id as usize] = shard_stamp(&path);
     }
 }
 
@@ -156,6 +160,8 @@ pub(crate) struct ImageCurationUpdate {
 struct CurationJournal {
     updated_at: u64,
     updates: Vec<ImageCurationUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prune_alias_keys: Vec<String>,
 }
 
 fn store_directory(config_dir: &Path) -> PathBuf {
@@ -273,12 +279,9 @@ fn parse_backup_sort_key(path: &Path) -> (u128, u64, std::time::SystemTime) {
         return (0, 0, mtime);
     };
 
-    let Some((timestamp_str, attempt_str)) = version.rsplit_once('-') else {
-        return (0, 0, mtime);
-    };
-
-    let timestamp = timestamp_str.parse::<u128>().unwrap_or(0);
-    let attempt = attempt_str.parse::<u64>().unwrap_or(0);
+    let mut parts = version.split('-');
+    let timestamp = parts.next().and_then(|value| value.parse::<u128>().ok()).unwrap_or(0);
+    let attempt = parts.next_back().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
 
     (timestamp, attempt, mtime)
 }
@@ -393,11 +396,11 @@ fn staged_backup_destination(store_dir: &Path, path: &Path) -> Option<PathBuf> {
         .into_iter()
         .find_map(|marker| file_name.split_once(marker))?;
     let version = backup_suffix.strip_suffix(".json")?;
-    let (timestamp, attempt) = version.rsplit_once('-')?;
-    if timestamp.is_empty()
-        || attempt.is_empty()
-        || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
-        || !attempt.bytes().all(|byte| byte.is_ascii_digit())
+    let parts: Vec<&str> = version.split('-').collect();
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
     {
         return None;
     }
@@ -598,10 +601,24 @@ fn apply_updates(config_dir: &Path, journal: &CurationJournal) -> Result<(), Str
     for update in &journal.updates {
         grouped.entry(shard_id(&update.file_path)).or_default().push(update);
     }
+    #[cfg(windows)]
+    let (exact_update_paths, prune_alias_keys) = {
+        let exact: HashSet<&str> =
+            journal.updates.iter().map(|update| update.file_path.as_str()).collect();
+        let prune: HashSet<&str> = journal.prune_alias_keys.iter().map(String::as_str).collect();
+        (exact, prune)
+    };
 
     for (id, updates) in grouped {
         let path = shard_path(config_dir, id);
         let mut shard = read_shard_metadata_file(&path)?;
+        #[cfg(windows)]
+        if !prune_alias_keys.is_empty() {
+            shard.retain(|key, _| {
+                exact_update_paths.contains(key.as_str())
+                    || !prune_alias_keys.contains(normalize_lookup_path(key).as_str())
+            });
+        }
         for update in updates {
             apply_update(&mut shard, update, journal.updated_at);
         }
@@ -615,6 +632,8 @@ fn apply_updates(config_dir: &Path, journal: &CurationJournal) -> Result<(), Str
         } else {
             write_metadata_file(&path, &shard)?;
         }
+        #[cfg(windows)]
+        update_alias_shard_from_metadata(config_dir, id, &shard);
     }
     Ok(())
 }
@@ -742,12 +761,16 @@ fn resolve_windows_curation_aliases(
 fn remove_historical_alias_updates(
     config_dir: &Path,
     updates: Vec<ImageCurationUpdate>,
-) -> Vec<ImageCurationUpdate> {
+) -> (Vec<ImageCurationUpdate>, Vec<String>) {
     let paths: Vec<_> = updates.iter().map(|update| update.file_path.clone()).collect();
     let exact: HashSet<_> = paths.iter().collect();
     let targets = unique_alias_targets(&paths);
+    let target_shards: HashSet<u8> = paths.iter().map(|path| shard_id(path)).collect();
     let mut clears = Vec::new();
     for id in alias_candidate_shards(config_dir, &paths) {
+        if target_shards.contains(&id) {
+            continue;
+        }
         if let Ok(metadata) = read_shard_metadata_file(&shard_path(config_dir, id)) {
             for entry in metadata.into_values() {
                 if !exact.contains(&entry.path)
@@ -762,8 +785,10 @@ fn remove_historical_alias_updates(
             }
         }
     }
+    let prune_alias_keys =
+        targets.into_iter().filter_map(|(normalized, target)| target.map(|_| normalized)).collect();
     clears.extend(updates);
-    clears
+    (clears, prune_alias_keys)
 }
 
 fn normalize_lookup_path(path: &str) -> String {
@@ -819,15 +844,15 @@ pub(crate) fn write_curation_updates(
     let _store_lock = acquire_store_lock(config_dir)?;
     prepare_store(config_dir)?;
     #[cfg(windows)]
-    let updates = remove_historical_alias_updates(config_dir, updates);
-    let journal = CurationJournal { updated_at, updates };
+    let (updates, prune_alias_keys) = remove_historical_alias_updates(config_dir, updates);
+    #[cfg(not(windows))]
+    let prune_alias_keys = Vec::new();
+    let journal = CurationJournal { updated_at, updates, prune_alias_keys };
     let journal_content = serde_json::to_string(&journal)
         .map_err(|error| format!("Failed to serialize curation journal: {error}"))?;
     let path = journal_path(config_dir);
     write_text_file_atomically(&path, &journal_content, "curation journal")?;
     apply_updates(config_dir, &journal)?;
-    #[cfg(windows)]
-    refresh_written_alias_shards(config_dir, &journal.updates);
     fs::remove_file(&path).map_err(|error| format!("Failed to clear curation journal: {error}"))
 }
 
@@ -883,6 +908,68 @@ mod tests {
         write_curation_updates(dir.path(), vec![update(canonical, false, 0)], 30).unwrap();
         assert!(read_curation_metadata_for_paths(dir.path(), &requested).unwrap().is_empty());
         assert!(read_curation_metadata(dir.path()).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_and_clear_prune_both_same_shard_and_cross_shard_historical_aliases() {
+        let dir = tempdir().unwrap();
+        let canonical = r"C:\Photos\Alphabet\Portrait.png";
+        let canonical_shard = shard_id(canonical);
+        let canonical_norm = normalize_lookup_path(canonical);
+        let letter_positions: Vec<usize> = canonical
+            .char_indices()
+            .filter_map(|(idx, ch)| ch.is_ascii_alphabetic().then_some(idx))
+            .collect();
+        let mut same_shard_alias = None;
+        let mut cross_shard_alias = None;
+        for mask in 1_u32..(1_u32 << letter_positions.len().min(16)) {
+            let mut bytes = canonical.as_bytes().to_vec();
+            for (bit, &pos) in letter_positions.iter().take(16).enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    bytes[pos] = if bytes[pos].is_ascii_lowercase() {
+                        bytes[pos].to_ascii_uppercase()
+                    } else {
+                        bytes[pos].to_ascii_lowercase()
+                    };
+                }
+            }
+            let candidate = String::from_utf8(bytes).unwrap();
+            assert_eq!(normalize_lookup_path(&candidate), canonical_norm);
+            if candidate == canonical {
+                continue;
+            }
+            if shard_id(&candidate) == canonical_shard && same_shard_alias.is_none() {
+                same_shard_alias = Some(candidate);
+            } else if shard_id(&candidate) != canonical_shard && cross_shard_alias.is_none() {
+                cross_shard_alias = Some(candidate);
+            }
+            if same_shard_alias.is_some() && cross_shard_alias.is_some() {
+                break;
+            }
+        }
+        let same_shard_alias = same_shard_alias.expect("same-shard alias variant");
+        let cross_shard_alias = cross_shard_alias.expect("cross-shard alias variant");
+
+        seed_historical_records(
+            dir.path(),
+            &[(&same_shard_alias, 3, 10), (&cross_shard_alias, 5, 15)],
+        );
+
+        let requested = vec![canonical.to_owned()];
+        write_curation_updates(dir.path(), vec![update(canonical, false, 2)], 20).unwrap();
+        let all = read_curation_metadata(dir.path()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[canonical].rating, 2);
+        assert!(!all.contains_key(&same_shard_alias));
+        assert!(!all.contains_key(&cross_shard_alias));
+        let scoped = read_curation_metadata_for_paths(dir.path(), &requested).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[canonical].rating, 2);
+
+        write_curation_updates(dir.path(), vec![update(canonical, false, 0)], 30).unwrap();
+        assert!(read_curation_metadata(dir.path()).unwrap().is_empty());
+        assert!(read_curation_metadata_for_paths(dir.path(), &requested).unwrap().is_empty());
     }
 
     #[cfg(windows)]
@@ -971,7 +1058,7 @@ mod tests {
         let updates = (0..100)
             .map(|index| update(&format!("C:/images/{index}.jpg"), true, index % 6))
             .collect();
-        let journal = CurationJournal { updated_at: 88, updates };
+        let journal = CurationJournal { updated_at: 88, updates, prune_alias_keys: Vec::new() };
         let content = serde_json::to_string(&journal).unwrap();
         write_curation_updates(dir.path(), journal.updates.iter().take(50).cloned().collect(), 77)
             .unwrap();
@@ -1002,8 +1089,11 @@ mod tests {
         )
         .unwrap();
         fs::rename(shard_path(dir.path(), shard), &backup_path).unwrap();
-        let journal =
-            CurationJournal { updated_at: 2, updates: vec![update(updated_path, true, 5)] };
+        let journal = CurationJournal {
+            updated_at: 2,
+            updates: vec![update(updated_path, true, 5)],
+            prune_alias_keys: Vec::new(),
+        };
         fs::write(journal_path(dir.path()), serde_json::to_string(&journal).unwrap()).unwrap();
 
         let metadata = read_curation_metadata(dir.path()).unwrap();

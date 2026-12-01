@@ -1,4 +1,5 @@
 import {
+  isPerformanceTelemetryEnabled,
   setImageWorkActiveBackgroundTelemetry,
   setImageWorkActiveCountTelemetry,
   setImageWorkActiveInteractiveTelemetry,
@@ -85,6 +86,7 @@ type SchedulerOptions = {
   maxVisibleConcurrent?: number;
   maxBackgroundConcurrent?: number;
   onSnapshot?: (snapshot: ImageWorkSnapshot) => void;
+  shouldNotifySnapshot?: () => boolean;
 };
 
 function createAbortError(message = 'Image work canceled'): Error {
@@ -186,8 +188,11 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
   }
 
   function notify(): void {
-    const snapshot = getSnapshot();
-    options.onSnapshot?.(snapshot);
+    const shouldCallOnSnapshot =
+      Boolean(options.onSnapshot) && (options.shouldNotifySnapshot?.() ?? true);
+    if (shouldCallOnSnapshot) {
+      options.onSnapshot?.(getSnapshot());
+    }
     for (const listener of listeners) {
       listener();
     }
@@ -538,6 +543,7 @@ const imageWorkTelemetryScheduler = createImageWorkScheduler({
   maxForegroundConcurrent: 2,
   maxVisibleConcurrent: 3,
   maxBackgroundConcurrent: 1,
+  shouldNotifySnapshot: isPerformanceTelemetryEnabled,
   onSnapshot: (snapshot) => {
     const interactiveCount =
       snapshot.activeByPriority[IMAGE_WORK_PRIORITY.currentPreview] +

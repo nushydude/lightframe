@@ -1,5 +1,9 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static UNIQUE_SIBLING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -42,19 +46,21 @@ pub(crate) fn build_unique_sibling_path(
         .and_then(|value| value.to_str())
         .ok_or_else(|| "Source file name is invalid".to_string())?;
     let extension = source_path.extension().and_then(|value| value.to_str()).unwrap_or("img");
+    let pid = std::process::id();
     let unique_suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
 
-    let mut attempt = 0_u32;
     loop {
-        let candidate = parent_dir
-            .join(format!("{}.{}-{}-{}.{}", stem, label, unique_suffix, attempt, extension));
+        let counter = UNIQUE_SIBLING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(
+            "{}.{}-{}-{}-{}.{}",
+            stem, label, unique_suffix, pid, counter, extension
+        ));
         if !candidate.exists() {
             return Ok(candidate);
         }
-        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -68,9 +74,27 @@ pub(crate) fn write_text_file_atomically(
     fs::create_dir_all(parent_dir)
         .map_err(|error| format!("Failed to create {} directory: {}", label, error))?;
 
-    let temp_path = build_unique_sibling_path(path, &format!("lightframe-{}", label))?;
-    fs::write(&temp_path, content)
-        .map_err(|error| format!("Failed to write temporary {} file: {}", label, error))?;
+    let temp_label = format!("lightframe-{}", label);
+    let (temp_path, mut temp_file) = loop {
+        let candidate = build_unique_sibling_path(path, &temp_label)?;
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("Failed to create temporary {} file: {}", label, error));
+            }
+        }
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        temp_file.write_all(content.as_bytes())?;
+        temp_file.sync_all()
+    })();
+    drop(temp_file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("Failed to write temporary {} file: {}", label, error));
+    }
 
     if path.exists() {
         replace_file_safely_with_label(&temp_path, path, label)

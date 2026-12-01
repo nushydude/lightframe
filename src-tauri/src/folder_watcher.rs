@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const FOLDER_WATCHER_EVENT: &str = "folder-watcher-changed";
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_BURST_DRAIN_DURATION: Duration = Duration::from_secs(2);
 const RAW_EVENT_FULL_REFRESH_THRESHOLD: usize = 128;
 const CHANGE_FULL_REFRESH_THRESHOLD: usize = 64;
 
@@ -234,26 +235,69 @@ fn run_watcher_loop(
 ) {
     while !shutdown.load(Ordering::Acquire) {
         let mut results = Vec::new();
+        let mut disconnected = false;
         match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
             Ok(WatcherMessage::Event(result)) => results.push(result),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        while results.len() < RAW_EVENT_FULL_REFRESH_THRESHOLD && !shutdown.load(Ordering::Acquire)
+        let mut burst_overflow = overflow.load(Ordering::Acquire);
+        while !burst_overflow
+            && results.len() < RAW_EVENT_FULL_REFRESH_THRESHOLD
+            && !shutdown.load(Ordering::Acquire)
         {
             match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
-                Ok(WatcherMessage::Event(result)) => results.push(result),
-                Err(_) => break,
+                Ok(WatcherMessage::Event(result)) => {
+                    results.push(result);
+                    if overflow.load(Ordering::Acquire) {
+                        burst_overflow = true;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+            }
+        }
+        if !disconnected
+            && !shutdown.load(Ordering::Acquire)
+            && (burst_overflow || results.len() >= RAW_EVENT_FULL_REFRESH_THRESHOLD)
+        {
+            results.clear();
+            burst_overflow = true;
+            let drain_deadline = Instant::now() + MAX_BURST_DRAIN_DURATION;
+            while !shutdown.load(Ordering::Acquire) {
+                let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                match receiver.recv_timeout(DEBOUNCE_INTERVAL.min(remaining)) {
+                    Ok(WatcherMessage::Event(_)) => {}
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let force_refresh = overflow.swap(false, Ordering::AcqRel);
+        let force_refresh = overflow.swap(false, Ordering::AcqRel) || burst_overflow;
         if results.is_empty() && !force_refresh {
+            if disconnected {
+                break;
+            }
             continue;
         }
         publish(results, force_refresh);
+        if disconnected {
+            break;
+        }
     }
 }
 fn publish_watcher_batch(

@@ -18,6 +18,7 @@ fn operation(
     session: &str,
     images: Vec<String>,
     write: bool,
+    sidecars: bool,
 ) -> Result<Operation, String> {
     let operation = Operation {
         authority: state.clone(),
@@ -25,6 +26,7 @@ fn operation(
         session_id: session.into(),
         image_ids: images,
         write,
+        sidecars,
         destination: None,
         editor: None,
     };
@@ -179,21 +181,26 @@ pub async fn refresh_folder_session(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub fn close_folder_session(
+pub async fn close_folder_session(
     window: WebviewWindow,
     state: State<'_, Authority>,
     session_id: String,
     discard_only: Option<bool>,
 ) -> Result<(), String> {
-    let result = if discard_only.unwrap_or(false) {
-        state.discard(window.label(), &session_id)
-    } else {
-        state.close(window.label(), &session_id)
-    };
-    if result.is_ok() {
-        crate::folder_watcher::unwatch_folder_session(&session_id);
-    }
-    result
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = if discard_only.unwrap_or(false) {
+            state.discard(window.label(), &session_id)
+        } else {
+            state.close(window.label(), &session_id)
+        };
+        if result.is_ok() {
+            crate::folder_watcher::unwatch_folder_session(&session_id);
+        }
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn take_startup_session(
@@ -303,7 +310,7 @@ pub async fn grant_external_editor(
 }
 
 macro_rules! media_read {
-    ($name:ident, $result:ty) => {
+    ($name:ident, $result:ty, $sidecars:expr) => {
         #[tauri::command]
         pub async fn $name(
             window: WebviewWindow,
@@ -313,16 +320,16 @@ macro_rules! media_read {
             session_id: String,
             image_id: String,
         ) -> Result<$result, String> {
-            let op = operation(&state, &window, &session_id, vec![image_id], false)?;
+            let op = operation(&state, &window, &session_id, vec![image_id], false, $sidecars)?;
             let path = source(&op)?;
             super::scope(op, legacy::$name(executor, request, path)).await
         }
     };
 }
-media_read!(get_image_metadata, legacy::ImageMetadata);
-media_read!(get_image_caption, Option<legacy::ImageCaption>);
-media_read!(get_embedded_comfy_metadata, legacy::EmbeddedComfyMetadata);
-media_read!(get_exif_metadata, legacy::ExifData);
+media_read!(get_image_metadata, legacy::ImageMetadata, true);
+media_read!(get_image_caption, Option<legacy::ImageCaption>, true);
+media_read!(get_embedded_comfy_metadata, legacy::EmbeddedComfyMetadata, false);
+media_read!(get_exif_metadata, legacy::ExifData, true);
 
 #[tauri::command]
 pub async fn get_preview_image(
@@ -336,7 +343,7 @@ pub async fn get_preview_image(
     max_dimension: u32,
     invalidation_bust: Option<u64>,
 ) -> Result<GeneratedImageAsset, String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], false)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
     let path = source(&op)?;
     super::scope(
         op,
@@ -360,7 +367,7 @@ pub async fn get_image_tile(
     tile_x: u32,
     tile_y: u32,
 ) -> Result<GeneratedImageAsset, String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], false)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
     let path = source(&op)?;
     super::scope(
         op,
@@ -388,7 +395,7 @@ pub async fn get_thumbnail(
     session_id: String,
     image_id: String,
 ) -> Result<GeneratedImageAsset, String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], false)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
     let path = source(&op)?;
     let admission = op.clone();
     let (size, modified) =
@@ -407,7 +414,7 @@ pub async fn copy_image_to_clipboard(
     session_id: String,
     image_id: String,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     super::scope(op, legacy::copy_image_to_clipboard(executor, request, path)).await
 }
@@ -421,7 +428,7 @@ pub async fn save_rotated_image(
     image_id: String,
     rotation_degrees: i32,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     super::scope(op, legacy::save_rotated_image(executor, request, path, rotation_degrees)).await
 }
@@ -436,7 +443,7 @@ pub async fn overwrite_with_crop(
     crop_rect: legacy::CropRect,
     rotation_degrees: Option<i32>,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     super::scope(
         op,
@@ -457,18 +464,22 @@ pub async fn save_cropped_copy(
     crop_rect: legacy::CropRect,
     rotation_degrees: Option<i32>,
 ) -> Result<(), String> {
-    let mut op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let mut op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     let output = state
         .destination(window.label(), &destination_grant_id, Some(&file_name), true)?
         .to_string_lossy()
         .into_owned();
-    op.destination = Some((destination_grant_id, Some(file_name), true));
-    super::scope(
+    op.destination = Some((destination_grant_id.clone(), Some(file_name), true));
+    let result = super::scope(
         op,
         legacy::save_cropped_copy(executor, request, path, crop_rect, output, rotation_degrees),
     )
-    .await
+    .await;
+    if result.is_ok() {
+        state.consume_output_grant(window.label(), &destination_grant_id);
+    }
+    result
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -486,20 +497,24 @@ pub async fn save_scaled_copy(
     smoothing: f32,
     sharpening: f32,
 ) -> Result<(), String> {
-    let mut op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let mut op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     let output = state
         .destination(window.label(), &destination_grant_id, Some(&file_name), true)?
         .to_string_lossy()
         .into_owned();
-    op.destination = Some((destination_grant_id, Some(file_name), true));
-    super::scope(
+    op.destination = Some((destination_grant_id.clone(), Some(file_name), true));
+    let result = super::scope(
         op,
         legacy::save_scaled_copy(
             executor, request, path, output, width, height, smoothing, sharpening,
         ),
     )
-    .await
+    .await;
+    if result.is_ok() {
+        state.consume_output_grant(window.label(), &destination_grant_id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -509,7 +524,7 @@ pub async fn move_to_trash(
     session_id: String,
     image_id: String,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
         op.run(|| trash::delete(source(&op)?).map_err(|e| e.to_string()))
     })
@@ -525,7 +540,7 @@ pub async fn transfer_images_to_folder(
     destination_grant_id: String,
     mode: legacy::ImageTransferMode,
 ) -> Result<legacy::ImageTransferResult, String> {
-    let mut op = operation(&state, &window, &session_id, image_ids, true)?;
+    let mut op = operation(&state, &window, &session_id, image_ids, true, true)?;
     op.destination = Some((destination_grant_id.clone(), None, true));
     tauri::async_runtime::spawn_blocking(move || {
         op.run(|| {
@@ -557,7 +572,7 @@ pub async fn open_in_external_application(
     image_id: String,
     external_editor_grant_id: String,
 ) -> Result<(), String> {
-    let mut op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let mut op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     op.editor = Some(external_editor_grant_id.clone());
     tauri::async_runtime::spawn_blocking(move || {
         op.run(|| {
@@ -582,7 +597,7 @@ pub async fn reveal_image(
     image_id: String,
 ) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
         op.run(|| app.opener().reveal_item_in_dir(source(&op)?).map_err(|e| e.to_string()))
     })
@@ -590,25 +605,28 @@ pub async fn reveal_image(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub fn watch_folder(
+pub async fn watch_folder(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Authority>,
     session_id: String,
     watch_id: String,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, Vec::new(), true)?;
-    crate::folder_watcher::watch_folder(
-        app,
-        state.root(window.label(), &session_id)?.to_string_lossy().into_owned(),
-        watch_id,
-        op,
-    )
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = operation(&state, &window, &session_id, Vec::new(), true, false)?;
+        let root = state.root(window.label(), &session_id)?.to_string_lossy().into_owned();
+        crate::folder_watcher::watch_folder(app, root, watch_id, op)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub fn unwatch_folder(window: WebviewWindow, watch_id: Option<String>) -> Result<(), String> {
+pub async fn unwatch_folder(window: WebviewWindow, watch_id: Option<String>) -> Result<(), String> {
     main_only(window.label())?;
-    crate::folder_watcher::unwatch_folder(watch_id)
+    tauri::async_runtime::spawn_blocking(move || crate::folder_watcher::unwatch_folder(watch_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn read_curation_metadata_for_paths(
@@ -618,7 +636,7 @@ pub async fn read_curation_metadata_for_paths(
     session_id: String,
     image_ids: Vec<String>,
 ) -> Result<HashMap<String, crate::curation::ImageCuration>, String> {
-    let op = operation(&state, &window, &session_id, image_ids, false)?;
+    let op = operation(&state, &window, &session_id, image_ids, false, false)?;
     tauri::async_runtime::spawn_blocking(move || {
         op.run_curation_read(|paths| {
             let config_dir = legacy::curation_config_dir(&app)?;
@@ -638,7 +656,7 @@ pub async fn write_image_curation(
     favorite: bool,
     rating: i32,
 ) -> Result<(), String> {
-    let op = operation(&state, &window, &session_id, vec![image_id], true)?;
+    let op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
     super::scope(op, legacy::write_image_curation(app, path, favorite, rating)).await
 }
@@ -663,6 +681,7 @@ pub async fn write_image_curation_batch(
         &session_id,
         updates.iter().map(|u| u.image_id.clone()).collect(),
         true,
+        false,
     )?;
     let paths = op.paths()?;
     let updates = updates

@@ -21,7 +21,6 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
       currentImagePath: state.currentImagePath,
       viewMode: state.viewMode,
       isCropMode: state.isCropMode,
-      cropRect: state.cropRect,
       setFullscreen: state.setFullscreen,
       setShowSettings: state.setShowSettings,
       zoomIn: state.zoomIn,
@@ -46,7 +45,6 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
     currentImagePath,
     viewMode,
     isCropMode,
-    cropRect,
     setFullscreen,
     setShowSettings,
     zoomIn,
@@ -100,7 +98,7 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
 
       const cropResult = dispatchCropShortcut(e, {
         isCropMode,
-        cropRect,
+        cropRect: useViewerStore.getState().cropRect,
         updateCropRect,
         applyCropPreview,
         exitCropMode,
@@ -140,7 +138,6 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
       currentImagePath,
       viewMode,
       isCropMode,
-      cropRect,
       loopSlideshow,
       setFullscreen,
       setShowSettings,

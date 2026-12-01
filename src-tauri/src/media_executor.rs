@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -133,6 +133,7 @@ struct State {
     waits: VecDeque<u64>,
     durations: VecDeque<u64>,
     early_cancels: VecDeque<String>,
+    early_cancel_set: HashSet<String>,
 }
 struct Shared {
     state: Mutex<State>,
@@ -176,6 +177,7 @@ impl MediaExecutor {
                 waits: VecDeque::new(),
                 durations: VecDeque::new(),
                 early_cancels: VecDeque::new(),
+                early_cancel_set: HashSet::new(),
             }),
             wake: Condvar::new(),
         });
@@ -234,8 +236,11 @@ impl MediaExecutor {
         if state.shutdown {
             return Err("Media executor stopped".into());
         }
-        if let Some(index) = state.early_cancels.iter().position(|id| *id == request.request_id) {
-            state.early_cancels.remove(index);
+        if state.early_cancel_set.remove(&request.request_id) {
+            if let Some(index) = state.early_cancels.iter().position(|id| *id == request.request_id)
+            {
+                state.early_cancels.remove(index);
+            }
             return Err(CANCELED.into());
         }
         if state.jobs.iter().any(|job| job.consumers.contains_key(&request.request_id)) {
@@ -314,17 +319,23 @@ impl MediaExecutor {
             }),
         )?;
         let result = receiver.await.map_err(|_| "Media worker disconnected".to_string())??;
-        result.downcast_ref::<T>().cloned().ok_or_else(|| "Media result type mismatch".into())
+        let typed =
+            Arc::downcast::<T>(result).map_err(|_| "Media result type mismatch".to_string())?;
+        Ok(Arc::try_unwrap(typed).unwrap_or_else(|arc| (*arc).clone()))
     }
     pub fn cancel(&self, request_id: &str) -> bool {
         let mut state = self.shared.state.lock().unwrap();
         let Some(index) = state.jobs.iter().position(|job| job.consumers.contains_key(request_id))
         else {
-            if request_id.len() <= 128 {
+            if request_id.len() <= 128 && !state.early_cancel_set.contains(request_id) {
                 if state.early_cancels.len() == MAX_CONSUMERS {
-                    state.early_cancels.pop_front();
+                    if let Some(evicted) = state.early_cancels.pop_front() {
+                        state.early_cancel_set.remove(&evicted);
+                    }
                 }
-                state.early_cancels.push_back(request_id.to_owned());
+                let owned = request_id.to_owned();
+                state.early_cancel_set.insert(owned.clone());
+                state.early_cancels.push_back(owned);
             }
             return false;
         };
@@ -416,8 +427,16 @@ fn worker(shared: Arc<Shared>) {
             let index = state.jobs.iter().position(|job| job.id == id).unwrap();
             state.jobs.remove(index).consumers
         };
-        for (_, consumer) in consumers {
-            let _ = consumer.sender.send(result.clone());
+        let mut consumers = consumers.into_values();
+        if let Some(first) = consumers.next() {
+            if consumers.len() == 0 {
+                let _ = first.sender.send(result);
+            } else {
+                let _ = first.sender.send(result.clone());
+                for consumer in consumers {
+                    let _ = consumer.sender.send(result.clone());
+                }
+            }
         }
         shared.wake.notify_all();
     }

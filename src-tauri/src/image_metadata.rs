@@ -568,6 +568,9 @@ fn scan_webp_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         if &chunk_header[..4] == b"EXIF" {
             let mut exif = Vec::new();
             append_bounded(&mut source, &mut exif, data_offset, length)?;
+            if exif.starts_with(b"Exif\0\0") {
+                exif.drain(..6);
+            }
             return Ok(Some(exif));
         }
         position = padded_end;
@@ -1481,10 +1484,8 @@ fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
             }
             exif::Tag::ExposureTime => data.exposure_time = Some(value),
             exif::Tag::PhotographicSensitivity | exif::Tag::ISOSpeed => {
-                if let exif::Value::Short(ref values) = field.value {
-                    if let Some(value) = values.first() {
-                        data.iso = Some(*value as u32);
-                    }
+                if let Some(iso) = field.value.get_uint(0) {
+                    data.iso = Some(iso);
                 }
             }
             exif::Tag::FocalLength => data.focal_length = Some(value),
@@ -2330,5 +2331,40 @@ pub(crate) mod tests {
         file.write_all(b"eXIf").unwrap();
         file.set_len(8 + 8 + MAX_EMBEDDED_METADATA_READ_BYTES + 1 + 4).unwrap();
         assert!(read_embedded_exif_metadata(&overbudget).is_err());
+    }
+
+    #[test]
+    fn webp_exif_strips_optional_prefix_and_reads_long_iso_speed() {
+        let dir = tempdir().unwrap();
+        let mut prefixed = b"Exif\0\0".to_vec();
+        prefixed.extend_from_slice(&minimal_tiff());
+        let webp = dir.path().join("prefixed.webp");
+        write_webp_with_far_exif(&webp, &prefixed);
+        assert_eq!(read_embedded_exif_metadata(&webp).unwrap().make.as_deref(), Some("Canon"));
+
+        // Minimal little-endian TIFF with Exif IFD containing Tag::ISOSpeed (0x8833) LONG = 102400.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at offset 8: 1 entry (ExifIFDPointer = 0x8769 -> offset 26)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        // Exif IFD at offset 26: 1 entry (ISOSpeed = 0x8833, LONG = 102400)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8833u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&102_400u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let high_iso = dir.path().join("high-iso.jpg");
+        write_jpeg_with_exif(&high_iso, &tiff);
+        assert_eq!(read_embedded_exif_metadata(&high_iso).unwrap().iso, Some(102_400));
     }
 }
