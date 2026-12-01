@@ -177,7 +177,6 @@ function AppRuntime() {
     isLoaded,
     loadSettings,
     updateSettings,
-    loadCuration,
     toggleFavorite,
     setRating,
     curationByPath,

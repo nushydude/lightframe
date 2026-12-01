@@ -343,4 +343,33 @@ describe('imageWorkScheduler', () => {
     await expect(replacement.promise).resolves.toBe('replacement');
     expect(started).toEqual(['cooperative', 'replacement']);
   });
+
+  it('skips onSnapshot notifications when shouldNotifySnapshot returns false', async () => {
+    let enabled = false;
+    let snapshotCalls = 0;
+    const scheduler = createImageWorkScheduler({
+      maxConcurrent: 1,
+      shouldNotifySnapshot: () => enabled,
+      onSnapshot: () => {
+        snapshotCalls += 1;
+      },
+    });
+
+    await scheduler.schedule({
+      key: 'disabled-work',
+      priority: IMAGE_WORK_PRIORITY.currentPreview,
+      sourcePath: 'C:/images/a.jpg',
+      run: async () => 'ok',
+    }).promise;
+    expect(snapshotCalls).toBe(0);
+
+    enabled = true;
+    await scheduler.schedule({
+      key: 'enabled-work',
+      priority: IMAGE_WORK_PRIORITY.currentPreview,
+      sourcePath: 'C:/images/b.jpg',
+      run: async () => 'ok',
+    }).promise;
+    expect(snapshotCalls).toBeGreaterThan(0);
+  });
 });

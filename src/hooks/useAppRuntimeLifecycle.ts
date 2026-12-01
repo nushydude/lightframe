@@ -35,7 +35,6 @@ export function useAppRuntimeLifecycle({
   isLoaded,
   loadSettings,
   updateSettings,
-  loadCuration,
   toggleFavorite,
   setRating,
   curationByPath,
@@ -67,7 +66,6 @@ export function useAppRuntimeLifecycle({
   isLoaded: boolean;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<unknown>;
-  loadCuration: (paths?: string[]) => Promise<void>;
   toggleFavorite: (path: string) => Promise<unknown>;
   setRating: (path: string, rating: number) => Promise<unknown>;
   curationByPath: Record<string, ImageCuration>;
@@ -129,7 +127,6 @@ export function useAppRuntimeLifecycle({
     resetZoom,
     syncFavoriteFilter,
     loadSettings,
-    loadCuration,
     openImageForStartup,
     setError,
     updateSettings,

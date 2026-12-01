@@ -381,11 +381,12 @@ describe('ViewerChrome', () => {
     vi.spyOn(tauriCommands, 'getExifMetadata').mockResolvedValue({ raw: {} });
 
     const { container } = render(<ViewerChrome {...defaultProps} />);
-    await waitFor(() => expect(tauriCommands.getImageCaption).toHaveBeenCalled());
+    expect(tauriCommands.getImageCaption).not.toHaveBeenCalled();
     expect(container.querySelector('.image-caption-overlay')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText('Toggle image info panel'));
 
+    await waitFor(() => expect(tauriCommands.getImageCaption).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('subject token, portrait, soft light')).toBeInTheDocument();
     expect(screen.getByText('photo.txt')).toBeInTheDocument();
   });

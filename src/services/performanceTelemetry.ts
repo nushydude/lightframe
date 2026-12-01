@@ -591,6 +591,10 @@ export function markPerformanceTelemetryAppStart(): void {
   state.startupPhases = createStartupPhasesState();
 }
 
+export function isPerformanceTelemetryEnabled(): boolean {
+  return state.enabled;
+}
+
 export function setPerformanceTelemetryEnabled(enabled: boolean): void {
   if (state.enabled === enabled) {
     return;

@@ -16,6 +16,7 @@ fn operation(state: &Authority, snapshot: &Snapshot, write: bool) -> Operation {
         session_id: snapshot.session_id.clone(),
         image_ids: vec![snapshot.images[0].image_id.clone()],
         write,
+        sidecars: true,
         destination: None,
         editor: None,
     }
@@ -836,4 +837,41 @@ fn registered_command_surface_has_no_legacy_privileged_path_or_plugin_reveal_byp
     ] {
         assert!(handler.contains(&format!("authority::commands::{command},")), "{command}");
     }
+}
+
+#[test]
+fn output_grants_are_consumed_after_write_and_non_sidecar_ops_skip_sidecar_checks() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+
+    // Consuming one-shot output grants allows > MAX_GRANTS exports in a session.
+    for index in 0..=MAX_GRANTS {
+        let name = format!("export-{index}.json");
+        let grant = state.grant_output("main", &root.path().join(&name)).unwrap();
+        state.write_approved_output("main", &grant.grant_id, &name, b"{}").unwrap();
+        assert!(state.destination("main", &grant.grant_id, Some(&name), false).is_err());
+    }
+
+    // Non-sidecar operations skip sidecar checks, while sidecar operations still enforce them.
+    fs::create_dir(root.path().join("photo.txt")).unwrap();
+    let mut non_sidecar = operation(&state, &snapshot, false);
+    non_sidecar.sidecars = false;
+    assert!(non_sidecar.run(|| Ok(())).is_ok());
+    let sidecar_op = operation(&state, &snapshot, false);
+    assert!(sidecar_op.run(|| Ok(())).unwrap_err().contains("SIDECAR_DENIED"));
+
+    // populate pre-filters unsupported extensions before canonicalization.
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    let _ = state
+        .open_candidates(
+            "main",
+            root.path(),
+            true,
+            Some(vec![root.path().join("ignored.txt"), root.path().join("photo.png")]),
+        )
+        .unwrap();
+    // root canonical + directory canonical + validate_root + 1 supported candidate (not ignored.txt)
+    assert!(CANONICAL_CALLS.with(|calls| calls.get()) <= 4);
 }

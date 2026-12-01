@@ -21,7 +21,6 @@ function startupOptions() {
     isMainWindow: true,
     isProjectorWindow: false,
     loadSettings: mocks.loadSettings,
-    loadCuration: mocks.loadCuration,
     openFolder: mocks.openFolder,
     openImage: mocks.openImage,
     openImageForStartup: mocks.openImageForStartup,
@@ -50,7 +49,6 @@ const mocks = vi.hoisted(() => ({
   listen: vi.fn(),
   show: vi.fn(),
   loadSettings: vi.fn(),
-  loadCuration: vi.fn(),
   openFolder: vi.fn(),
   openImage: vi.fn(),
   openImageForStartup: vi.fn(),
@@ -85,7 +83,6 @@ describe('useAppStartupLifecycle', () => {
     mocks.takeStartupSession.mockResolvedValue(null);
     mocks.listen.mockResolvedValue(vi.fn());
     mocks.loadSettings.mockResolvedValue(undefined);
-    mocks.loadCuration.mockResolvedValue(undefined);
     mocks.openFolder.mockResolvedValue(undefined);
     mocks.openImage.mockResolvedValue(undefined);
     mocks.openImageForStartup.mockResolvedValue(undefined);
@@ -99,7 +96,6 @@ describe('useAppStartupLifecycle', () => {
         isMainWindow: true,
         isProjectorWindow: false,
         loadSettings: mocks.loadSettings,
-        loadCuration: mocks.loadCuration,
         openFolder: mocks.openFolder,
         openImage: mocks.openImage,
         openImageForStartup: mocks.openImageForStartup,
@@ -109,7 +105,6 @@ describe('useAppStartupLifecycle', () => {
 
     await waitFor(() => expect(mocks.loadSettings).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
-    expect(mocks.loadCuration).toHaveBeenCalledTimes(1);
     expect(mocks.takeStartupSession).toHaveBeenCalledTimes(1);
     expect(mocks.getMatches).not.toHaveBeenCalled();
   });
@@ -138,7 +133,6 @@ describe('useAppStartupLifecycle', () => {
         isMainWindow: true,
         isProjectorWindow: false,
         loadSettings: mocks.loadSettings,
-        loadCuration: mocks.loadCuration,
         openFolder: mocks.openFolder,
         openImage: mocks.openImage,
         openImageForStartup: mocks.openImageForStartup,
@@ -175,24 +169,29 @@ describe('useAppStartupLifecycle', () => {
       });
       expect(useViewerStore.getState().sessionId).toBe('newer');
       expect(mocks.setError).not.toHaveBeenCalled();
-      expect(mocks.loadCuration).not.toHaveBeenCalled();
       expect(invoke).not.toHaveBeenCalledWith('close_folder_session', { sessionId: 'newer' });
     }
   );
 
-  it('does not start native startup discovery after settings restoration is disposed', async () => {
-    const pending = deferred<void>();
-    mocks.loadSettings.mockReturnValue(pending.promise);
+  it('starts startup discovery in parallel with settings and discards it if disposed before settings finish', async () => {
+    const pendingSettings = deferred<void>();
+    const pendingStartup = deferred<FolderSessionSnapshot>();
+    mocks.loadSettings.mockReturnValue(pendingSettings.promise);
+    mocks.takeStartupSession.mockReturnValue(pendingStartup.promise);
     const options = startupOptions();
     const { unmount } = renderHook(() => useAppStartupLifecycle(options));
+    expect(mocks.takeStartupSession).toHaveBeenCalledTimes(1);
     unmount();
     await act(async () => {
-      pending.resolve();
+      pendingSettings.resolve();
+      pendingStartup.resolve(nativeSnapshot);
     });
-    expect(mocks.takeStartupSession).not.toHaveBeenCalled();
     expect(mocks.setError).not.toHaveBeenCalled();
-    expect(mocks.loadCuration).not.toHaveBeenCalled();
     expect(useViewerStore.getState().sessionId).toBeNull();
+    expect(invoke).toHaveBeenCalledWith('close_folder_session', {
+      sessionId: nativeSnapshot.sessionId,
+      discardOnly: true,
+    });
   });
 
   it('discards a pending startup snapshot after cleanup without closing a newer session', async () => {

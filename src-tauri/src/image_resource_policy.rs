@@ -297,10 +297,14 @@ impl ImageSource {
     }
 
     pub fn reader(&self) -> Result<BufReader<BoundedSourceReader>, ResourcePolicyError> {
-        validate_input_bytes(
-            self.file.metadata().map_err(|_| ResourcePolicyError::FileMetadataUnavailable)?.len(),
-            &PolicyLimits::for_operation(self.operation),
-        )?;
+        let current =
+            self.file.metadata().map_err(|_| ResourcePolicyError::FileMetadataUnavailable)?;
+        validate_input_bytes(current.len(), &PolicyLimits::for_operation(self.operation))?;
+        if current.len() != self.metadata.len()
+            || current.modified().ok() != self.metadata.modified().ok()
+        {
+            return Err(ResourcePolicyError::SourceUnavailableOrChanged);
+        }
         let mut file =
             self.file.try_clone().map_err(|_| ResourcePolicyError::SourceUnavailableOrChanged)?;
         file.rewind().map_err(|_| ResourcePolicyError::SourceUnavailableOrChanged)?;
@@ -308,6 +312,7 @@ impl ImageSource {
             file,
             operation: self.operation,
             metadata: self.metadata.clone(),
+            bytes_since_check: 0,
         }))
     }
 
@@ -570,13 +575,16 @@ impl ImageSource {
     }
 }
 
+const READER_METADATA_CHECK_INTERVAL_BYTES: u64 = 512 * 1024;
+
 pub struct BoundedSourceReader {
     file: fs::File,
     operation: OperationClass,
     metadata: fs::Metadata,
+    bytes_since_check: u64,
 }
-impl Read for BoundedSourceReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+impl BoundedSourceReader {
+    fn validate_metadata(&self) -> std::io::Result<()> {
         let current = self.file.metadata()?;
         let check =
             validate_input_bytes(current.len(), &PolicyLimits::for_operation(self.operation))
@@ -592,8 +600,18 @@ impl Read for BoundedSourceReader {
         check.map_err(|error| {
             record_rejection(self.operation);
             std::io::Error::other(error)
-        })?;
-        self.file.read(buffer)
+        })
+    }
+}
+impl Read for BoundedSourceReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let bytes_read = self.file.read(buffer)?;
+        self.bytes_since_check = self.bytes_since_check.saturating_add(bytes_read as u64);
+        if bytes_read == 0 || self.bytes_since_check >= READER_METADATA_CHECK_INTERVAL_BYTES {
+            self.validate_metadata()?;
+            self.bytes_since_check = 0;
+        }
+        Ok(bytes_read)
     }
 }
 impl Seek for BoundedSourceReader {

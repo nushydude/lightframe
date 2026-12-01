@@ -191,7 +191,25 @@ impl Authority {
     ) -> Result<(), String> {
         let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         let target = self.destination(window, grant, Some(name), false)?;
-        fs::write(target, content).map_err(|error| error.to_string())
+        let result = fs::write(target, content).map_err(|error| error.to_string());
+        if result.is_ok() {
+            self.consume_output_grant(window, grant);
+        }
+        result
+    }
+    pub fn consume_output_grant(&self, window: &str, grant_id: &str) {
+        if main_only(window).is_err() {
+            return;
+        }
+        if let Ok(mut registry) = self.lock() {
+            if registry
+                .grants
+                .get(grant_id)
+                .is_some_and(|grant| matches!(grant.kind, GrantKind::Output(_)))
+            {
+                registry.grants.remove(grant_id);
+            }
+        }
     }
     pub fn begin_native(&self, window: &str) -> Result<NativeDialogGuard, String> {
         main_only(window)?;
@@ -583,6 +601,7 @@ pub struct Operation {
     pub session_id: String,
     pub image_ids: Vec<String>,
     pub write: bool,
+    pub sidecars: bool,
     pub destination: Option<(String, Option<String>, bool)>,
     pub editor: Option<String>,
 }
@@ -591,7 +610,11 @@ impl Operation {
         let (root, paths) = self.resolve()?;
         validate_root(&root)?;
         for path in paths {
-            validate_image(&root, &path)?;
+            if self.sidecars {
+                validate_image(&root, &path)?;
+            } else {
+                validate_source(&root, &path)?;
+            }
         }
         if let Some((grant, name, image)) = &self.destination {
             self.authority.destination(&self.window, grant, name.as_deref(), *image)?;
@@ -754,6 +777,9 @@ fn populate(
     let candidates = candidates
         .into_iter()
         .filter_map(|candidate| {
+            if !is_supported_image_path(&candidate) {
+                return None;
+            }
             let path = canonical(&candidate).ok()?;
             if !path_key(&path).starts_with(&root_key) {
                 return None;

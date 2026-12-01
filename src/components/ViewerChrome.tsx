@@ -348,12 +348,14 @@ export function ViewerChrome({
     };
   }, []);
 
+  const shouldFetchImageCaption = Boolean(currentImagePath && (showImageCaptions || showExif));
+
   useEffect(() => {
     let isCurrent = true;
     setImageCaption(null);
     const controller = new AbortController();
 
-    if (!currentImagePath) {
+    if (!currentImagePath || !shouldFetchImageCaption) {
       return () => {
         isCurrent = false;
       };
@@ -377,7 +379,7 @@ export function ViewerChrome({
       isCurrent = false;
       controller.abort();
     };
-  }, [captionRefreshToken, currentImagePath]);
+  }, [captionRefreshToken, currentImagePath, shouldFetchImageCaption]);
 
   const comfyPrompt = useMemo(
     () =>
