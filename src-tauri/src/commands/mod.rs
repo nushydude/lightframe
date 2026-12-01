@@ -69,16 +69,23 @@ pub struct EmbeddedComfyMetadata {
 
 const MAX_COMFY_METADATA_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COMFY_TEXT_CHUNK_BYTES: u32 = 2 * 1024 * 1024;
+const COMFY_PNG_SOURCE: &str = "Embedded ComfyUI PNG metadata";
+const COMFY_JPEG_SOURCE: &str = "Embedded ComfyUI JPEG EXIF metadata";
+const NO_COMFY_METADATA_SOURCE: &str = "No supported embedded ComfyUI metadata found";
+
+fn no_comfy_metadata() -> EmbeddedComfyMetadata {
+    EmbeddedComfyMetadata {
+        prompt_json: None,
+        workflow_json: None,
+        source: NO_COMFY_METADATA_SOURCE.to_string(),
+    }
+}
 
 /// Reads only bounded, uncompressed PNG text chunks used by ComfyUI. Image pixels are never decoded.
 fn read_comfy_png_metadata(path: &Path) -> EmbeddedComfyMetadata {
     use std::io::{Read, Seek, SeekFrom};
 
-    let unsupported = EmbeddedComfyMetadata {
-        prompt_json: None,
-        workflow_json: None,
-        source: "No supported embedded ComfyUI PNG metadata found".to_string(),
-    };
+    let unsupported = no_comfy_metadata();
     if path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -166,12 +173,7 @@ fn read_comfy_png_metadata(path: &Path) -> EmbeddedComfyMetadata {
     EmbeddedComfyMetadata {
         prompt_json,
         workflow_json,
-        source: if found {
-            "Embedded ComfyUI PNG metadata"
-        } else {
-            "No supported embedded ComfyUI PNG metadata found"
-        }
-        .to_string(),
+        source: if found { COMFY_PNG_SOURCE } else { NO_COMFY_METADATA_SOURCE }.to_string(),
     }
 }
 
@@ -190,8 +192,91 @@ fn parse_uncompressed_itxt(payload: &[u8]) -> Option<(&str, String)> {
     Some((key, text))
 }
 
+fn parse_comfy_jpeg_user_comment(raw: &str) -> EmbeddedComfyMetadata {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || trimmed.len() > MAX_COMFY_TEXT_CHUNK_BYTES as usize {
+        return no_comfy_metadata();
+    }
+
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(map)) => {
+            if let Some(prompt_value) = map.get("prompt") {
+                let prompt_json = match prompt_value {
+                    serde_json::Value::Object(_) => serde_json::to_string(prompt_value).ok(),
+                    serde_json::Value::String(text) if text.trim_start().starts_with('{') => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                };
+                let workflow_json =
+                    map.get("workflow").and_then(|workflow_value| match workflow_value {
+                        serde_json::Value::Object(_) => serde_json::to_string(workflow_value).ok(),
+                        serde_json::Value::String(text) => Some(text.clone()),
+                        _ => None,
+                    });
+                if prompt_json.is_some() {
+                    return EmbeddedComfyMetadata {
+                        prompt_json,
+                        workflow_json,
+                        source: COMFY_JPEG_SOURCE.to_string(),
+                    };
+                }
+            }
+
+            let is_raw_prompt_graph = map.values().any(|value| {
+                value.as_object().is_some_and(|node| {
+                    node.get("class_type").and_then(|v| v.as_str()).is_some()
+                        && node.get("inputs").is_some_and(|v| v.is_object())
+                })
+            });
+            if is_raw_prompt_graph {
+                return EmbeddedComfyMetadata {
+                    prompt_json: Some(trimmed.to_string()),
+                    workflow_json: None,
+                    source: COMFY_JPEG_SOURCE.to_string(),
+                };
+            }
+
+            no_comfy_metadata()
+        }
+        Ok(_) => no_comfy_metadata(),
+        Err(_) => {
+            if trimmed.contains("\"prompt\"") || trimmed.contains("\"class_type\"") {
+                EmbeddedComfyMetadata {
+                    prompt_json: Some(trimmed.to_string()),
+                    workflow_json: None,
+                    source: COMFY_JPEG_SOURCE.to_string(),
+                }
+            } else {
+                no_comfy_metadata()
+            }
+        }
+    }
+}
+
+/// Reads bounded ComfyUI JSON from JPEG EXIF UserComment without decoding image pixels.
+fn read_comfy_jpeg_metadata(path: &Path) -> EmbeddedComfyMetadata {
+    let Some(comment) = crate::image_metadata::read_jpeg_exif_user_comment(
+        path,
+        MAX_COMFY_TEXT_CHUNK_BYTES as usize,
+    ) else {
+        return no_comfy_metadata();
+    };
+    parse_comfy_jpeg_user_comment(&comment)
+}
+
 fn get_embedded_comfy_metadata_blocking(file_path: String) -> EmbeddedComfyMetadata {
-    read_comfy_png_metadata(Path::new(&file_path))
+    let path = Path::new(&file_path);
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => read_comfy_png_metadata(path),
+        Some("jpg" | "jpeg") => read_comfy_jpeg_metadata(path),
+        _ => no_comfy_metadata(),
+    }
 }
 
 const MAX_IMAGE_CAPTION_BYTES: u64 = 1024 * 1024;
@@ -2804,6 +2889,103 @@ mod tests {
         let metadata = read_comfy_png_metadata(&image_path);
         assert_eq!(metadata.prompt_json, None);
         assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, NO_COMFY_METADATA_SOURCE);
+    }
+
+    #[test]
+    fn test_reads_comfy_jpeg_exif_wrapped_prompt_and_workflow() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("wrapped.jpg");
+        let json = r#"{"prompt":{"1":{"class_type":"KSampler","inputs":{"seed":42}}},"workflow":{"nodes":[]}}"#;
+        let mut comment = b"ASCII\0\0\0".to_vec();
+        comment.extend_from_slice(json.as_bytes());
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        let parsed_prompt: serde_json::Value =
+            serde_json::from_str(metadata.prompt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_prompt["1"]["class_type"], "KSampler");
+        assert_eq!(parsed_prompt["1"]["inputs"]["seed"], 42);
+        let parsed_workflow: serde_json::Value =
+            serde_json::from_str(metadata.workflow_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_workflow["nodes"], serde_json::json!([]));
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_reads_comfy_jpeg_exif_raw_prompt_graph() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("raw-graph.jpeg");
+        let json = r#"{"4":{"class_type":"CLIPTextEncode","inputs":{"text":"hello"}},"7":{"class_type":"KSampler","inputs":{"seed":7}}}"#;
+        let mut comment = b"UNICODE\0".to_vec();
+        for unit in json.encode_utf16() {
+            comment.extend_from_slice(&unit.to_le_bytes());
+        }
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        assert_eq!(metadata.prompt_json.as_deref(), Some(json));
+        assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_passes_through_malformed_comfy_jpeg_json_for_frontend_error() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("malformed.jpg");
+        let malformed = r#"{"prompt":{"1":{"class_type":"KSampler","inputs":{"seed":42"#;
+        let mut comment = b"ASCII\0\0\0".to_vec();
+        comment.extend_from_slice(malformed.as_bytes());
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        assert_eq!(metadata.prompt_json.as_deref(), Some(malformed));
+        assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_ignores_jpeg_without_comfy_metadata() {
+        let dir = tempdir().unwrap();
+
+        // Plain non-JSON UserComment
+        let plain_path = dir.path().join("plain.jpg");
+        let mut comment = b"ASCII\0\0\0".to_vec();
+        comment.extend_from_slice(b"Vacation photo");
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&plain_path, &tiff);
+        let plain = get_embedded_comfy_metadata_blocking(plain_path.to_string_lossy().to_string());
+        assert_eq!(plain.prompt_json, None);
+        assert_eq!(plain.workflow_json, None);
+        assert_eq!(plain.source, NO_COMFY_METADATA_SOURCE);
+
+        // Unrelated JSON object in UserComment
+        let unrelated_path = dir.path().join("unrelated.jpg");
+        let mut unrelated_comment = b"ASCII\0\0\0".to_vec();
+        unrelated_comment.extend_from_slice(br#"{"camera":"test","rating":5}"#);
+        let unrelated_tiff =
+            crate::image_metadata::tests::build_tiff_with_user_comment(&unrelated_comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&unrelated_path, &unrelated_tiff);
+        let unrelated =
+            get_embedded_comfy_metadata_blocking(unrelated_path.to_string_lossy().to_string());
+        assert_eq!(unrelated.prompt_json, None);
+        assert_eq!(unrelated.workflow_json, None);
+        assert_eq!(unrelated.source, NO_COMFY_METADATA_SOURCE);
+
+        // Minimal JPEG without EXIF
+        let no_exif_path = dir.path().join("no-exif.jpg");
+        fs::write(&no_exif_path, b"\xff\xd8\xff\xd9").unwrap();
+        let no_exif =
+            get_embedded_comfy_metadata_blocking(no_exif_path.to_string_lossy().to_string());
+        assert_eq!(no_exif.prompt_json, None);
+        assert_eq!(no_exif.workflow_json, None);
+        assert_eq!(no_exif.source, NO_COMFY_METADATA_SOURCE);
     }
 
     #[test]
