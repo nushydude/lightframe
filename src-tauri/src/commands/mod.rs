@@ -2106,36 +2106,7 @@ fn save_cropped_copy_blocking(
     }
 
     let output_path_ref = Path::new(&output_path);
-    let parent_dir = output_path_ref
-        .parent()
-        .ok_or_else(|| "Output path must include a parent directory".to_string())?;
-    if !parent_dir.exists() {
-        return Err("Output directory does not exist".to_string());
-    }
-
-    let input_canonical = fs::canonicalize(input_path)
-        .map_err(|e| format!("Failed to resolve source path: {}", e))?;
-    let output_candidate = if output_path_ref.exists() {
-        fs::canonicalize(output_path_ref)
-            .map_err(|e| format!("Failed to resolve output path: {}", e))?
-    } else if output_path_ref.is_absolute() {
-        output_path_ref.to_path_buf()
-    } else {
-        fs::canonicalize(parent_dir)
-            .map_err(|e| format!("Failed to resolve output directory: {}", e))?
-            .join(
-                output_path_ref
-                    .file_name()
-                    .ok_or_else(|| "Output file name is missing".to_string())?,
-            )
-    };
-
-    if input_canonical == output_candidate {
-        return Err("Output path must not match the original image".to_string());
-    }
-    if output_path_ref.exists() {
-        return Err("Output path already exists; choose a new file name".to_string());
-    }
+    validate_copy_output_path(input_path, output_path_ref, false)?;
 
     let source = image_resource_policy::ImageSource::open(
         input_path,

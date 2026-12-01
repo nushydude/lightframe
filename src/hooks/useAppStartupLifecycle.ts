@@ -25,9 +25,7 @@ type StartupLifecycleOptions = {
   isMainWindow: boolean;
   isProjectorWindow: boolean;
   loadSettings: () => Promise<unknown>;
-  openFolder: (folderPath: string) => Promise<unknown>;
   openImage: (imagePath: string) => Promise<unknown>;
-  openImageForStartup: (imagePath: string) => Promise<unknown>;
   setError: (message: string | null) => void;
 };
 

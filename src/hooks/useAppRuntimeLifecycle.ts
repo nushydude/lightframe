@@ -73,7 +73,6 @@ export function useAppRuntimeLifecycle({
 }) {
   const {
     openImage,
-    openImageForStartup,
     openFolder,
     openFilePicker,
     openFolderPicker,
@@ -119,7 +118,6 @@ export function useAppRuntimeLifecycle({
     isSlideshowActive,
     setShowControls,
     setIsDragOver,
-    openFolder,
     openImage,
     showPerformanceTelemetry,
     curationByPath,
@@ -127,7 +125,6 @@ export function useAppRuntimeLifecycle({
     resetZoom,
     syncFavoriteFilter,
     loadSettings,
-    openImageForStartup,
     setError,
     updateSettings,
     isSecondary,

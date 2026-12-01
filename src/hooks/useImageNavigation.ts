@@ -111,19 +111,9 @@ function invalidateFolderRefreshAssets(
     invalidateImageAsset(path);
   }
 
-  if (previousImagePath && hasMatchingPath(invalidatedPaths, previousImagePath)) {
+  if (previousImagePath && invalidatedPaths.has(previousImagePath)) {
     useViewerStore.setState({ cacheBuster: Date.now() });
   }
-}
-
-function hasMatchingPath(paths: Set<string>, targetPath: string): boolean {
-  for (const path of paths) {
-    if (normalizePathKey(path) === normalizePathKey(targetPath)) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 function getNow(): number {
@@ -858,9 +848,6 @@ export function useImageNavigation() {
     folderPath,
     autoRefreshFolder,
     isFolderScanning,
-    randomOrderRef,
-    folderPathIndexRef,
-    applyFolderImages,
     refreshFolderFromDisk,
   });
 

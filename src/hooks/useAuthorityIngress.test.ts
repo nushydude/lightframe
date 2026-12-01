@@ -70,10 +70,8 @@ describe('native drop and projector authority', () => {
     useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, autoRefreshFolder: false } });
   });
   it('drop payload paths cannot grant an image; backend native drop snapshot controls selection', async () => {
-    const openImage = vi.fn();
-    const openFolder = vi.fn();
     const setIsDragOver = vi.fn();
-    renderHook(() => useDragAndDrop({ openImage, openFolder, setIsDragOver }));
+    renderHook(() => useDragAndDrop({ setIsDragOver }));
     await waitFor(() => expect(mocks.handlers.has('tauri://drag-drop')).toBe(true));
     await act(async () => {
       await mocks.handlers.get('tauri://drag-drop')?.({
@@ -81,8 +79,6 @@ describe('native drop and projector authority', () => {
       });
     });
     expect(invoke).toHaveBeenCalledWith('consume_drop_session', {});
-    expect(openImage).not.toHaveBeenCalled();
-    expect(openFolder).not.toHaveBeenCalled();
     expect(viewerSnapshot()).toMatchObject({ sessionId: 'session', currentImageId: 'a' });
     expect(() => imageReference('C:/secret.png')).toThrow();
   });
@@ -160,7 +156,7 @@ describe('native drop and projector authority', () => {
       const setIsDragOver = vi.fn();
       const { result } = renderHook(() => {
         const navigation = useImageNavigation();
-        useDragAndDrop({ setIsDragOver, openImage: vi.fn(), openFolder: vi.fn() });
+        useDragAndDrop({ setIsDragOver });
         return navigation;
       });
       let pendingRefresh!: Promise<void>;
@@ -195,7 +191,7 @@ describe('native drop and projector authority', () => {
       command === 'consume_drop_session' ? first.promise : {}
     );
     const setIsDragOver = vi.fn();
-    renderHook(() => useDragAndDrop({ setIsDragOver, openImage: vi.fn(), openFolder: vi.fn() }));
+    renderHook(() => useDragAndDrop({ setIsDragOver }));
     const handler = mocks.handlers.get('tauri://drag-drop')!;
     let oldRequest: unknown;
     act(() => {
@@ -235,9 +231,7 @@ describe('native drop and projector authority', () => {
     vi.mocked(invoke).mockImplementation(async (command) =>
       command === 'consume_drop_session' ? pending.promise : {}
     );
-    const { unmount } = renderHook(() =>
-      useDragAndDrop({ setIsDragOver: vi.fn(), openImage: vi.fn(), openFolder: vi.fn() })
-    );
+    const { unmount } = renderHook(() => useDragAndDrop({ setIsDragOver: vi.fn() }));
     let request: unknown;
     act(() => {
       request = mocks.handlers.get('tauri://drag-drop')?.({ payload: undefined as never });
@@ -261,7 +255,7 @@ describe('native drop and projector authority', () => {
     const refreshEvent = vi.fn();
     window.addEventListener('lightframe-refresh-session', refreshEvent);
     const setIsDragOver = vi.fn();
-    renderHook(() => useDragAndDrop({ setIsDragOver, openImage: vi.fn(), openFolder: vi.fn() }));
+    renderHook(() => useDragAndDrop({ setIsDragOver }));
     vi.mocked(invoke).mockImplementation(async (command) =>
       command === 'consume_drop_session' ? { ...snapshot, needsRefresh: true } : {}
     );

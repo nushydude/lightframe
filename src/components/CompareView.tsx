@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { getPreviewAsset } from '../services/imageAssetCache';
+import { getFileName } from '../services/tauriCommands';
 import { useZoomPan } from '../hooks/useZoomPan';
 import { useViewerStore } from '../state/viewerStore';
 
@@ -15,10 +16,6 @@ type ComparePaneProps = {
   onWheelNext: () => void;
   onWheelPrev: () => void;
 };
-
-function getFileName(path: string): string {
-  return path.replace(/\\/g, '/').split('/').pop() || path;
-}
 
 function useComparePreview(path: string): { src: string; hasError: boolean } {
   const [src, setSrc] = useState('');

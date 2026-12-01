@@ -360,11 +360,6 @@ export async function saveDiagnosticsSnapshot(content: string): Promise<boolean>
   return invoke('save_diagnostics_snapshot', { content });
 }
 
-/** Read persisted curation metadata (favorite + rating) for scanned images */
-export async function readCurationMetadata(): Promise<Record<string, ImageCuration>> {
-  return {};
-}
-
 /** Read curation metadata only for the supplied active-folder or startup paths. */
 export async function readCurationMetadataForPaths(
   filePaths: string[]

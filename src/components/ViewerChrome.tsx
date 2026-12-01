@@ -9,7 +9,6 @@ import {
   type ReactNode,
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { confirm } from '@tauri-apps/plugin-dialog';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { ExifPanel } from './ExifPanel';
 import { ImageCaptionOverlay } from './ImageCaptionOverlay';
@@ -23,7 +22,6 @@ import {
   type EmbeddedComfyMetadata,
   type ImageCaption,
   openSecondaryWindow,
-  overwriteWithCrop,
   saveCroppedCopy,
 } from '../services/tauriCommands';
 import { useViewerStore } from '../state/viewerStore';
@@ -41,6 +39,7 @@ import {
   showTransferResultMessage,
   transferImagesToDestination,
 } from '../services/viewerActions';
+import { confirmAndOverwriteCrop } from '../services/cropOverwrite';
 import { getCropSourceDimensions } from '../services/cropSourceDimensions';
 import { normalizedToIntegerPixelRect } from '../services/cropMath';
 import { invalidateImageAsset } from '../services/imageAssetCache';
@@ -930,26 +929,17 @@ export function ViewerChrome({
       return;
     }
 
-    const { width: imageWidth, height: imageHeight } = dimensions;
-
-    const confirmed = await confirm(
-      `Overwrite the original image with this crop?\n\n${fileName}\n\nThis modifies the source file.`,
-      {
-        title: 'Overwrite Cropped Image',
-        kind: 'warning',
-      }
-    );
-
-    if (!confirmed) {
-      return;
-    }
-
     try {
-      await overwriteWithCrop(
-        currentImagePath,
-        normalizedToIntegerPixelRect(cropRect, imageWidth, imageHeight),
-        rotation
-      );
+      const overwritten = await confirmAndOverwriteCrop({
+        targetPath: currentImagePath,
+        cropRect,
+        rotationDegrees: rotation,
+        dimensions,
+      });
+      if (!overwritten) {
+        return;
+      }
+
       invalidateImageAsset(currentImagePath);
       invalidateThumbnail(currentImagePath);
       clearPendingEdits(currentImagePath);

@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
-import type { ImageFile } from '../types/image';
+import { useCallback, useEffect, useRef } from 'react';
 import {
   listenToFolderWatcherChanges,
   unwatchFolder,
@@ -8,25 +7,11 @@ import {
 } from '../services/tauriCommands';
 import { useViewerStore } from '../state/viewerStore';
 
-type ApplyFolderImages = (
-  images: ImageFile[],
-  options: {
-    emptyMessage: string;
-    preferredIndex: number;
-    preferredPath: string | null;
-    pathIndex: Map<string, bigint>;
-    preserveCurrentSelectionOnMissingPreferredPath?: boolean;
-  }
-) => void;
-
 type FolderWatcherLifecycleOptions = {
   isMainWindow: boolean;
   folderPath: string | null;
   autoRefreshFolder: boolean;
   isFolderScanning: boolean;
-  randomOrderRef: MutableRefObject<string[] | null>;
-  folderPathIndexRef: MutableRefObject<Map<string, bigint>>;
-  applyFolderImages: ApplyFolderImages;
   refreshFolderFromDisk: () => Promise<void>;
 };
 

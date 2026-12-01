@@ -2,6 +2,7 @@ import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import { useEffect, useRef, useState } from 'react';
 import {
   getExifMetadata,
+  getFileName,
   type ExifData,
   type ImageCaption,
   type EmbeddedComfyMetadata,
@@ -393,8 +394,4 @@ function getFileExtension(path: string): string | null {
   const fileName = path.replace(/\\/g, '/').split('/').pop();
   const extension = fileName?.split('.').pop()?.trim();
   return extension ? extension.toUpperCase() : null;
-}
-
-function getFileName(path: string): string {
-  return path.replace(/\\/g, '/').split('/').pop() || path;
 }

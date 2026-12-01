@@ -21,7 +21,8 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
   confirm: confirmMock,
 }));
 
-vi.mock('../services/tauriCommands', () => ({
+vi.mock(import('../services/tauriCommands'), async (importOriginal) => ({
+  ...(await importOriginal()),
   getImageMetadata: getImageMetadataMock,
   saveRotatedImage: saveRotatedImageMock,
   overwriteWithCrop: overwriteWithCropMock,
