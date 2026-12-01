@@ -1464,12 +1464,14 @@ fn decode_exif_user_comment(bytes: &[u8], little_endian: bool) -> Option<String>
                 (little_endian, payload)
             };
             let mut code_units: Vec<u16> = utf16_bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     if use_little_endian {
-                        u16::from_le_bytes([pair[0], pair[1]])
+                        u16::from_le_bytes(*pair)
                     } else {
-                        u16::from_be_bytes([pair[0], pair[1]])
+                        u16::from_be_bytes(*pair)
                     }
                 })
                 .collect();
