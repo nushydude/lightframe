@@ -168,27 +168,24 @@ describe('dispatchViewerShortcut', () => {
     expect(resetZoom).toHaveBeenCalledTimes(1);
   });
 
-  it('forwards the slideshow loop setting when navigating with an arrow key', async () => {
+  it('forwards the slideshow loop setting when navigating with an arrow key', () => {
     const goNext = vi.fn(() => true);
     const shortcutHandlers = handlers({ goNext });
     const event = new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true });
 
-    await dispatchViewerShortcut(event, viewerContext(shortcutHandlers, { loopSlideshow: true }));
+    dispatchViewerShortcut(event, viewerContext(shortcutHandlers, { loopSlideshow: true }));
 
     expect(event.defaultPrevented).toBe(true);
     expect(goNext).toHaveBeenCalledWith(true);
   });
 
-  it('pauses an active slideshow instead of advancing on Space', async () => {
+  it('pauses an active slideshow instead of advancing on Space', () => {
     const toggleSlideshowPause = vi.fn();
     const goNext = vi.fn(() => true);
     const shortcutHandlers = handlers({ goNext, toggleSlideshowPause });
     const event = new KeyboardEvent('keydown', { key: ' ', code: 'Space', cancelable: true });
 
-    await dispatchViewerShortcut(
-      event,
-      viewerContext(shortcutHandlers, { isSlideshowActive: true })
-    );
+    dispatchViewerShortcut(event, viewerContext(shortcutHandlers, { isSlideshowActive: true }));
 
     expect(toggleSlideshowPause).toHaveBeenCalledTimes(1);
     expect(goNext).not.toHaveBeenCalled();

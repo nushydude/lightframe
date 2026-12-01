@@ -17,12 +17,19 @@ async function collect(directory) {
 }
 
 for (const sourceRoot of sourceRoots) await collect(path.join(root, sourceRoot));
-const directivePattern = /fallow-ignore-next-line\s+([a-z-]+)(?:\s+--\s+([^\n*]+))?/g;
+const directivePattern = /fallow-ignore-(?:next-line|file)([^\r\n*]*)/g;
+const validArgsPattern = /^\s+([a-z-]+)\s+--\s+(\S.*)$/;
 for (const file of files) {
   const content = await fs.readFile(file, 'utf8');
   for (const match of content.matchAll(directivePattern)) {
-    assert(allowedRules.has(match[1]), `Unknown Fallow rule '${match[1]}' in ${file}`);
-    assert(match[2]?.trim(), `Fallow rule '${match[1]}' needs a reason in ${file}`);
+    const parsed = validArgsPattern.exec(match[1] ?? '');
+    assert(
+      parsed,
+      `Fallow directive '${match[0].trim()}' must include '<rule> -- <reason>' in ${file}`
+    );
+    const [, rule, reason] = parsed;
+    assert(allowedRules.has(rule), `Unknown Fallow rule '${rule}' in ${file}`);
+    assert(reason.trim(), `Fallow rule '${rule}' needs a reason in ${file}`);
   }
 }
 console.log(`validated Fallow directives in ${files.length} source files`);

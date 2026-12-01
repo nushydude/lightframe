@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: ['main', 'codex/**', 'hotfix/**', 'release/**']
+    branches: ['main', 'hotfix/**', 'release/**']
   pull_request:
     branches: ['main']
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -66,24 +70,6 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check formatting
-        run: pnpm run format:check
-
-      - name: Validate committed media corpus offline
-        run: pnpm run quality:corpus
-
-      - name: Lint TypeScript and React
-        run: pnpm run lint
-
-      - name: Run Vitest suite
-        run: pnpm run test:run
-
-      - name: Test agent task lifecycle
-        run: pnpm run test:agent-task
-
-      - name: Build frontend
-        run: pnpm run build
-
       - name: Fetch pull request base branch
         if: github.event_name == 'pull_request'
         run: git fetch origin "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
@@ -92,8 +78,8 @@ jobs:
         if: github.event_name != 'pull_request'
         run: git fetch --force origin "+refs/heads/main:refs/remotes/origin/main"
 
-      - name: Audit changed-code quality
-        run: pnpm run quality:audit:ci
+      - name: Run frontend quality gate
+        run: pnpm run ci:frontend
 
   rust-quality:
     name: Rust Quality Gate
@@ -106,6 +92,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
 
       - name: Install Tauri dependencies
         run: |
@@ -148,6 +139,11 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile

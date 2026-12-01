@@ -20,6 +20,7 @@ Antigravity operates securely through a system of strict context boundaries base
 
 Agents can use the specialized skills in the `.agent/skills` folder:
 
+- `"Use lightframe-antigravity-bootstrap"` (Bootstraps agent sessions with minimal mandatory context and safety checks)
 - `"Use lightframe-test-matrix-runner"` (Runs optimal test commands across the suite)
 - `"Use lightframe-code-reviewer"` (Reviews changes for bugs, maintainability, and regression risk)
 - `"Use lightframe-task-execution"` (Orchestrates implementation tasks and minimal coding)

@@ -79,6 +79,8 @@ async function downloadAndInstallChannelUpdate(
             onProgress(Math.round((downloaded / contentLength) * 100));
           }
           break;
+        case 'Finished':
+          break;
       }
     });
   } finally {
@@ -164,7 +166,7 @@ function UpdateNotificationContent({
       return <DownloadingUpdateContent progress={progress} />;
     case 'installError':
       return <InstallErrorContent onDismiss={onDismissError} />;
-    default:
+    case 'idle':
       return (
         <AvailableUpdateContent updateInfo={updateInfo} onUpdate={onUpdate} onLater={onLater} />
       );
