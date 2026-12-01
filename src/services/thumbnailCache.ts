@@ -215,11 +215,16 @@ function enforceCacheLimit(): void {
   syncThumbnailTelemetry();
 }
 
-function resolveSuccess(path: string, token: string, asset: GeneratedImageAsset): string {
+function resolveSuccess(
+  path: string,
+  token: string,
+  asset: GeneratedImageAsset,
+  promise: Promise<string>
+): string {
   const url = generatedImageAssetToUrl(asset);
   const entry = thumbnailCache.get(path);
   let isCurrentToken = false;
-  if (entry && entry.token === token) {
+  if (entry && entry.token === token && entry.inFlightPromise === promise) {
     isCurrentToken = true;
     updateThumbnailEntryAsset(entry, url, asset.width, asset.height);
     touchEntry(entry);
@@ -236,12 +241,20 @@ function resolveSuccess(path: string, token: string, asset: GeneratedImageAsset)
   return url;
 }
 
-function resolveError(path: string, token: string, error: unknown): never {
+function resolveError(
+  path: string,
+  token: string,
+  error: unknown,
+  promise: Promise<string>
+): never {
   const entry = thumbnailCache.get(path);
-  if (entry?.token === token) {
+  if (entry?.token === token && entry.inFlightPromise === promise) {
+    entry.inFlightPromise = undefined;
     entry.inFlightCancel = undefined;
-    deleteThumbnailCacheEntry(path);
-    requestMetadataByPath.delete(path);
+    if (!entry.url) {
+      deleteThumbnailCacheEntry(path);
+      requestMetadataByPath.delete(path);
+    }
     clearListeners(path);
   }
 
@@ -307,9 +320,10 @@ function loadThumbnailWithPriority(
     },
   });
   entry.inFlightCancel = scheduled.cancel;
-  entry.inFlightPromise = scheduled.promise
-    .then((asset) => resolveSuccess(path, token, asset))
-    .catch((error) => resolveError(path, token, error));
+  const inFlightPromise: Promise<string> = scheduled.promise
+    .then((asset) => resolveSuccess(path, token, asset, inFlightPromise))
+    .catch((error) => resolveError(path, token, error, inFlightPromise));
+  entry.inFlightPromise = inFlightPromise;
 
   syncThumbnailTelemetry();
   return entry.inFlightPromise;
@@ -373,6 +387,25 @@ export function preloadThumbnails(
   });
 }
 
+function cancelOutOfScopeInFlightThumbnails(keepPaths: Set<string>): boolean {
+  // A frontend-running request may still be queued in the native executor. Cancel
+  // its consumer too; the scheduler retains physical accounting until run settles.
+  let cancelledAny = false;
+  for (const [path, entry] of Array.from(thumbnailCache.entries())) {
+    if (!keepPaths.has(path) && entry.inFlightCancel) {
+      const cancel = entry.inFlightCancel;
+      entry.inFlightPromise = undefined;
+      entry.inFlightCancel = undefined;
+      if (!entry.url) {
+        deleteThumbnailCacheEntry(path);
+      }
+      cancel();
+      cancelledAny = true;
+    }
+  }
+  return cancelledAny;
+}
+
 export function evictThumbnailsExcept(
   keepPaths: Set<string>,
   cacheBudgetBytesOverride?: number,
@@ -392,11 +425,7 @@ export function evictThumbnailsExcept(
     for (const path of consumer.visible) latestVisiblePaths.add(path);
   }
   clearStaleListeners(latestKeepPaths);
-  // A frontend-running request may still be queued in the native executor. Cancel
-  // its consumer too; the scheduler retains physical accounting until run settles.
-  for (const [path, entry] of thumbnailCache) {
-    if (!latestKeepPaths.has(path)) entry.inFlightCancel?.();
-  }
+  const cancelledAny = cancelOutOfScopeInFlightThumbnails(latestKeepPaths);
   imageWorkScheduler.cancelQueued(
     (job) =>
       (job.priority === 'visible-thumbnail' || job.priority === 'foreground-thumbnail') &&
@@ -404,6 +433,9 @@ export function evictThumbnailsExcept(
       !latestKeepPaths.has(job.sourcePath)
   );
   enforceCacheLimit();
+  if (cancelledAny) {
+    syncThumbnailTelemetry();
+  }
 }
 
 export function configureThumbnailCache(options: { cacheBudgetBytes?: number }): void {

@@ -77,12 +77,48 @@ describe('dispatchApplicationShortcut', () => {
 
   it('dispatches direct curation actions only for unmodified keys', () => {
     const toggleFavoriteCurrent = vi.fn();
-    const shortcutHandlers = handlers({ toggleFavoriteCurrent });
+    const toggleGridView = vi.fn();
+    const shortcutHandlers = handlers({ toggleFavoriteCurrent, toggleGridView });
     const context = applicationContext(shortcutHandlers);
 
     const event = new KeyboardEvent('keydown', { key: 'f', cancelable: true });
     expect(dispatchApplicationShortcut(event, context)).toBe(true);
     expect(toggleFavoriteCurrent).toHaveBeenCalledTimes(1);
+
+    const ctrlG = new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, cancelable: true });
+    expect(dispatchApplicationShortcut(ctrlG, context)).toBe(false);
+    expect(toggleGridView).not.toHaveBeenCalled();
+  });
+
+  it('blocks modifier shortcuts when command palette or settings modal is open', () => {
+    const openFilePicker = vi.fn();
+    const setShowSettings = vi.fn();
+    const toggleGridView = vi.fn();
+    const shortcutHandlers = handlers({ openFilePicker, toggleGridView });
+
+    const paletteContext = applicationContext(shortcutHandlers, {
+      showCommandPalette: true,
+      setShowSettings,
+    });
+    const ctrlO = new KeyboardEvent('keydown', { key: 'O', ctrlKey: true, cancelable: true });
+    expect(dispatchApplicationShortcut(ctrlO, paletteContext)).toBe(true);
+    expect(openFilePicker).not.toHaveBeenCalled();
+
+    const settingsContext = applicationContext(shortcutHandlers, {
+      showSettings: true,
+      setShowSettings,
+    });
+    expect(
+      dispatchApplicationShortcut(
+        new KeyboardEvent('keydown', { key: 'g', cancelable: true }),
+        settingsContext
+      )
+    ).toBe(true);
+    expect(toggleGridView).not.toHaveBeenCalled();
+
+    const escapeEvent = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    expect(dispatchApplicationShortcut(escapeEvent, settingsContext)).toBe(true);
+    expect(setShowSettings).toHaveBeenCalledWith(false);
   });
 });
 

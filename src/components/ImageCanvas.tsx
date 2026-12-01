@@ -262,6 +262,9 @@ export function ImageCanvas({
           setFullLoadFailed(false);
         })
         .catch((err) => {
+          if (fullLoadKeyRef.current === loadKey) {
+            fullLoadKeyRef.current = null;
+          }
           if (
             isAbortError(err) ||
             signal?.aborted ||
@@ -1162,7 +1165,7 @@ export function ImageCanvas({
       )}
       {!isTiledRendererActive && imageSrc && (
         <img
-          key={`${imageSrc}::${imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId}`}
+          key={`${currentImagePath}::${imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId}`}
           data-image-request-id={
             imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId
           }

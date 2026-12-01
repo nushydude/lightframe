@@ -1376,11 +1376,6 @@ fn try_decode_reduced_jpeg_bytes(
         Err(_) => return Ok(ReducedJpegDecode::Fallback),
     };
     image_checkpoint()?;
-    // The regular JPEG generated-asset path does not carry ICC metadata; preserve its existing
-    // full fallback. RAF separately retains and republishes the profile using JpegEncoder.
-    if decoded.icc_profile.is_some() {
-        return Ok(ReducedJpegDecode::Fallback);
-    }
     let decoded_width = u32::try_from(decoded.width).map_err(|_| {
         reduced_jpeg_policy_error(
             operation,
@@ -1707,6 +1702,17 @@ fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, Stri
     let (raw_width, raw_height, orientation) = jpeg_orientation(source)?;
     image_resource_policy::validate_dimensions(raw_width, raw_height, &limits)
         .map_err(|error| policy_error(OperationClass::Tile, error))?;
+    let (oriented_width, oriented_height) = oriented_dimensions(raw_width, raw_height, orientation);
+    let bounds_in_range = bounds.width > 0
+        && bounds.height > 0
+        && bounds.x.checked_add(bounds.width).is_some_and(|end_x| end_x <= oriented_width)
+        && bounds.y.checked_add(bounds.height).is_some_and(|end_y| end_y <= oriented_height);
+    if !bounds_in_range {
+        return Err(format!(
+            "Requested JPEG tile bounds ({}, {}, {}x{}) exceed oriented image dimensions ({}x{})",
+            bounds.x, bounds.y, bounds.width, bounds.height, oriented_width, oriented_height
+        ));
+    }
     let raw_bounds = raw_tile_bounds(bounds, raw_width, raw_height, orientation);
     validate_jpeg_tile_scratch(source, raw_bounds)?;
     image_resource_policy::validate_output_dimensions(raw_bounds.width, raw_bounds.height, &limits)
@@ -3034,7 +3040,7 @@ mod tests {
     }
 
     #[test]
-    fn reduced_decode_falls_back_when_icc_profile_cannot_be_republished() {
+    fn reduced_decode_preserves_scaled_output_for_icc_profiled_jpeg() {
         let dir = tempfile::tempdir().unwrap();
         let image_path = dir.path().join("profiled.jpg");
         let pixels = vec![128_u8; 320 * 160 * 3];
@@ -3051,10 +3057,11 @@ mod tests {
         .unwrap();
         fs::write(&image_path, bytes).unwrap();
 
-        assert!(matches!(
-            try_decode_reduced_jpeg(&image_path, OperationClass::Preview, 160).unwrap(),
-            ReducedJpegDecode::Fallback
-        ));
+        let decoded = try_decode_reduced_jpeg(&image_path, OperationClass::Preview, 160).unwrap();
+        let ReducedJpegDecode::Reduced(image) = decoded else {
+            panic!("ICC-profiled JPEG should retain reduced IDCT decode");
+        };
+        assert_eq!(image.dimensions(), (160, 80));
     }
 
     #[test]
@@ -3839,6 +3846,36 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn generate_jpeg_tile_rejects_out_of_bounds_tile_for_oriented_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("oriented-out-of-bounds.jpg");
+        let source_image = image::RgbImage::from_pixel(240, 120, image::Rgb([40, 80, 120]));
+        source_image.save(&image_path).unwrap();
+        // Orientation 6 (Rotate90) yields oriented dimensions 120x240.
+        write_orientation(&image_path, 6);
+        let source = fs::read(&image_path).unwrap();
+
+        for bounds in [
+            // Exceeds oriented width (120) — would underflow raw_height - 1 - x if unchecked.
+            TileBounds { x: 100, y: 0, width: 64, height: 64 },
+            // Exceeds oriented height (240).
+            TileBounds { x: 0, y: 200, width: 64, height: 64 },
+            // Zero width or height.
+            TileBounds { x: 0, y: 0, width: 0, height: 64 },
+            TileBounds { x: 0, y: 0, width: 64, height: 0 },
+            // Checked addition overflow.
+            TileBounds { x: u32::MAX, y: 0, width: 16, height: 16 },
+        ] {
+            let error = generate_jpeg_tile(&source, bounds)
+                .expect_err("out-of-bounds tile request must return an error without panicking");
+            assert!(
+                error.contains("exceed oriented image dimensions"),
+                "unexpected error for {bounds:?}: {error}"
+            );
         }
     }
 

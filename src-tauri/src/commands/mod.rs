@@ -1298,7 +1298,15 @@ fn destination_entry_exists(path: &Path) -> Result<bool, String> {
 }
 
 fn paths_match(left: &Path, right: &Path) -> bool {
-    left == right
+    let left_key = match dunce::canonicalize(left) {
+        Ok(canonical) => crate::authority::path_key(&canonical),
+        Err(_) => crate::authority::path_key(left),
+    };
+    let right_key = match dunce::canonicalize(right) {
+        Ok(canonical) => crate::authority::path_key(&canonical),
+        Err(_) => crate::authority::path_key(right),
+    };
+    left_key == right_key
 }
 
 fn files_match_by_content(left: &Path, right: &Path) -> Result<bool, String> {
@@ -3020,6 +3028,49 @@ mod tests {
         assert_eq!(Path::new(&moved_path), destination_dir.join("photo.jpg").as_path());
         assert!(!source_path.exists());
         assert!(!destination_dir.join("photo copy.jpg").exists());
+    }
+
+    #[test]
+    fn test_paths_match_handles_case_and_separator_differences() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("Sample.JPG");
+        fs::write(&file, b"same-file").unwrap();
+
+        let with_forward_slashes = PathBuf::from(file.to_string_lossy().replace('\\', "/"));
+        assert!(paths_match(&file, &with_forward_slashes));
+
+        #[cfg(windows)]
+        {
+            let lower_path = PathBuf::from(file.to_string_lossy().to_ascii_lowercase());
+            let upper_forward =
+                PathBuf::from(file.to_string_lossy().to_ascii_uppercase().replace('\\', "/"));
+            assert!(paths_match(&file, &lower_path));
+            assert!(paths_match(&file, &upper_forward));
+
+            // Non-existent paths fall back to lexical path_key comparison.
+            assert!(paths_match(
+                Path::new(r"C:\NonExistent\Folder\Image.JPG"),
+                Path::new("c:/nonexistent/folder/image.jpg"),
+            ));
+            assert!(!paths_match(
+                Path::new(r"C:\NonExistent\Folder\Image.JPG"),
+                Path::new(r"C:\NonExistent\Folder\Other.JPG"),
+            ));
+
+            // Moving a file into its own folder with differing case/separators must not delete it.
+            let destination_variant =
+                folder.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+            let moved_path = move_image_to_folder_blocking(
+                file.to_string_lossy().to_string(),
+                destination_variant,
+            )
+            .unwrap();
+            assert!(file.is_file(), "sole copy must remain on disk");
+            assert_eq!(fs::read(&file).unwrap(), b"same-file");
+            assert!(paths_match(&file, Path::new(&moved_path)));
+        }
     }
 
     #[test]

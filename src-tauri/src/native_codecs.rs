@@ -641,16 +641,38 @@ mod platform {
         Ok((width, height))
     }
 
-    fn scaled_source(
-        factory: &IWICImagingFactory,
-        source: &IWICBitmapSource,
-        max_dimension: u32,
-    ) -> Result<IWICBitmapSource, NativeError> {
-        let (width, height) = bitmap_source_size(source)?;
+    fn scaled_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
         let scale = (max_dimension as f64 / width.max(height) as f64).min(1.0);
         let target_width = ((width as f64 * scale).round() as u32).max(1);
         let target_height = ((height as f64 * scale).round() as u32).max(1);
+        (target_width, target_height)
+    }
 
+    fn validate_scaled_source_policy(
+        width: u32,
+        height: u32,
+        max_dimension: u32,
+        operation: OperationClass,
+    ) -> Result<(u32, u32), NativeError> {
+        let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+        image_resource_policy::validate_dimensions(width, height, &limits)
+            .map_err(|error| policy_error(operation, error))?;
+        image_resource_policy::validate_working_memory(width, height, 4, 3, &limits)
+            .map_err(|error| policy_error(operation, error))?;
+        let (target_width, target_height) = scaled_dimensions(width, height, max_dimension);
+        image_resource_policy::validate_output_dimensions(target_width, target_height, &limits)
+            .map_err(|error| policy_error(operation, error))?;
+        image_resource_policy::validate_working_memory(target_width, target_height, 4, 2, &limits)
+            .map_err(|error| policy_error(operation, error))?;
+        Ok((target_width, target_height))
+    }
+
+    fn scaled_source(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<IWICBitmapSource, NativeError> {
         let scaler = unsafe { factory.CreateBitmapScaler() }.map_err(windows_error)?;
         unsafe {
             scaler.Initialize(source, target_width, target_height, WICBitmapInterpolationModeFant)
@@ -763,12 +785,9 @@ mod platform {
         operation: OperationClass,
     ) -> Result<Vec<u8>, NativeError> {
         let (width, height) = bitmap_source_size(source)?;
-        let limits = image_resource_policy::PolicyLimits::for_operation(operation);
-        image_resource_policy::validate_dimensions(width, height, &limits)
-            .map_err(|error| policy_error(operation, error))?;
-        image_resource_policy::validate_working_memory(width, height, 16, 2, &limits)
-            .map_err(|error| policy_error(operation, error))?;
-        let source = scaled_source(factory, source, max_dimension)?;
+        let (target_width, target_height) =
+            validate_scaled_source_policy(width, height, max_dimension, operation)?;
+        let source = scaled_source(factory, source, target_width, target_height)?;
         let bgra = source_to_bgra(factory, &source)?;
         encode_bgra_as_jpeg(bgra)
     }
@@ -971,6 +990,43 @@ mod platform {
             .unwrap();
             assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 32);
             assert!(matches!(embedded_or_full(|| Ok(None), full), Err(NativeError::Policy(_))));
+        }
+
+        #[test]
+        fn validate_scaled_source_policy_allows_standard_cameras_and_rejects_abusive_dimensions() {
+            // 24 MP and 42 MP camera frames succeed under Thumbnail policy (512 MiB working budget).
+            assert_eq!(
+                validate_scaled_source_policy(6000, 4000, 320, OperationClass::Thumbnail).unwrap(),
+                (320, 213)
+            );
+            assert_eq!(
+                validate_scaled_source_policy(7952, 5304, 320, OperationClass::Thumbnail).unwrap(),
+                (320, 213)
+            );
+
+            // 24 MP, 45 MP, and 60 MP camera frames succeed under Preview policy (1 GiB working budget).
+            assert_eq!(
+                validate_scaled_source_policy(6000, 4000, 2048, OperationClass::Preview).unwrap(),
+                (2048, 1365)
+            );
+            assert_eq!(
+                validate_scaled_source_policy(8192, 5464, 2048, OperationClass::Preview).unwrap(),
+                (2048, 1366)
+            );
+            assert_eq!(
+                validate_scaled_source_policy(9504, 6336, 2048, OperationClass::Preview).unwrap(),
+                (2048, 1365)
+            );
+
+            // Abusive dimensions remain rejected by policy.
+            assert!(matches!(
+                validate_scaled_source_policy(20000, 20000, 320, OperationClass::Thumbnail),
+                Err(NativeError::Policy(_))
+            ));
+            assert!(matches!(
+                validate_scaled_source_policy(10000, 10000, 2048, OperationClass::Preview),
+                Err(NativeError::Policy(_))
+            ));
         }
     }
 }

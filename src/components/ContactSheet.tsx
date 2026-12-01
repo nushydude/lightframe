@@ -781,11 +781,8 @@ export function ContactSheet({
       imagePaths: selectedPaths,
       removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
     });
-    setSelectedPaths((current) =>
-      current.filter((path) =>
-        useViewerStore.getState().images.some((image) => image.path === path)
-      )
-    );
+    const remainingPaths = new Set(useViewerStore.getState().images.map((image) => image.path));
+    setSelectedPaths((current) => current.filter((path) => remainingPaths.has(path)));
   };
 
   const handleOpenInEditor = async () => {

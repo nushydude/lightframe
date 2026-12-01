@@ -434,7 +434,11 @@ export function ViewerChrome({
   );
 
   const closeOverflowMenus = useCallback(() => {
+    let closedAny =
+      markedTransferMenuMode !== null || isMarkedActionsMenuOpen || isEditQueuePanelOpen;
     setMarkedTransferMenuMode(null);
+    setIsMarkedActionsMenuOpen(false);
+    setIsEditQueuePanelOpen(false);
     const menuNodes = [chromeRootRef.current, ...menuRefs.map((ref) => ref.current)];
 
     for (const node of menuNodes) {
@@ -442,15 +446,19 @@ export function ViewerChrome({
         continue;
       }
 
-      if (node instanceof HTMLDetailsElement) {
+      if (node instanceof HTMLDetailsElement && node.open) {
         node.open = false;
+        closedAny = true;
       }
 
       node.querySelectorAll('details[open]').forEach((menu) => {
         (menu as HTMLDetailsElement).open = false;
+        closedAny = true;
       });
     }
-  }, [menuRefs]);
+
+    return closedAny;
+  }, [isEditQueuePanelOpen, isMarkedActionsMenuOpen, markedTransferMenuMode, menuRefs]);
 
   const closeContextMenu = useCallback(() => {
     setContextMenu((current) => (current.open ? { ...current, open: false, path: null } : current));
@@ -476,9 +484,18 @@ export function ViewerChrome({
     };
 
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeOverflowMenus();
+      if (event.key !== 'Escape') {
+        return;
+      }
+
+      const closedOverflow = closeOverflowMenus();
+      const closedContext = contextMenu.open;
+      if (closedContext) {
         closeContextMenu();
+      }
+      if (closedOverflow || closedContext) {
+        event.preventDefault();
+        event.stopPropagation();
       }
     };
 
@@ -488,7 +505,7 @@ export function ViewerChrome({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [closeContextMenu, closeOverflowMenus, menuRefs]);
+  }, [closeContextMenu, closeOverflowMenus, contextMenu.open, menuRefs]);
 
   useEffect(() => {
     const handleContextMenu = (event: MouseEvent) => {
