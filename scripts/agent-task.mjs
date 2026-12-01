@@ -245,7 +245,8 @@ function candidateContent(state) {
       .filter(Boolean)
       .map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.slice(0, 6)])
   );
-  const fileMode = git(['config', '--bool', 'core.filemode'], worktree) === 'true';
+  const fileMode =
+    git(['config', '--bool', '--default', 'false', 'core.filemode'], worktree) === 'true';
   const paths = [
     ...new Set(
       [
@@ -486,32 +487,54 @@ function assertCommittedHead(state, headSha) {
     throw new Error('PR evidence requires a clean committed candidate and its exact HEAD SHA');
 }
 
+function parsePrArgs(args) {
+  const number = Number(args.number);
+  const url = typeof args.url === 'string' ? args.url.trim() : '';
+  const headSha = args['head-sha'];
+  if (!Number.isInteger(number) || number <= 0 || !url || !headSha) {
+    throw new Error('--number (positive integer), --url, and --head-sha are required');
+  }
+  return { number, url, headSha };
+}
+
 function recordPr(args) {
   const state = readState(args.slug);
   if (state.phase !== 'PR_READY') throw new Error('PR metadata can only be recorded from PR_READY');
   assertApproved(state);
-  if (!args.number || !args.url || !args['head-sha']) {
-    throw new Error('--number, --url, and --head-sha are required');
-  }
-  assertCommittedHead(state, args['head-sha']);
+  const { number, url, headSha } = parsePrArgs(args);
+  assertCommittedHead(state, headSha);
   const timestamp = now();
   if (state.pr) state.prHistory = [...(state.prHistory || []), { ...state.pr }];
-  state.pr = { number: Number(args.number), url: args.url, headSha: args['head-sha'] };
+  state.pr = { number, url, headSha };
   state.phase = 'PIPELINE_WAIT';
   state.updatedAt = timestamp;
-  state.history.push({ phase: 'PIPELINE_WAIT', at: timestamp, note: `PR ${args.url}` });
+  state.history.push({ phase: 'PIPELINE_WAIT', at: timestamp, note: `PR ${url}` });
   writeState(state);
   console.log(JSON.stringify(state, null, 2));
+}
+
+function normalizePath(targetPath) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(targetPath);
+  } catch {
+    resolved = path.resolve(targetPath);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function cleanupTarget(state) {
   const commonDirectory = path.resolve(repoRoot, git(['rev-parse', '--git-common-dir']));
   const expected = path.join(path.dirname(commonDirectory), '.worktrees', state.slug);
-  if (path.resolve(state.worktree) !== expected)
+  const normalizedExpected = normalizePath(expected);
+  if (normalizePath(state.worktree) !== normalizedExpected)
     throw new Error(`task worktree identity mismatch; expected ${expected}`);
   const target = expected;
-  const runtimePath = fs.realpathSync(runtimeRoot);
-  if (runtimePath === target || runtimePath.startsWith(target + path.sep))
+  const normalizedRuntime = normalizePath(runtimeRoot);
+  if (
+    normalizedRuntime === normalizedExpected ||
+    normalizedRuntime.startsWith(normalizedExpected + path.sep)
+  )
     throw new Error(
       'runtime state is inside removal target; preserve it outside the task worktree first'
     );
@@ -519,7 +542,8 @@ function cleanupTarget(state) {
 }
 
 function matchesWorktreePath(line, target) {
-  return line === `worktree ${target.replaceAll('\\', '/')}` || line === `worktree ${target}`;
+  if (!line?.startsWith('worktree ')) return false;
+  return normalizePath(line.slice('worktree '.length)) === normalizePath(target);
 }
 
 function registeredWorktree(target) {

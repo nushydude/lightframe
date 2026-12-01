@@ -55,7 +55,7 @@ export interface ExifData {
 export interface ImageCaption {
   text: string;
   sidecar_path: string;
-  extension: 'txt' | 'caption' | string;
+  extension: 'txt' | 'caption' | (string & {});
 }
 
 export interface EmbeddedComfyMetadata {
@@ -534,9 +534,11 @@ export async function getThumbnail(
   modifiedAt?: string,
   context?: MediaWorkContext
 ): Promise<GeneratedImageAsset> {
+  void sizeBytes;
+  void modifiedAt;
   return invokeNativeMedia<GeneratedImageAsset>(
     'get_thumbnail',
-    { ...imageReference(filePath), sizeBytes, modifiedAt },
+    { ...imageReference(filePath) },
     { priority: 'visible-thumbnail', ...context }
   );
 }

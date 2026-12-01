@@ -33,8 +33,10 @@ infrastructure change.
   explicitly authorizes delivery.
 - Do not invent issue-sync or external tracking steps; this repo's source of truth is the local
   branch plus the quality scripts in `package.json`.
-- If Rust is not installed locally, record the required local gate as blocked and report the exact
-  limitation. A later GitHub run does not replace the required local evidence or authorize delivery.
+- Missing or skipped required local gates (for example, if Rust is not installed locally) are
+  delivery blockers: record the gate as blocked and report the exact limitation. Never silently
+  delegate required local gates to GitHub Actions; a remote CI run does not replace required local
+  evidence or authorize delivery.
 
 ## Completion Checklist
 

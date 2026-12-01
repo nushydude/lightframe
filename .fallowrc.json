@@ -1,6 +1,7 @@
 {
   "entry": ["src/main.tsx", "vite.config.ts"],
   "ignorePatterns": [
+    ".agent/runtime/**",
     ".fallow/**",
     ".worktrees/**",
     "coverage/**",

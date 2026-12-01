@@ -105,7 +105,8 @@ function priorityBucket(priority: ImageWorkPriority): ImageWorkBucket {
       return 'foreground';
     case IMAGE_WORK_PRIORITY.visibleThumbnail:
       return 'visible';
-    default:
+    case IMAGE_WORK_PRIORITY.adjacentDirectional:
+    case IMAGE_WORK_PRIORITY.backgroundPreload:
       return 'background';
   }
 }

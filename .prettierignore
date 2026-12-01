@@ -3,6 +3,7 @@
 .agent/archives
 .agent/orchestration
 .agent/roadmap
+.agent/runtime
 .agent/scratch
 coverage
 dist

@@ -12,14 +12,15 @@ agent instructions.
 
 - If the change is purely internal and does not affect behavior, workflow, commands, or contributor
   expectations, no doc update is required.
-- If quality scripts, CI, or local checks change, update `CONTRIBUTING.md` and relevant `.agent/**`
-  workflows or skills.
+- If quality scripts, CI, or local checks change, update relevant `.agent/**` workflows or skills;
+  do not edit `CONTRIBUTING.md` merely to satisfy an implementation task unless explicitly requested.
 - If user-facing behavior changes, update `README.md` or another existing user-facing document when
   one clearly applies.
 
 ## Current Documentation Surfaces
 
-- Contributor workflow: `CONTRIBUTING.md`
+- Contributor workflow: `CONTRIBUTING.md` (only when explicitly requested; do not edit merely to
+  satisfy an implementation task)
 - Agent workflow: `.agent/ANTIGRAVITY.md`
 - Compliance gate: `.agent/workflows/check-compliance.md`
 - Skill-specific guidance: `.agent/skills/*/SKILL.md`
