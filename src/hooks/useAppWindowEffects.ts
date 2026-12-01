@@ -68,13 +68,7 @@ export function useRecentFoldersJumpList({
   }, [isLoaded, isMainWindow, recentFolders, updateSettings]);
 }
 
-export function useDragAndDrop({
-  setIsDragOver,
-}: {
-  openFolder: (path: string) => Promise<void>;
-  openImage: (path: string) => Promise<void>;
-  setIsDragOver: (value: boolean) => void;
-}) {
+export function useDragAndDrop({ setIsDragOver }: { setIsDragOver: (value: boolean) => void }) {
   useEffect(() => {
     let disposed = false;
     let pendingIngress: ReturnType<typeof beginSessionIngress> | undefined;

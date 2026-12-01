@@ -3,7 +3,6 @@ import type { ImageCuration } from '../types/curation';
 import { resolvePersistedImagePath } from '../services/folderSession';
 import {
   clearImageCuration as clearImageCurationCommand,
-  readCurationMetadata,
   readCurationMetadataForPaths,
   writeImageCuration,
   writeImageCurationBatch,
@@ -362,9 +361,7 @@ export const useCurationStore = create<CurationState>((set, get) => {
       set({ loadStatus: 'loading', loadError: null, errorDismissed: false });
       try {
         const metadata =
-          filePaths && filePaths.length > 0
-            ? await readCurationMetadataForPaths(filePaths)
-            : await readCurationMetadata();
+          filePaths && filePaths.length > 0 ? await readCurationMetadataForPaths(filePaths) : {};
         if (revision === nextLoadRevision) {
           const normalized = normalizeCuration(metadata);
           commitLoadedCuration(set, get, normalized, filePaths);

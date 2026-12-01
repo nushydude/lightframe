@@ -80,7 +80,6 @@ vi.mock('../services/tauriCommands', () => ({
   clearImageCuration: vi.fn(async () => undefined),
   closeSecondaryWindow: vi.fn(async () => undefined),
   openSecondaryWindow: openSecondaryWindowMock,
-  readCurationMetadata: vi.fn(async () => ({})),
   writeImageCuration: writeImageCurationMock,
   writeImageCurationBatch: writeImageCurationBatchMock,
 }));

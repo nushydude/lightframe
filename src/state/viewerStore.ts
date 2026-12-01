@@ -6,7 +6,6 @@ import {
   onSessionInvalidated,
   type FolderSessionSnapshot,
 } from '../services/folderSession';
-import { confirm } from '@tauri-apps/plugin-dialog';
 import type { ImageFile } from '../types/image';
 import { invalidateImageAsset } from '../services/imageAssetCache';
 import { invalidateThumbnail } from '../services/thumbnailCache';
@@ -15,7 +14,7 @@ import {
   GRID_THUMBNAIL_DEFAULT_SIZE,
 } from '../services/contactSheetLayout';
 import { recordImageSelectedTelemetry } from '../services/performanceTelemetry';
-import { overwriteWithCrop, saveRotatedImage } from '../services/tauriCommands';
+import { saveRotatedImage } from '../services/tauriCommands';
 import {
   getCurationFilterEmptyMessage,
   isFavoriteCuration,
@@ -28,9 +27,8 @@ import {
   clampNormalizedRect,
   type CropAspectRatioPreset,
   type NormalizedCropRect,
-  normalizedToIntegerPixelRect,
 } from '../services/cropMath';
-import { getCropSourceDimensions } from '../services/cropSourceDimensions';
+import { confirmAndOverwriteCrop } from '../services/cropOverwrite';
 
 export type ZoomMode = 'fit' | 'fill' | 'actual' | 'custom';
 type ViewMode = 'viewer' | 'grid' | 'compare';
@@ -461,28 +459,11 @@ async function overwritePendingCrop(
   cropRect: NormalizedCropRect,
   rotationDegrees: number
 ): Promise<boolean> {
-  const fileName = targetPath.replace(/\\/g, '/').split('/').pop() || targetPath;
-  const confirmed = await confirm(
-    `Overwrite the original image with this crop?\n\n${fileName}\n\nThis modifies the source file.`,
-    {
-      title: 'Overwrite Cropped Image',
-      kind: 'warning',
-    }
-  );
-  if (!confirmed) return false;
-
-  const dimensions = await getCropSourceDimensions(targetPath);
-  if (!dimensions) {
-    throw new Error('Unable to determine image dimensions for pending crop save.');
-  }
-
-  const { width, height } = dimensions;
-  await overwriteWithCrop(
+  return confirmAndOverwriteCrop({
     targetPath,
-    normalizedToIntegerPixelRect(cropRect, width, height),
-    rotationDegrees
-  );
-  return true;
+    cropRect,
+    rotationDegrees,
+  });
 }
 
 function getCommittedEditState(

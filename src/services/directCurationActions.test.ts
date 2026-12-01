@@ -15,7 +15,6 @@ const { writeImageCurationMock, writeImageCurationBatchMock } = vi.hoisted(() =>
 
 vi.mock('../services/tauriCommands', () => ({
   clearImageCuration: vi.fn(async () => undefined),
-  readCurationMetadata: vi.fn(async () => ({})),
   readCurationMetadataForPaths: vi.fn(async () => ({})),
   writeImageCuration: writeImageCurationMock,
   writeImageCurationBatch: writeImageCurationBatchMock,

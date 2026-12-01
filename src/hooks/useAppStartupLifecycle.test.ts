@@ -21,9 +21,7 @@ function startupOptions() {
     isMainWindow: true,
     isProjectorWindow: false,
     loadSettings: mocks.loadSettings,
-    openFolder: mocks.openFolder,
     openImage: mocks.openImage,
-    openImageForStartup: mocks.openImageForStartup,
     setError: mocks.setError,
   };
 }
@@ -49,9 +47,7 @@ const mocks = vi.hoisted(() => ({
   listen: vi.fn(),
   show: vi.fn(),
   loadSettings: vi.fn(),
-  openFolder: vi.fn(),
   openImage: vi.fn(),
-  openImageForStartup: vi.fn(),
   setError: vi.fn(),
 }));
 
@@ -83,9 +79,7 @@ describe('useAppStartupLifecycle', () => {
     mocks.takeStartupSession.mockResolvedValue(null);
     mocks.listen.mockResolvedValue(vi.fn());
     mocks.loadSettings.mockResolvedValue(undefined);
-    mocks.openFolder.mockResolvedValue(undefined);
     mocks.openImage.mockResolvedValue(undefined);
-    mocks.openImageForStartup.mockResolvedValue(undefined);
   });
 
   it('loads settings and resolves startup before showing the main window', async () => {
@@ -96,9 +90,7 @@ describe('useAppStartupLifecycle', () => {
         isMainWindow: true,
         isProjectorWindow: false,
         loadSettings: mocks.loadSettings,
-        openFolder: mocks.openFolder,
         openImage: mocks.openImage,
-        openImageForStartup: mocks.openImageForStartup,
         setError: mocks.setError,
       })
     );
@@ -133,9 +125,7 @@ describe('useAppStartupLifecycle', () => {
         isMainWindow: true,
         isProjectorWindow: false,
         loadSettings: mocks.loadSettings,
-        openFolder: mocks.openFolder,
         openImage: mocks.openImage,
-        openImageForStartup: mocks.openImageForStartup,
         setError: mocks.setError,
       })
     );
@@ -145,8 +135,6 @@ describe('useAppStartupLifecycle', () => {
       currentImagePath: 'C:/Images/a.png',
     });
     expect(mocks.getMatches).not.toHaveBeenCalled();
-    expect(mocks.openImageForStartup).not.toHaveBeenCalled();
-    expect(mocks.openFolder).not.toHaveBeenCalled();
   });
 
   it.each(['success', 'error'] as const)(

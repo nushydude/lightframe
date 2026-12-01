@@ -35,8 +35,6 @@ type AppLifecycleOptions = Parameters<typeof useAppStartupLifecycle>[0] &
     isSlideshowActive: boolean;
     setShowControls: (value: boolean) => void;
     setIsDragOver: (value: boolean) => void;
-    openFolder: (path: string) => Promise<void>;
-    openImage: (path: string) => Promise<void>;
     showPerformanceTelemetry: boolean;
     curationByPath: Record<string, ImageCuration>;
     favoriteCurationPaths: Set<string>;
@@ -67,8 +65,6 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     isSlideshowActive,
     setShowControls,
     setIsDragOver,
-    openFolder,
-    openImage,
     showPerformanceTelemetry,
     curationByPath,
     favoriteCurationPaths,
@@ -101,7 +97,7 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     updateSettings: options.updateSettings,
   });
   useAppWindowTitle({ isMainWindow, isProjectorWindow, currentImagePath, folderPath, appWindow });
-  useDragAndDrop({ openFolder, openImage, setIsDragOver });
+  useDragAndDrop({ setIsDragOver });
   const handleMouseMove = useControlsVisibility({
     isFullscreen,
     isSlideshowActive,

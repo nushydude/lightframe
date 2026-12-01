@@ -30,9 +30,6 @@ describe('useFolderWatcherLifecycle', () => {
         folderPath: 'C:/photos',
         autoRefreshFolder: true,
         isFolderScanning: false,
-        randomOrderRef: { current: null },
-        folderPathIndexRef: { current: new Map() },
-        applyFolderImages: vi.fn(),
         refreshFolderFromDisk: vi.fn().mockResolvedValue(undefined),
       })
     );

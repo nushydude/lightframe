@@ -4,10 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -359,50 +356,15 @@ fn write_shard(shard_path: &Path, index: &PersistedFolderIndex) -> Result<(), St
     if !safe_index_path(shard_path) {
         return Err("Folder index shard contains an alias".into());
     }
-    let parent = shard_path
-        .parent()
-        .ok_or_else(|| "Folder index shard path is missing a parent directory".to_string())?;
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("Failed to create folder index shard directory: {}", err))?;
 
-    let content = serde_json::to_vec(index)
+    let serialized = serde_json::to_string(index)
         .map_err(|err| format!("Failed to serialize folder index shard: {}", err))?;
-    if content.len() as u64 > MAX_SHARD_BYTES {
+    if serialized.len() as u64 > MAX_SHARD_BYTES {
         remove_shard(shard_path)?;
         return Ok(());
     }
-    let temp_path = unique_temp_path(shard_path);
-    write_staging_file(&temp_path, &content)?;
 
-    let backup_path = if shard_path.exists() {
-        let backup_path = unique_backup_path(shard_path);
-        if let Err(err) = fs::rename(shard_path, &backup_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!(
-                "Failed to prepare existing folder index shard for replacement: {}",
-                err
-            ));
-        }
-        Some(backup_path)
-    } else {
-        None
-    };
-
-    match fs::rename(&temp_path, shard_path) {
-        Ok(()) => {
-            if let Some(backup_path) = backup_path {
-                let _ = fs::remove_file(backup_path);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            if let Some(backup_path) = backup_path {
-                let _ = fs::rename(&backup_path, shard_path);
-            }
-            Err(format!("Failed to finalize folder index shard write: {}", err))
-        }
-    }
+    crate::atomic_file::write_text_file_atomically(shard_path, &serialized, "folder index shard")
 }
 
 fn remove_shard(shard_path: &Path) -> Result<(), String> {
@@ -415,40 +377,6 @@ fn remove_shard(shard_path: &Path) -> Result<(), String> {
 
     fs::remove_file(shard_path)
         .map_err(|err| format!("Failed to remove folder index shard: {}", err))
-}
-
-fn write_staging_file(path: &Path, content: &[u8]) -> Result<(), String> {
-    // Never follow or truncate a preexisting staging name. Cleanup is ours only
-    // after exclusive creation succeeds.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|err| format!("Failed to create temporary folder index shard: {}", err))?;
-    if let Err(err) = file.write_all(content) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(format!("Failed to write temporary folder index shard: {}", err));
-    }
-    Ok(())
-}
-
-fn unique_temp_path(shard_path: &Path) -> PathBuf {
-    static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let temp_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = process::id();
-    let file_name = shard_path.file_name().and_then(|value| value.to_str()).unwrap_or("index");
-    shard_path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, temp_id))
-}
-
-fn unique_backup_path(shard_path: &Path) -> PathBuf {
-    static BACKUP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let backup_id = BACKUP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = process::id();
-    let file_name = shard_path.file_name().and_then(|value| value.to_str()).unwrap_or("index");
-    shard_path.with_file_name(format!(".{}.{}.{}.bak", file_name, pid, backup_id))
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -474,15 +402,6 @@ mod tests {
     use super::*;
     use std::path::Path;
     use tempfile::tempdir;
-
-    #[test]
-    fn staging_collision_is_preserved_without_truncation_or_cleanup() {
-        let dir = tempdir().unwrap();
-        let staging = dir.path().join("existing-staging.tmp");
-        fs::write(&staging, b"preserve existing bytes").unwrap();
-        assert!(write_staging_file(&staging, b"replacement").is_err());
-        assert_eq!(fs::read(staging).unwrap(), b"preserve existing bytes");
-    }
 
     #[test]
     fn empty_catalog_delete_rejects_redirected_shard_directory() {

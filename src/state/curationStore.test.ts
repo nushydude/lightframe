@@ -3,13 +3,11 @@ import { useCurationStore } from './curationStore';
 import { registerSession } from '../services/folderSession';
 
 const {
-  readCurationMetadataMock,
   readCurationMetadataForPathsMock,
   writeImageCurationMock,
   writeImageCurationBatchMock,
   clearImageCurationMock,
 } = vi.hoisted(() => ({
-  readCurationMetadataMock: vi.fn(),
   readCurationMetadataForPathsMock: vi.fn(),
   writeImageCurationMock: vi.fn(),
   writeImageCurationBatchMock: vi.fn((): Promise<void> => Promise.resolve()),
@@ -17,7 +15,6 @@ const {
 }));
 
 vi.mock('../services/tauriCommands', () => ({
-  readCurationMetadata: readCurationMetadataMock,
   readCurationMetadataForPaths: readCurationMetadataForPathsMock,
   writeImageCuration: writeImageCurationMock,
   writeImageCurationBatch: writeImageCurationBatchMock,
@@ -50,7 +47,7 @@ describe('curationStore', () => {
   });
 
   it('loads curation metadata and normalizes ratings', async () => {
-    readCurationMetadataMock.mockResolvedValue({
+    readCurationMetadataForPathsMock.mockResolvedValue({
       'C:/images/one.jpg': {
         path: '',
         favorite: true,
@@ -65,7 +62,7 @@ describe('curationStore', () => {
       },
     });
 
-    await useCurationStore.getState().loadCuration();
+    await useCurationStore.getState().loadCuration(['C:/images/one.jpg', 'C:/images/two.jpg']);
 
     const state = useCurationStore.getState();
     expect(state.isLoaded).toBe(true);
@@ -163,12 +160,12 @@ describe('curationStore', () => {
   });
 
   it('merges targeted folder hydration without dropping startup records outside the folder', async () => {
-    readCurationMetadataMock.mockResolvedValue({
+    readCurationMetadataForPathsMock.mockResolvedValueOnce({
       'C:/outside.jpg': { path: 'C:/outside.jpg', favorite: true, rating: 1, updated_at: 1 },
     });
-    await useCurationStore.getState().loadCuration();
+    await useCurationStore.getState().loadCuration(['C:/outside.jpg']);
 
-    readCurationMetadataForPathsMock.mockResolvedValue({
+    readCurationMetadataForPathsMock.mockResolvedValueOnce({
       'C:/active.jpg': { path: 'C:/active.jpg', favorite: true, rating: 5, updated_at: 2 },
     });
     await useCurationStore.getState().loadCuration(['C:/active.jpg']);
@@ -198,10 +195,10 @@ describe('curationStore', () => {
         return [path, { path, favorite: true, rating: 1, updated_at: 1 }];
       })
     );
-    readCurationMetadataMock.mockResolvedValue(metadata);
+    readCurationMetadataForPathsMock.mockResolvedValue(metadata);
     writeImageCurationMock.mockResolvedValue(undefined);
 
-    await useCurationStore.getState().loadCuration();
+    await useCurationStore.getState().loadCuration(Object.keys(metadata));
     const index = useCurationStore.getState().curationIndex;
     await useCurationStore.getState().setRating('C:/library/5000.jpg', 5);
 
@@ -410,8 +407,8 @@ describe('curationStore', () => {
   });
 
   it('keeps initial-load failures separate from mutation state', async () => {
-    readCurationMetadataMock.mockRejectedValueOnce(new Error('metadata unavailable'));
-    await expect(useCurationStore.getState().loadCuration()).rejects.toThrow(
+    readCurationMetadataForPathsMock.mockRejectedValueOnce(new Error('metadata unavailable'));
+    await expect(useCurationStore.getState().loadCuration(['C:/images/one.jpg'])).rejects.toThrow(
       'metadata unavailable'
     );
     expect(useCurationStore.getState()).toMatchObject({
