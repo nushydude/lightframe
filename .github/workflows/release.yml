@@ -1,16 +1,91 @@
 name: Release
+
 on:
   push:
-    tags:
-      - 'v*'
+    branches: ['main']
+    paths:
+      - 'package.json'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/tauri.conf.json'
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Keep the GitHub release as a draft instead of publishing automatically'
+        type: boolean
+        default: false
+      force:
+        description: 'Run the release build even if the v<version> tag already exists'
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  detect-release:
+    name: Detect Release Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Verify version consistency and check existing tag
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RELEASE: ${{ inputs.force == true }}
+        run: |
+          node scripts/check-version-sync.mjs
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_RELEASE" = "true" ]; then
+              echo "Tag ${TAG} already exists, but force=true was requested."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Tag ${TAG} already exists; skipping release build."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Detected new unreleased version ${VERSION} (${TAG})."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   publish-tauri:
+    name: Build & Publish Windows Release
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true'
     permissions:
       contents: write
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -37,8 +112,29 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify version consistency
+        run: pnpm run quality:version
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+        run: |
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq .body > release-notes.md; then
+            printf 'Release %s.\n' "${RELEASE_TAG}" > release-notes.md
+          fi
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v1
@@ -47,8 +143,79 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: app-v__VERSION__
+          tagName: v__VERSION__
           releaseName: 'LightFrame v__VERSION__'
-          releaseBody: 'See the assets to download the installer.'
+          releaseBody: 'Staging release artifacts...'
           releaseDraft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ needs.detect-release.outputs.prerelease == 'true' }}
+
+      - name: Update release notes and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          KEEP_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          if [ "$KEEP_DRAFT" = "true" ]; then
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --notes-file release-notes.md
+          else
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --notes-file release-notes.md \
+              --draft=false
+          fi
+
+  publish-preview-manifest:
+    name: Sync Preview Channel Manifest
+    needs: [detect-release, publish-tauri]
+    if: >
+      needs.detect-release.outputs.should_release == 'true' &&
+      needs.detect-release.outputs.prerelease == 'true' &&
+      inputs.draft != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PREVIEW_CHANNEL_TAG: app-preview-channel
+
+    steps:
+      - name: Download prerelease updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+        run: |
+          mkdir -p preview-channel
+          gh release download "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern latest.json \
+            --dir preview-channel \
+            --clobber
+
+      - name: Publish preview channel manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$PREVIEW_CHANNEL_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --draft=false \
+              --prerelease \
+              --latest=false \
+              --title "LightFrame Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          else
+            gh release create "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --prerelease \
+              --latest=false \
+              --title "LightFrame Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          fi
+
+          gh release upload "$PREVIEW_CHANNEL_TAG" preview-channel/latest.json \
+            --repo "$GH_REPO" \
+            --clobber

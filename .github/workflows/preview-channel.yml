@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     if: >
       github.event.release.prerelease &&
-      startsWith(github.event.release.tag_name, 'app-v') &&
+      (startsWith(github.event.release.tag_name, 'v') || startsWith(github.event.release.tag_name, 'app-v')) &&
       github.event.release.tag_name != 'app-preview-channel'
     permissions:
       contents: write
