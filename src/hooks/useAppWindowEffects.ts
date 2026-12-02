@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { updateRecentFoldersJumpList } from '../services/tauriCommands';
+import { trimIdleMediaCaches, updateRecentFoldersJumpList } from '../services/tauriCommands';
 import { consumeDropSession } from '../services/folderSession';
 import { beginSessionIngress, installOpenedSession } from './useImageNavigation';
 import { applyThemePreference } from '../services/themePreference';
-import { configureImageAssetCache } from '../services/imageAssetCache';
-import { configureThumbnailCache } from '../services/thumbnailCache';
+import { configureImageAssetCache, trimIdleImageAssetCache } from '../services/imageAssetCache';
+import { configureThumbnailCache, trimIdleThumbnailCache } from '../services/thumbnailCache';
 import { getPerformanceModeProfile } from '../services/performanceMode';
 import { configureNativeMedia } from '../services/nativeMedia';
 import {
@@ -285,4 +285,67 @@ export function usePerformanceCacheConfiguration(performanceMode: PerformanceMod
 
 export function useThemePreference(theme: Parameters<typeof applyThemePreference>[0]) {
   useEffect(() => applyThemePreference(theme), [theme]);
+}
+
+const IDLE_MEMORY_TRIM_BLUR_DELAY_MS = 5000;
+
+export function useIdleMemoryTrim({
+  isMainWindow,
+  currentImagePath,
+}: {
+  isMainWindow: boolean;
+  currentImagePath: string | null;
+}) {
+  const currentImagePathRef = useRef(currentImagePath);
+  useEffect(() => {
+    currentImagePathRef.current = currentImagePath;
+  }, [currentImagePath]);
+
+  useEffect(() => {
+    if (!isMainWindow) return;
+
+    let blurTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const cancelBlurTimer = () => {
+      if (blurTimerId !== null) {
+        clearTimeout(blurTimerId);
+        blurTimerId = null;
+      }
+    };
+
+    const runIdleTrim = () => {
+      cancelBlurTimer();
+      trimIdleImageAssetCache(currentImagePathRef.current);
+      trimIdleThumbnailCache();
+      void trimIdleMediaCaches().catch(() => undefined);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        runIdleTrim();
+      } else if (document.visibilityState === 'visible') {
+        cancelBlurTimer();
+      }
+    };
+
+    const handleBlur = () => {
+      cancelBlurTimer();
+      blurTimerId = setTimeout(runIdleTrim, IDLE_MEMORY_TRIM_BLUR_DELAY_MS);
+    };
+
+    const handleFocus = () => {
+      cancelBlurTimer();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      cancelBlurTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [isMainWindow]);
 }

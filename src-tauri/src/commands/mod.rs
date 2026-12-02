@@ -1020,6 +1020,11 @@ pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, 
     Ok(thumbnails::clear_raw_native_decode_failure_cache())
 }
 
+#[tauri::command]
+pub fn trim_idle_media_caches() {
+    thumbnails::trim_tile_source_cache();
+}
+
 fn rotation_save_strategy(extension: &str, rotation_degrees: i32) -> Option<RotationSaveStrategy> {
     let normalized = rotation_degrees.rem_euclid(360);
     if normalized == 0 {

@@ -27,7 +27,7 @@ const TILE_CACHE_VERSION: &str = "tile-v2";
 const MIN_TILE_SIZE: u32 = 128;
 const MAX_TILE_SIZE: u32 = 2_048;
 const TILE_SOURCE_CACHE_VERSION: &str = "tile-source-v1";
-const DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 static CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES: AtomicU64 =
     AtomicU64::new(DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES);
 const MAX_RAW_NATIVE_DECODE_FAILURES: usize = 4_096;
@@ -1193,6 +1193,10 @@ fn invalidate_tile_source_cache() {
     guard.invalidate();
 }
 
+pub fn trim_tile_source_cache() {
+    invalidate_tile_source_cache();
+}
+
 pub fn set_tile_source_cache_limit(limit_bytes: u64) {
     CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES.store(limit_bytes, Ordering::Relaxed);
 }
@@ -1204,9 +1208,9 @@ pub fn get_tile_source_cache_limit() -> u64 {
 
 pub fn calculate_tile_cache_limit_for_performance_mode(performance_mode: &str) -> u64 {
     match performance_mode {
-        "fast" => 512 * 1024 * 1024,
-        "balanced" => 256 * 1024 * 1024,
-        "lowMemory" => 128 * 1024 * 1024,
+        "fast" => 256 * 1024 * 1024,
+        "balanced" => 128 * 1024 * 1024,
+        "lowMemory" => 64 * 1024 * 1024,
         _ => DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES,
     }
 }
@@ -4398,14 +4402,31 @@ mod tests {
     fn test_dynamic_tile_source_cache_limit() {
         let default_limit = get_tile_source_cache_limit();
         set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("fast"));
-        assert_eq!(get_tile_source_cache_limit(), 512 * 1024 * 1024);
-
-        set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("balanced"));
         assert_eq!(get_tile_source_cache_limit(), 256 * 1024 * 1024);
 
-        set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("lowMemory"));
+        set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("balanced"));
         assert_eq!(get_tile_source_cache_limit(), 128 * 1024 * 1024);
 
+        set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("lowMemory"));
+        assert_eq!(get_tile_source_cache_limit(), 64 * 1024 * 1024);
+
         set_tile_source_cache_limit(default_limit);
+    }
+
+    #[test]
+    fn test_trim_tile_source_cache_drops_cached_bytes() {
+        let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            let epoch = guard.epoch;
+            let bytes = Arc::new(vec![0u8; 4096]);
+            guard.publish(epoch, "trim-test-key".to_string(), &bytes, 1024 * 1024).unwrap();
+            assert!(guard.entry.is_some());
+        }
+
+        trim_tile_source_cache();
+
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(guard.entry.is_none());
     }
 }

@@ -302,6 +302,11 @@ export async function retryNativeCodecs(): Promise<number> {
   return invoke<number>('retry_native_codecs');
 }
 
+/** Trim idle in-memory native media caches when the window is backgrounded. */
+export async function trimIdleMediaCaches(): Promise<void> {
+  return invoke('trim_idle_media_caches');
+}
+
 /** Generate a downscaled preview image and return a cached file-backed asset */
 export async function getPreviewImage(
   filePath: string,

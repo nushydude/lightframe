@@ -3,6 +3,7 @@ import {
   listenToFolderWatcherChanges,
   unwatchFolder,
   watchFolder,
+  type FolderWatcherChange,
   type FolderWatcherPayload,
 } from '../services/tauriCommands';
 import { useViewerStore } from '../state/viewerStore';
@@ -13,6 +14,7 @@ type FolderWatcherLifecycleOptions = {
   autoRefreshFolder: boolean;
   isFolderScanning: boolean;
   refreshFolderFromDisk: () => Promise<void>;
+  applyFolderWatcherDelta?: (changes: FolderWatcherChange[]) => Promise<void>;
 };
 
 function normalizePathKey(path: string): string {
@@ -26,6 +28,7 @@ export function useFolderWatcherLifecycle({
   autoRefreshFolder,
   isFolderScanning,
   refreshFolderFromDisk,
+  applyFolderWatcherDelta,
 }: FolderWatcherLifecycleOptions) {
   const pendingWatcherRefreshFolderRef = useRef<string | null>(null);
 
@@ -44,11 +47,16 @@ export function useFolderWatcherLifecycle({
         return;
       }
 
-      // Watcher payload paths and records are untrusted hints. Only the backend
-      // refresh may add or replace authorized image identities.
+      // Watcher payload paths and records are untrusted hints. Rust validates
+      // every incremental delta path against the active session root and disk state.
+      if (!payload.requiresFullRefresh && payload.changes.length > 0 && applyFolderWatcherDelta) {
+        void applyFolderWatcherDelta(payload.changes);
+        return;
+      }
+
       void refreshFolderFromDisk();
     },
-    [refreshFolderFromDisk]
+    [applyFolderWatcherDelta, refreshFolderFromDisk]
   );
 
   const handleFolderWatcherPayloadRef = useRef(handleFolderWatcherPayload);

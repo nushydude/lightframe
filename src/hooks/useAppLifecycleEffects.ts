@@ -6,6 +6,7 @@ import {
   useAppWindowTitle,
   useControlsVisibility,
   useDragAndDrop,
+  useIdleMemoryTrim,
   useMarkedSelectionPersistence,
   usePerformanceCacheConfiguration,
   useRecentFoldersJumpList,
@@ -85,6 +86,7 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     updateSettings: options.updateSettings,
   });
   usePerformanceCacheConfiguration(performanceMode);
+  useIdleMemoryTrim({ isMainWindow, currentImagePath });
   useEffect(() => {
     setDefaultZoomMode(isProjectorWindow ? 'fit' : defaultFitMode);
   }, [defaultFitMode, isProjectorWindow, setDefaultZoomMode]);

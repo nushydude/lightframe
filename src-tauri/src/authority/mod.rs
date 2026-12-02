@@ -7,7 +7,7 @@ mod tests;
 use crate::commands::{
     image_file_from_metadata, image_file_from_path, is_supported_image_path, ImageFile,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
@@ -78,6 +78,28 @@ fn directory(path: &Path) -> Result<PathBuf, String> {
         return Err(error("NOT_DIRECTORY"));
     }
     Ok(path)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderDeltaChangeKind {
+    Added,
+    Removed,
+    Modified,
+    Renamed,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDeltaChange {
+    pub kind: FolderDeltaChangeKind,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+enum VerifiedDeltaOp {
+    Remove(PathBuf),
+    Upsert { key: PathBuf, path: PathBuf, metadata: ImageFile, preserve_existing_id: bool },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -359,6 +381,117 @@ impl Authority {
         session.selected = candidate.selected;
         session.complete = candidate.complete;
         Ok(())
+    }
+    pub fn apply_delta(
+        &self,
+        window: &str,
+        session_id: &str,
+        changes: &[FolderDeltaChange],
+    ) -> Result<Snapshot, String> {
+        main_only(window)?;
+        let (root, refresh_ticket, refresh_generation) = {
+            let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, true)?;
+            session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
+            session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
+            (session.root.clone(), session.refresh_ticket, session.refresh_generation)
+        };
+
+        let root_key = path_key(&root);
+        let mut verified_ops = Vec::with_capacity(changes.len());
+        for change in changes {
+            match change.kind {
+                FolderDeltaChangeKind::Removed => {
+                    if let Some(key) =
+                        verify_delta_path_for_removal(&root, &root_key, &change.path)?
+                    {
+                        verified_ops.push(VerifiedDeltaOp::Remove(key));
+                    }
+                }
+                FolderDeltaChangeKind::Added | FolderDeltaChangeKind::Modified => {
+                    if let Some(op) =
+                        verify_delta_path_for_upsert(&root, &root_key, &change.path, true)?
+                    {
+                        verified_ops.push(op);
+                    }
+                }
+                FolderDeltaChangeKind::Renamed => {
+                    let old_path =
+                        change.old_path.as_deref().ok_or_else(|| error("INVALID_DELTA"))?;
+                    if let Some(old_key) =
+                        verify_delta_path_for_removal(&root, &root_key, old_path)?
+                    {
+                        verified_ops.push(VerifiedDeltaOp::Remove(old_key));
+                    }
+                    if let Some(op) =
+                        verify_delta_path_for_upsert(&root, &root_key, &change.path, false)?
+                    {
+                        verified_ops.push(op);
+                    }
+                }
+            }
+        }
+
+        let mut result = {
+            let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, true)?;
+            if session.refresh_ticket != refresh_ticket
+                || self.open_generation.load(Ordering::SeqCst) != refresh_generation
+            {
+                return Err(error("OPEN_SUPERSEDED"));
+            }
+
+            let mut id_by_key: HashMap<PathBuf, String> = session
+                .images
+                .iter()
+                .map(|(image_id, record)| (path_key(&record.path), image_id.clone()))
+                .collect();
+
+            for op in verified_ops {
+                match op {
+                    VerifiedDeltaOp::Remove(key) => {
+                        if let Some(old_id) = id_by_key.remove(&key) {
+                            session.images.remove(&old_id);
+                        }
+                    }
+                    VerifiedDeltaOp::Upsert { key, path, metadata, preserve_existing_id } => {
+                        let image_id = if preserve_existing_id {
+                            if let Some(existing_id) = id_by_key.get(&key) {
+                                existing_id.clone()
+                            } else {
+                                let fresh_id = id();
+                                id_by_key.insert(key, fresh_id.clone());
+                                fresh_id
+                            }
+                        } else {
+                            if let Some(old_id) = id_by_key.remove(&key) {
+                                session.images.remove(&old_id);
+                            }
+                            let fresh_id = id();
+                            id_by_key.insert(key, fresh_id.clone());
+                            fresh_id
+                        };
+                        session
+                            .images
+                            .insert(image_id, ImageRecord { path, source_metadata: metadata });
+                    }
+                }
+            }
+
+            if session
+                .selected
+                .as_ref()
+                .is_some_and(|selected| !session.images.contains_key(selected))
+            {
+                session.selected = None;
+            }
+            collect_snapshot(session)
+        };
+
+        sort_snapshot(&mut result);
+        Ok(result)
     }
     pub fn close(&self, window: &str, session_id: &str) -> Result<(), String> {
         self.close_with_policy(window, session_id, false)
@@ -729,6 +862,85 @@ fn active_identity<'a>(
     session.used = Instant::now();
     Ok(session)
 }
+fn is_direct_child_of_root(root: &Path, root_key: &Path, canonical_path: &Path) -> bool {
+    contained(root, canonical_path)
+        && canonical_path.parent().is_some_and(|parent| path_key(parent) == *root_key)
+}
+
+fn verify_missing_direct_child_key(root_key: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw_path);
+    if raw_path.is_empty()
+        || path.components().any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(error("PATH_DENIED"));
+    }
+    let file_name = path.file_name().ok_or_else(|| error("PATH_DENIED"))?;
+    let parent = path.parent().ok_or_else(|| error("PATH_DENIED"))?;
+    let canonical_parent = canonical(parent).map_err(|_| error("PATH_DENIED"))?;
+    if path_key(&canonical_parent) != *root_key {
+        return Err(error("PATH_DENIED"));
+    }
+    Ok(path_key(&canonical_parent.join(file_name)))
+}
+
+fn verify_delta_path_for_removal(
+    root: &Path,
+    root_key: &Path,
+    raw_path: &str,
+) -> Result<Option<PathBuf>, String> {
+    if raw_path.is_empty() {
+        return Err(error("PATH_DENIED"));
+    }
+    let path = Path::new(raw_path);
+    match canonical(path) {
+        Ok(canonical_path) => {
+            if !is_direct_child_of_root(root, root_key, &canonical_path) {
+                return Err(error("PATH_DENIED"));
+            }
+            if image_file_from_path(&canonical_path).is_none() {
+                Ok(Some(path_key(&canonical_path)))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(Some(verify_missing_direct_child_key(root_key, raw_path)?)),
+    }
+}
+
+fn verify_delta_path_for_upsert(
+    root: &Path,
+    root_key: &Path,
+    raw_path: &str,
+    preserve_existing_id: bool,
+) -> Result<Option<VerifiedDeltaOp>, String> {
+    if raw_path.is_empty() {
+        return Err(error("PATH_DENIED"));
+    }
+    let path = Path::new(raw_path);
+    match canonical(path) {
+        Ok(canonical_path) => {
+            if !is_direct_child_of_root(root, root_key, &canonical_path) {
+                return Err(error("PATH_DENIED"));
+            }
+            let key = path_key(&canonical_path);
+            if let Some(metadata) = image_file_from_path(&canonical_path) {
+                Ok(Some(VerifiedDeltaOp::Upsert {
+                    key,
+                    path: canonical_path,
+                    metadata,
+                    preserve_existing_id,
+                }))
+            } else {
+                Ok(Some(VerifiedDeltaOp::Remove(key)))
+            }
+        }
+        Err(_) => {
+            let key = verify_missing_direct_child_key(root_key, raw_path)?;
+            Ok(Some(VerifiedDeltaOp::Remove(key)))
+        }
+    }
+}
+
 fn scan(session: &mut Session, selected: Option<&Path>) -> Result<Snapshot, String> {
     let root_key = path_key(&session.root);
     let candidates = fs::read_dir(&session.root)
