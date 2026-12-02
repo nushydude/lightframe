@@ -181,6 +181,23 @@ pub async fn refresh_folder_session(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+pub async fn apply_folder_delta(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Authority>,
+    session_id: String,
+    changes: Vec<super::FolderDeltaChange>,
+) -> Result<Snapshot, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snapshot = state.apply_delta(window.label(), &session_id, &changes)?;
+        persist_snapshot(&app, &snapshot);
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 pub async fn close_folder_session(
     window: WebviewWindow,
     state: State<'_, Authority>,

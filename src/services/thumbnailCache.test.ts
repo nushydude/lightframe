@@ -14,10 +14,18 @@ const getThumbnailMock = vi.fn<
   }>
 >();
 
+const retainDecodedImageMock = vi.fn((url: string) => ({ url }) as unknown as HTMLImageElement);
+const releaseRetainedDecodedImageMock = vi.fn();
+
 vi.mock('./tauriCommands', () => ({
   generatedImageAssetToUrl: (asset: { file_path: string; cache_key: string }) =>
     `asset://localhost/${asset.file_path}?v=${encodeURIComponent(asset.cache_key)}`,
   getThumbnail: getThumbnailMock,
+}));
+
+vi.mock('./retainedImage', () => ({
+  retainDecodedImage: retainDecodedImageMock,
+  releaseRetainedDecodedImage: releaseRetainedDecodedImageMock,
 }));
 
 function createDeferred<T>() {
@@ -681,6 +689,82 @@ describe('thumbnailCache', () => {
     expect(speculativeLoaded).not.toHaveBeenCalled();
     expect(getThumbnailMock.mock.calls.filter(([path]) => path === target)).toHaveLength(1);
     expect(imageWorkScheduler.getSnapshot()).toMatchObject({ queueDepth: 0, inFlight: 0 });
+    clearThumbnailCacheForTests();
+  });
+
+  it('releases retained decoded handles for non-visible thumbnails while preserving URL hits', async () => {
+    const {
+      clearThumbnailCacheForTests,
+      evictThumbnailsExcept,
+      getCachedThumbnail,
+      loadThumbnail,
+    } = await loadThumbnailCacheModule();
+    clearThumbnailCacheForTests();
+    releaseRetainedDecodedImageMock.mockClear();
+    retainDecodedImageMock.mockClear();
+
+    getThumbnailMock
+      .mockResolvedValueOnce({ file_path: 'C:/cache/vis.jpg', cache_key: 'VIS' })
+      .mockResolvedValueOnce({ file_path: 'C:/cache/off.jpg', cache_key: 'OFF' });
+
+    const visUrl = await loadThumbnail('C:/images/vis.jpg');
+    const offUrl = await loadThumbnail('C:/images/off.jpg');
+    const visHandle = retainDecodedImageMock.mock.results[0]?.value;
+    const offHandle = retainDecodedImageMock.mock.results[1]?.value;
+
+    evictThumbnailsExcept(
+      new Set(['C:/images/vis.jpg', 'C:/images/off.jpg']),
+      undefined,
+      new Set(['C:/images/vis.jpg'])
+    );
+
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(1);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(offHandle);
+    expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(visHandle);
+
+    // Both cached disk-asset URLs remain available without re-invoking IPC.
+    expect(getCachedThumbnail('C:/images/vis.jpg')).toBe(visUrl);
+    expect(getCachedThumbnail('C:/images/off.jpg')).toBe(offUrl);
+    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
+
+    clearThumbnailCacheForTests();
+  });
+
+  it('trimIdleThumbnailCache releases all retained thumbnail handles while preserving cached URLs', async () => {
+    const {
+      clearThumbnailCacheForTests,
+      getCachedThumbnail,
+      loadThumbnail,
+      trimIdleThumbnailCache,
+    } = await loadThumbnailCacheModule();
+    clearThumbnailCacheForTests();
+    releaseRetainedDecodedImageMock.mockClear();
+    retainDecodedImageMock.mockClear();
+
+    getThumbnailMock
+      .mockResolvedValueOnce({ file_path: 'C:/cache/t1.jpg', cache_key: 'T1' })
+      .mockResolvedValueOnce({ file_path: 'C:/cache/t2.jpg', cache_key: 'T2' });
+
+    const url1 = await loadThumbnail('C:/images/t1.jpg');
+    const url2 = await loadThumbnail('C:/images/t2.jpg');
+    const handle1 = retainDecodedImageMock.mock.results[0]?.value;
+    const handle2 = retainDecodedImageMock.mock.results[1]?.value;
+
+    trimIdleThumbnailCache();
+
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(2);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle1);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle2);
+
+    // Cached URLs still hit without invoking IPC.
+    expect(getCachedThumbnail('C:/images/t1.jpg')).toBe(url1);
+    expect(getCachedThumbnail('C:/images/t2.jpg')).toBe(url2);
+    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
+
+    // Repeating idle trim is a no-op once handles are released.
+    trimIdleThumbnailCache();
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(2);
+
     clearThumbnailCacheForTests();
   });
 });

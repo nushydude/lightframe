@@ -210,7 +210,11 @@ function maybePruneEntries<T>(cache: Map<string, T>, keepPaths: Set<string>): vo
 }
 
 function releasePreviewAssetEntry(entry: PreviewAssetEntry): void {
+  if (!entry.retainedImage) {
+    return;
+  }
   releaseRetainedDecodedImage(entry.retainedImage);
+  entry.retainedImage = undefined;
 }
 
 function retainPreviewAssetEntry(entry: PreviewAssetEntry): void {
@@ -610,6 +614,11 @@ export function trimImageAssetCache(
 
   trimCacheEntries(fullImageAssetCache, keepPaths, maxEntries);
   enforcePreviewBudget(latestProtectedPreviewPaths);
+  for (const [path, entry] of previewImageAssetCache.entries()) {
+    if (!latestProtectedPreviewPaths.has(path) && entry.retainedImage) {
+      releasePreviewAssetEntry(entry);
+    }
+  }
   const cancelKeepPaths = options?.cancelOutsidePaths ?? keepPaths;
   imageWorkScheduler.cancelQueued(
     (task) =>
@@ -620,4 +629,12 @@ export function trimImageAssetCache(
   );
   syncImageAssetTelemetry();
   pruneMutationVersionHistory();
+}
+
+export function trimIdleImageAssetCache(keepCurrentPath: string | null): void {
+  for (const [path, entry] of previewImageAssetCache.entries()) {
+    if (path !== keepCurrentPath && entry.retainedImage) {
+      releasePreviewAssetEntry(entry);
+    }
+  }
 }

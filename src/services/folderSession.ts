@@ -16,6 +16,11 @@ export interface ResourceGrant {
   grantId: string;
   path: string;
 }
+export interface FolderDeltaChangeInput {
+  kind: 'added' | 'removed' | 'modified' | 'renamed';
+  path: string;
+  oldPath?: string | null;
+}
 let sessionRevision = 0;
 const sessions = new Map<string, FolderSessionSnapshot>();
 const imagesByPath = new Map<string, ImageReference>();
@@ -127,6 +132,12 @@ export async function getFolderSession(sessionId: string) {
 }
 export async function refreshFolderSession(sessionId: string) {
   return invoke<FolderSessionSnapshot>('refresh_folder_session', { sessionId });
+}
+export async function applyFolderDeltaSession(
+  sessionId: string,
+  changes: FolderDeltaChangeInput[]
+) {
+  return invoke<FolderSessionSnapshot>('apply_folder_delta', { sessionId, changes });
 }
 export async function closeFolderSession(sessionId: string, options?: { discardOnly: boolean }) {
   if (sessions.has(sessionId)) {

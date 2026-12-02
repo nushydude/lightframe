@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import {
+  applyFolderDeltaSession,
   openFileSession,
   openFolderSession,
   replaceSessionImages,
@@ -8,7 +9,12 @@ import {
 } from '../services/folderSession';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { ImageFile } from '../types/image';
-import { readFolderIndex, refreshFolderIndex, scanFolder } from '../services/tauriCommands';
+import {
+  readFolderIndex,
+  refreshFolderIndex,
+  scanFolder,
+  type FolderWatcherChange,
+} from '../services/tauriCommands';
 import { invalidateImageAsset } from '../services/imageAssetCache';
 import { invalidateThumbnail } from '../services/thumbnailCache';
 import { sortImages } from '../services/imageSorting';
@@ -35,6 +41,62 @@ import { useFolderWatcherLifecycle } from './useFolderWatcherLifecycle';
 
 function normalizePathKey(path: string): string {
   return path;
+}
+
+const isWindowsLikePath = (path: string): boolean => /^[a-z]:[\\/]|^\\\\/i.test(path);
+const windowsLookupKey = (path: string): string => path.replace(/\\/g, '/').toLowerCase();
+
+function createCanonicalPathResolver(
+  paths: Iterable<string>
+): (rawPath: string) => string | undefined {
+  const exactPaths = new Set<string>();
+  const windowsAliases = new Map<string, string | null>();
+  for (const path of paths) {
+    exactPaths.add(path);
+    if (isWindowsLikePath(path)) {
+      const alias = windowsLookupKey(path);
+      const previous = windowsAliases.get(alias);
+      windowsAliases.set(alias, previous === undefined || previous === path ? path : null);
+    }
+  }
+  return (rawPath: string) => {
+    if (exactPaths.has(rawPath)) return rawPath;
+    if (!isWindowsLikePath(rawPath)) return undefined;
+    const resolved = windowsAliases.get(windowsLookupKey(rawPath));
+    return resolved ?? undefined;
+  };
+}
+
+function collectWatcherDeltaPaths(
+  changes: FolderWatcherChange[],
+  previousImagesByPath: Map<string, ImageFile>,
+  sortedImages: ImageFile[]
+): { invalidatedPaths: Set<string>; discoveredPaths: string[] } {
+  const resolvePreviousPath = createCanonicalPathResolver(
+    Array.from(previousImagesByPath.values(), (image) => image.path)
+  );
+  const resolveSortedPath = createCanonicalPathResolver(sortedImages.map((image) => image.path));
+
+  const invalidatedPaths = new Set<string>();
+  const addInvalidatedPath = (rawPath: string) => {
+    const previousMatch = resolvePreviousPath(rawPath);
+    const sortedMatch = resolveSortedPath(rawPath);
+    if (previousMatch) invalidatedPaths.add(previousMatch);
+    if (sortedMatch) invalidatedPaths.add(sortedMatch);
+    if (!previousMatch && !sortedMatch) invalidatedPaths.add(rawPath);
+  };
+
+  const discoveredPaths = new Set<string>();
+  for (const change of changes) {
+    addInvalidatedPath(change.path);
+    if (change.oldPath) addInvalidatedPath(change.oldPath);
+    if (change.kind === 'added' || change.kind === 'renamed') {
+      const canonicalPath = resolveSortedPath(change.path);
+      if (canonicalPath) discoveredPaths.add(canonicalPath);
+    }
+  }
+
+  return { invalidatedPaths, discoveredPaths: Array.from(discoveredPaths) };
 }
 
 function rememberOpenedFolder(folderPath: string) {
@@ -815,6 +877,77 @@ export function useImageNavigation() {
     ]
   );
 
+  const applyFolderWatcherDelta = useCallback(
+    async (changes: FolderWatcherChange[]) => {
+      const snapshot = getFolderRefreshSnapshot();
+      const sessionId = useViewerStore.getState().sessionId;
+      if (!snapshot || !sessionId || changes.length === 0) {
+        await refreshFolderFromDisk();
+        return;
+      }
+
+      const loadGeneration = beginLoadGeneration();
+      let fellBackToFullRefresh = false;
+
+      try {
+        setFolderScanning(true);
+
+        const deltaChanges = changes.map((change) => ({
+          kind: change.kind,
+          path: change.path,
+          ...(change.oldPath ? { oldPath: change.oldPath } : {}),
+        }));
+        const updatedSnapshot = await applyFolderDeltaSession(sessionId, deltaChanges);
+        if (!isCurrentGeneration(loadGeneration)) return;
+
+        const sortedImages = applyActiveSortOrder(
+          updatedSnapshot.images,
+          snapshot.activeFolderPath
+        );
+        if (!isCurrentGeneration(loadGeneration)) return;
+
+        const { invalidatedPaths, discoveredPaths } = collectWatcherDeltaPaths(
+          changes,
+          snapshot.previousImagesByPath,
+          sortedImages
+        );
+        invalidateFolderRefreshAssets(invalidatedPaths, snapshot.previousImagePath);
+
+        applyFolderImages(sortedImages, {
+          emptyMessage: 'No supported images found in the current folder',
+          preferredIndex: snapshot.previousIndex,
+          preferredPath: snapshot.previousImagePath,
+          preserveLiveSelection: true,
+        });
+
+        if (discoveredPaths.length > 0) {
+          void useCurationStore
+            .getState()
+            .loadCuration(discoveredPaths)
+            .catch(() => undefined);
+        }
+      } catch (err) {
+        if (isCurrentGeneration(loadGeneration)) {
+          console.warn('Incremental folder delta failed, falling back to full refresh:', err);
+          fellBackToFullRefresh = true;
+          await refreshFolderFromDisk();
+        }
+      } finally {
+        if (!fellBackToFullRefresh && isCurrentGeneration(loadGeneration)) {
+          setFolderScanning(false);
+        }
+      }
+    },
+    [
+      applyActiveSortOrder,
+      applyFolderImages,
+      beginLoadGeneration,
+      isCurrentGeneration,
+      refreshFolderFromDisk,
+      setFolderScanning,
+    ]
+  );
+
   /** Rescan current folder and preserve selection when possible */
   const refreshFolder = useCallback(async () => {
     await refreshFolderFromDisk();
@@ -834,6 +967,7 @@ export function useImageNavigation() {
     autoRefreshFolder,
     isFolderScanning,
     refreshFolderFromDisk,
+    applyFolderWatcherDelta,
   });
 
   /** Navigate to the next image */

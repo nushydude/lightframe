@@ -875,3 +875,163 @@ fn output_grants_are_consumed_after_write_and_non_sidecar_ops_skip_sidecar_check
     // root canonical + directory canonical + validate_root + 1 supported candidate (not ignored.txt)
     assert!(CANONICAL_CALLS.with(|calls| calls.get()) <= 4);
 }
+
+#[test]
+fn apply_delta_handles_add_modify_remove_and_rename_with_identity_invariants() {
+    let root = tempdir().unwrap();
+    let alpha = image(root.path(), "alpha.png");
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+    assert_eq!(opened.images.len(), 1);
+    let alpha_id = opened.images[0].image_id.clone();
+
+    // 1. Add beta.png -> mints new opaque id.
+    let beta = image(root.path(), "beta.png");
+    let after_add = state
+        .apply_delta(
+            "main",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Added,
+                path: beta.to_string_lossy().into_owned(),
+                old_path: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_add.images.len(), 2);
+    assert_eq!(after_add.images[0].image.file_name, "alpha.png");
+    assert_eq!(after_add.images[0].image_id, alpha_id);
+    let beta_id = after_add.images[1].image_id.clone();
+    assert_ne!(beta_id, alpha_id);
+    assert!(uuid::Uuid::parse_str(&beta_id).is_ok());
+
+    // 2. Modify alpha.png -> preserves image_id and updates size_bytes from disk.
+    fs::write(&alpha, b"updated synthetic image bytes").unwrap();
+    let after_modify = state
+        .apply_delta(
+            "main",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Modified,
+                path: alpha.to_string_lossy().into_owned(),
+                old_path: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_modify.images.len(), 2);
+    assert_eq!(after_modify.images[0].image_id, alpha_id);
+    assert_eq!(after_modify.images[0].image.size_bytes, 29);
+
+    // 3. Rename beta.png -> gamma.png mints a fresh image_id and revokes beta_id.
+    let gamma = root.path().join("gamma.png");
+    fs::rename(&beta, &gamma).unwrap();
+    let after_rename = state
+        .apply_delta(
+            "main",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Renamed,
+                path: gamma.to_string_lossy().into_owned(),
+                old_path: Some(beta.to_string_lossy().into_owned()),
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_rename.images.len(), 2);
+    assert_eq!(after_rename.images[1].image.file_name, "gamma.png");
+    let gamma_id = after_rename.images[1].image_id.clone();
+    assert_ne!(gamma_id, beta_id);
+    assert!(state.image("main", &opened.session_id, &beta_id, false).is_err());
+    assert!(state.image("main", &opened.session_id, &gamma_id, false).is_ok());
+
+    // 4. Remove alpha.png -> ignored if still on disk, removed once deleted.
+    let still_present = state
+        .apply_delta(
+            "main",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Removed,
+                path: alpha.to_string_lossy().into_owned(),
+                old_path: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(still_present.images.len(), 2);
+
+    fs::remove_file(&alpha).unwrap();
+    let after_remove = state
+        .apply_delta(
+            "main",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Removed,
+                path: alpha.to_string_lossy().into_owned(),
+                old_path: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_remove.images.len(), 1);
+    assert_eq!(after_remove.images[0].image.file_name, "gamma.png");
+    assert!(state.image("main", &opened.session_id, &alpha_id, false).is_err());
+}
+
+#[test]
+fn apply_delta_rejects_secondary_window_out_of_root_traversal_and_directory_alias_escapes() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let inside = image(root.path(), "inside.png");
+    let external = image(outside.path(), "secret.png");
+    let subdir = root.path().join("nested");
+    fs::create_dir(&subdir).unwrap();
+    let nested = image(&subdir, "nested.png");
+    let alias = root.path().join("escape");
+    directory_alias(&alias, outside.path());
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    // Secondary window is denied.
+    assert!(state
+        .apply_delta(
+            "secondary",
+            &opened.session_id,
+            &[FolderDeltaChange {
+                kind: FolderDeltaChangeKind::Modified,
+                path: inside.to_string_lossy().into_owned(),
+                old_path: None,
+            }],
+        )
+        .unwrap_err()
+        .contains("WINDOW_DENIED"));
+
+    // Out-of-root, traversal, nested subdirectory, and junction alias paths are all rejected.
+    let traversal = root.path().join("..").join("secret.png");
+    let escaped_via_alias = alias.join("secret.png");
+    for bad_path in [&external, &nested, &traversal, &escaped_via_alias] {
+        for kind in [
+            FolderDeltaChangeKind::Added,
+            FolderDeltaChangeKind::Modified,
+            FolderDeltaChangeKind::Removed,
+        ] {
+            let err = state
+                .apply_delta(
+                    "main",
+                    &opened.session_id,
+                    &[FolderDeltaChange {
+                        kind,
+                        path: bad_path.to_string_lossy().into_owned(),
+                        old_path: None,
+                    }],
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("PATH_DENIED"),
+                "expected PATH_DENIED for {bad_path:?} ({kind:?}), got {err}"
+            );
+        }
+    }
+
+    // Original session state remains untouched.
+    let current = state.snapshot("main", &opened.session_id, false).unwrap();
+    assert_eq!(current.images.len(), 1);
+    assert_eq!(current.images[0].image.file_name, "inside.png");
+}

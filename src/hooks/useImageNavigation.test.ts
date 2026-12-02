@@ -7,11 +7,13 @@ import {
   getParentFolder,
   listenToFolderWatcherChanges,
   moveToTrash,
+  readCurationMetadataForPaths,
   readFolderIndex,
   refreshFolderIndex,
   scanFolder,
   type FolderWatcherPayload,
 } from '../services/tauriCommands';
+import { applyFolderDeltaSession } from '../services/folderSession';
 import { deleteCurrentImage } from '../services/viewerActions';
 import { invalidateThumbnail } from '../services/thumbnailCache';
 import { invalidateImageAsset } from '../services/imageAssetCache';
@@ -44,6 +46,16 @@ vi.mock(import('../services/folderSession'), async (original) => {
   return {
     ...actual,
     closeFolderSession: vi.fn().mockResolvedValue(undefined),
+    applyFolderDeltaSession: vi.fn(async (sessionId: string) => {
+      const folderPath = sessionId.replace(/^session-/, '');
+      const images = (await commands.refreshFolderIndex(folderPath)) ?? [];
+      return {
+        sessionId,
+        folderPath,
+        images,
+        needsRefresh: false,
+      };
+    }),
     openFolderSession: vi.fn(async (path?: string) => {
       const folderPath = path ?? (await dialog.open({ directory: true, multiple: false }));
       if (!folderPath || typeof folderPath !== 'string') return null;
@@ -1722,5 +1734,287 @@ describe('useImageNavigation', () => {
     });
     expect(useViewerStore.getState().currentImagePath).toBe('c:/test/img2.jpg');
     expect(useViewerStore.getState().currentIndex).toBe(0);
+  });
+
+  it('applies incremental watcher deltas via applyFolderDeltaSession and invalidates only changed paths', async () => {
+    const initialImages = [
+      {
+        image_id: 'id-a',
+        path: 'c:/test/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        image_id: 'id-b',
+        path: 'c:/test/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+    ];
+    const updatedImages = [
+      ...initialImages,
+      {
+        image_id: 'id-c',
+        path: 'c:/test/c.jpg',
+        file_name: 'c.jpg',
+        extension: 'jpg',
+        size_bytes: 300,
+        modified_at: '3000',
+      },
+    ];
+    let watcherHandler: ((payload: FolderWatcherPayload) => void) | undefined;
+    vi.mocked(listenToFolderWatcherChanges).mockImplementation(async (handler) => {
+      watcherHandler = handler;
+      return () => undefined;
+    });
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockResolvedValue(initialImages);
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        autoRefreshFolder: true,
+        sortOrder: 'name',
+        sortDirection: 'ascending',
+      },
+    });
+
+    const { result } = renderHook(() => useImageNavigation());
+    await act(async () => {
+      await result.current.openFolder('c:/test');
+    });
+    await waitFor(() => expect(useViewerStore.getState().isFolderScanning).toBe(false));
+    await waitFor(() => expect(watcherHandler).toBeDefined());
+
+    vi.mocked(refreshFolderIndex).mockClear();
+    vi.mocked(invalidateImageAsset).mockClear();
+    vi.mocked(invalidateThumbnail).mockClear();
+    vi.mocked(readCurationMetadataForPaths).mockClear();
+    vi.mocked(applyFolderDeltaSession).mockResolvedValueOnce({
+      sessionId: 'session-c:/test',
+      folderPath: 'c:/test',
+      images: updatedImages,
+      needsRefresh: false,
+    });
+
+    act(() => {
+      watcherHandler?.({
+        folderPath: 'c:/test',
+        changes: [{ kind: 'added', path: 'c:/test/c.jpg', image: updatedImages[2] }],
+        requiresFullRefresh: false,
+      });
+    });
+
+    await waitFor(() => {
+      expect(useViewerStore.getState().images.map((image) => image.path)).toEqual([
+        'c:/test/a.jpg',
+        'c:/test/b.jpg',
+        'c:/test/c.jpg',
+      ]);
+    });
+    expect(applyFolderDeltaSession).toHaveBeenCalledWith('session-c:/test', [
+      { kind: 'added', path: 'c:/test/c.jpg' },
+    ]);
+    expect(refreshFolderIndex).not.toHaveBeenCalled();
+    expect(invalidateImageAsset).toHaveBeenCalledTimes(1);
+    expect(invalidateImageAsset).toHaveBeenCalledWith('c:/test/c.jpg');
+    expect(invalidateThumbnail).toHaveBeenCalledTimes(1);
+    expect(invalidateThumbnail).toHaveBeenCalledWith('c:/test/c.jpg');
+    expect(readCurationMetadataForPaths).toHaveBeenCalledWith(['c:/test/c.jpg']);
+  });
+
+  it('falls back to full folder refresh when incremental delta application fails', async () => {
+    const initialImages = [
+      {
+        image_id: 'id-a',
+        path: 'c:/test/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+    ];
+    const fallbackImages = [
+      ...initialImages,
+      {
+        image_id: 'id-b',
+        path: 'c:/test/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+    ];
+    let watcherHandler: ((payload: FolderWatcherPayload) => void) | undefined;
+    vi.mocked(listenToFolderWatcherChanges).mockImplementation(async (handler) => {
+      watcherHandler = handler;
+      return () => undefined;
+    });
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockResolvedValue(initialImages);
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        autoRefreshFolder: true,
+        sortOrder: 'name',
+        sortDirection: 'ascending',
+      },
+    });
+
+    const { result } = renderHook(() => useImageNavigation());
+    await act(async () => {
+      await result.current.openFolder('c:/test');
+    });
+    await waitFor(() => expect(useViewerStore.getState().isFolderScanning).toBe(false));
+    await waitFor(() => expect(watcherHandler).toBeDefined());
+
+    vi.mocked(refreshFolderIndex).mockClear();
+    vi.mocked(refreshFolderIndex).mockResolvedValueOnce(fallbackImages);
+    vi.mocked(applyFolderDeltaSession).mockRejectedValueOnce(new Error('AUTHORITY_PATH_DENIED'));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      act(() => {
+        watcherHandler?.({
+          folderPath: 'c:/test',
+          changes: [{ kind: 'added', path: 'c:/test/b.jpg', image: null }],
+          requiresFullRefresh: false,
+        });
+      });
+
+      await waitFor(() => {
+        expect(useViewerStore.getState().images.map((image) => image.path)).toEqual([
+          'c:/test/a.jpg',
+          'c:/test/b.jpg',
+        ]);
+      });
+      expect(refreshFolderIndex).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('resolves canonical Windows session paths when watcher delta casing or slashes differ', async () => {
+    const initialImages = [
+      {
+        image_id: 'id-a',
+        path: 'C:\\Test\\Alpha.JPG',
+        file_name: 'Alpha.JPG',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        image_id: 'id-b',
+        path: 'C:\\Test\\Beta.JPG',
+        file_name: 'Beta.JPG',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+    ];
+    const updatedImages = [
+      {
+        image_id: 'id-a',
+        path: 'C:\\Test\\Alpha.JPG',
+        file_name: 'Alpha.JPG',
+        extension: 'jpg',
+        size_bytes: 150,
+        modified_at: '1500',
+      },
+      {
+        image_id: 'id-c',
+        path: 'C:\\Test\\Gamma.JPG',
+        file_name: 'Gamma.JPG',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2500',
+      },
+      {
+        image_id: 'id-d',
+        path: 'C:\\Test\\Delta.JPG',
+        file_name: 'Delta.JPG',
+        extension: 'jpg',
+        size_bytes: 300,
+        modified_at: '3000',
+      },
+    ];
+
+    let watcherHandler: ((payload: FolderWatcherPayload) => void) | undefined;
+    vi.mocked(listenToFolderWatcherChanges).mockImplementation(async (handler) => {
+      watcherHandler = handler;
+      return () => undefined;
+    });
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockResolvedValue(initialImages);
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        autoRefreshFolder: true,
+        sortOrder: 'name',
+        sortDirection: 'ascending',
+      },
+    });
+
+    const { result } = renderHook(() => useImageNavigation());
+    await act(async () => {
+      await result.current.openFolder('C:\\Test');
+    });
+    await waitFor(() => expect(useViewerStore.getState().isFolderScanning).toBe(false));
+    await waitFor(() => expect(watcherHandler).toBeDefined());
+    expect(useViewerStore.getState().currentImagePath).toBe('C:\\Test\\Alpha.JPG');
+
+    useViewerStore.setState({ cacheBuster: 1 });
+    vi.mocked(invalidateImageAsset).mockClear();
+    vi.mocked(invalidateThumbnail).mockClear();
+    vi.mocked(readCurationMetadataForPaths).mockClear();
+    vi.mocked(applyFolderDeltaSession).mockResolvedValueOnce({
+      sessionId: 'session-C:\\Test',
+      folderPath: 'C:\\Test',
+      images: updatedImages,
+      needsRefresh: false,
+    });
+
+    act(() => {
+      watcherHandler?.({
+        folderPath: 'C:\\Test',
+        changes: [
+          { kind: 'modified', path: 'c:/test/alpha.jpg', image: null },
+          {
+            kind: 'renamed',
+            path: 'c:/test/gamma.jpg',
+            oldPath: 'c:/test/beta.jpg',
+            image: null,
+          },
+          { kind: 'added', path: 'c:/test/delta.jpg', image: null },
+        ],
+        requiresFullRefresh: false,
+      });
+    });
+
+    await waitFor(() => {
+      expect(useViewerStore.getState().images.map((image) => image.path)).toEqual([
+        'C:\\Test\\Alpha.JPG',
+        'C:\\Test\\Delta.JPG',
+        'C:\\Test\\Gamma.JPG',
+      ]);
+    });
+
+    expect(invalidateImageAsset).toHaveBeenCalledWith('C:\\Test\\Alpha.JPG');
+    expect(invalidateImageAsset).toHaveBeenCalledWith('C:\\Test\\Beta.JPG');
+    expect(invalidateImageAsset).toHaveBeenCalledWith('C:\\Test\\Gamma.JPG');
+    expect(invalidateImageAsset).toHaveBeenCalledWith('C:\\Test\\Delta.JPG');
+    expect(invalidateThumbnail).toHaveBeenCalledWith('C:\\Test\\Alpha.JPG');
+    expect(invalidateThumbnail).toHaveBeenCalledWith('C:\\Test\\Beta.JPG');
+    expect(invalidateThumbnail).toHaveBeenCalledWith('C:\\Test\\Gamma.JPG');
+    expect(invalidateThumbnail).toHaveBeenCalledWith('C:\\Test\\Delta.JPG');
+    expect(useViewerStore.getState().cacheBuster).toBeGreaterThan(1);
+    expect(readCurationMetadataForPaths).toHaveBeenCalledWith([
+      'C:\\Test\\Gamma.JPG',
+      'C:\\Test\\Delta.JPG',
+    ]);
   });
 });

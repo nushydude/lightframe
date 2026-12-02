@@ -69,7 +69,11 @@ function normalizeLimit(value: number, fallback: number): number {
 }
 
 function releaseThumbnailCacheEntry(entry: ThumbnailCacheEntry): void {
+  if (!entry.retainedImage) {
+    return;
+  }
   releaseRetainedDecodedImage(entry.retainedImage);
+  entry.retainedImage = undefined;
 }
 
 function deleteThumbnailCacheEntry(path: string): void {
@@ -95,7 +99,7 @@ function updateThumbnailEntryAsset(
   width?: number | null,
   height?: number | null
 ): void {
-  releaseRetainedDecodedImage(entry.retainedImage);
+  releaseThumbnailCacheEntry(entry);
   thumbnailCacheEstimatedBytes -= entry.estimatedBytes;
   entry.url = url;
   entry.estimatedBytes = estimateThumbnailAssetBytes({
@@ -433,8 +437,21 @@ export function evictThumbnailsExcept(
       !latestKeepPaths.has(job.sourcePath)
   );
   enforceCacheLimit();
+  for (const [path, entry] of thumbnailCache.entries()) {
+    if (!latestVisiblePaths.has(path) && entry.retainedImage) {
+      releaseThumbnailCacheEntry(entry);
+    }
+  }
   if (cancelledAny) {
     syncThumbnailTelemetry();
+  }
+}
+
+export function trimIdleThumbnailCache(): void {
+  for (const entry of thumbnailCache.values()) {
+    if (entry.retainedImage) {
+      releaseThumbnailCacheEntry(entry);
+    }
   }
 }
 

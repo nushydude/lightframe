@@ -40,4 +40,53 @@ describe('useFolderWatcherLifecycle', () => {
     unmount();
     expect(watcherMocks.unwatch).toHaveBeenCalledTimes(1);
   });
+
+  it('routes incremental watcher payloads to applyFolderWatcherDelta and full-refresh payloads to refreshFolderFromDisk', async () => {
+    let handler:
+      | ((payload: {
+          folderPath: string;
+          changes: Array<{ kind: 'added' | 'removed' | 'modified' | 'renamed'; path: string }>;
+          requiresFullRefresh: boolean;
+        }) => void)
+      | undefined;
+    watcherMocks.listen.mockImplementationOnce(async (cb) => {
+      handler = cb;
+      return vi.fn();
+    });
+
+    useViewerStore.setState({ folderPath: 'C:/photos', isFolderScanning: false });
+    const refreshFolderFromDisk = vi.fn().mockResolvedValue(undefined);
+    const applyFolderWatcherDelta = vi.fn().mockResolvedValue(undefined);
+
+    renderHook(() =>
+      useFolderWatcherLifecycle({
+        isMainWindow: true,
+        folderPath: 'C:/photos',
+        autoRefreshFolder: true,
+        isFolderScanning: false,
+        refreshFolderFromDisk,
+        applyFolderWatcherDelta,
+      })
+    );
+
+    await Promise.resolve();
+    expect(handler).toBeDefined();
+
+    // Incremental payload -> applyFolderWatcherDelta
+    const changes = [{ kind: 'added' as const, path: 'C:/photos/new.jpg' }];
+    handler?.({ folderPath: 'C:/photos', changes, requiresFullRefresh: false });
+    expect(applyFolderWatcherDelta).toHaveBeenCalledTimes(1);
+    expect(applyFolderWatcherDelta).toHaveBeenCalledWith(changes);
+    expect(refreshFolderFromDisk).not.toHaveBeenCalled();
+
+    // Full refresh payload -> refreshFolderFromDisk
+    handler?.({ folderPath: 'C:/photos', changes: [], requiresFullRefresh: true });
+    expect(refreshFolderFromDisk).toHaveBeenCalledTimes(1);
+    expect(applyFolderWatcherDelta).toHaveBeenCalledTimes(1);
+
+    // Empty changes without full refresh flag -> fallback to refreshFolderFromDisk
+    handler?.({ folderPath: 'C:/photos', changes: [], requiresFullRefresh: false });
+    expect(refreshFolderFromDisk).toHaveBeenCalledTimes(2);
+    expect(applyFolderWatcherDelta).toHaveBeenCalledTimes(1);
+  });
 });

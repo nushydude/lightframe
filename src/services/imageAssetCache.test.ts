@@ -448,4 +448,59 @@ describe('imageAssetCache', () => {
 
     expect(getImageAssetCacheVersionEntryCountForTests()).toBeLessThanOrEqual(2048);
   });
+
+  it('releases off-window retained preview handles during trim while keeping cached URLs', async () => {
+    const { getPreviewAsset, trimImageAssetCache } = await loadCacheModule();
+    const pathA = 'C:/images/retain-a.jpg';
+    const pathB = 'C:/images/retain-b.jpg';
+
+    const urlA = await getPreviewAsset(pathA);
+    const urlB = await getPreviewAsset(pathB);
+    expect(retainDecodedImageMock).toHaveBeenCalledTimes(2);
+    const handleA = retainDecodedImageMock.mock.results[0]?.value;
+    const handleB = retainDecodedImageMock.mock.results[1]?.value;
+
+    trimImageAssetCache(new Set([pathA]), 12);
+
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(1);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleB);
+    expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(handleA);
+
+    // Cached URL for pathB is still returned without re-invoking Rust IPC.
+    expect(await getPreviewAsset(pathB)).toBe(urlB);
+    expect(await getPreviewAsset(pathA)).toBe(urlA);
+    expect(getPreviewImageMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('trimIdleImageAssetCache releases all retained preview handles except the current path', async () => {
+    const { getPreviewAsset, trimIdleImageAssetCache } = await loadCacheModule();
+    const pathA = 'C:/images/idle-a.jpg';
+    const pathB = 'C:/images/idle-b.jpg';
+    const pathC = 'C:/images/idle-c.jpg';
+
+    const urlA = await getPreviewAsset(pathA);
+    const urlB = await getPreviewAsset(pathB);
+    const urlC = await getPreviewAsset(pathC);
+    const handleA = retainDecodedImageMock.mock.results[0]?.value;
+    const handleB = retainDecodedImageMock.mock.results[1]?.value;
+    const handleC = retainDecodedImageMock.mock.results[2]?.value;
+
+    trimIdleImageAssetCache(pathB);
+
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(2);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleA);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleC);
+    expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(handleB);
+
+    // URL cache hits still avoid IPC after idle trim.
+    expect(await getPreviewAsset(pathA)).toBe(urlA);
+    expect(await getPreviewAsset(pathB)).toBe(urlB);
+    expect(await getPreviewAsset(pathC)).toBe(urlC);
+    expect(getPreviewImageMock).toHaveBeenCalledTimes(3);
+
+    // Calling again with null releases the remaining current path handle.
+    trimIdleImageAssetCache(null);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(3);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenLastCalledWith(handleB);
+  });
 });
