@@ -12,6 +12,7 @@ mod media_executor;
 mod native_codecs;
 mod path_normalization;
 mod raw_preview;
+mod startup_window;
 mod thumbnails;
 mod update_channels;
 mod windows_jump_list;
@@ -77,8 +78,16 @@ pub fn run() {
         .manage(authority::Authority::default())
         .manage(display_inhibition::DisplayInhibition::default())
         .setup(|app| {
+            let settings = commands::read_settings_sync(app.handle()).unwrap_or_default();
+            if let Some(main_window) = app.get_webview_window("main") {
+                startup_window::restore_main_window_bounds(&main_window, &settings);
+                let _ = main_window.show();
+            }
+            startup_window::spawn_cli_preview_prewarm(app.handle());
             if app.config().identifier == "com.lightframe.app" {
-                windows_shortcuts::repair_lightframe_shortcuts_async();
+                windows_shortcuts::repair_lightframe_shortcuts_async(
+                    app.path().app_cache_dir().ok(),
+                );
             }
             Ok(())
         })

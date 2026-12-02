@@ -12,9 +12,12 @@ interface AvailableUpdate {
 
 type InstallStatus = 'idle' | 'downloading' | 'installError';
 
+const INITIAL_UPDATE_CHECK_DELAY_MS = 8000;
+
 function useAvailableUpdate(
   updateChannel: UpdateChannel,
-  isSettingsLoaded: boolean
+  isSettingsLoaded: boolean,
+  initialCheckDelayMs: number
 ): [AvailableUpdate | null, (update: AvailableUpdate | null) => void] {
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
 
@@ -41,16 +44,19 @@ function useAvailableUpdate(
       }
     }
 
-    // Check on mount
-    void refreshAvailableUpdate();
+    // Defer the initial network check so it never contends with first paint
+    const initialCheckTimer = setTimeout(() => {
+      void refreshAvailableUpdate();
+    }, initialCheckDelayMs);
 
     // Check every 4 hours
     const interval = setInterval(refreshAvailableUpdate, 1000 * 60 * 60 * 4);
     return () => {
       isCancelled = true;
+      clearTimeout(initialCheckTimer);
       clearInterval(interval);
     };
-  }, [isSettingsLoaded, updateChannel]);
+  }, [initialCheckDelayMs, isSettingsLoaded, updateChannel]);
 
   return [updateInfo, setUpdateInfo];
 }
@@ -173,10 +179,18 @@ function UpdateNotificationContent({
   }
 }
 
-export function UpdateNotification() {
+export function UpdateNotification({
+  initialCheckDelayMs = INITIAL_UPDATE_CHECK_DELAY_MS,
+}: {
+  initialCheckDelayMs?: number;
+} = {}) {
   const updateChannel = useSettingsStore((state) => state.settings.updateChannel);
   const isSettingsLoaded = useSettingsStore((state) => state.isLoaded);
-  const [updateInfo, setUpdateInfo] = useAvailableUpdate(updateChannel, isSettingsLoaded);
+  const [updateInfo, setUpdateInfo] = useAvailableUpdate(
+    updateChannel,
+    isSettingsLoaded,
+    initialCheckDelayMs
+  );
   const [status, setStatus] = useState<InstallStatus>('idle');
   const [progress, setProgress] = useState(0);
 

@@ -19,6 +19,8 @@ import { useViewerStore } from '../state/viewerStore';
 import type { PerformanceMode } from '../types/settings';
 import type { ImageCuration } from '../types/curation';
 
+const RECENT_FOLDERS_JUMP_LIST_DELAY_MS = 3000;
+
 type PendingMarkedSelectionSnapshot = {
   folderPath: string | null;
   markedPaths: string[];
@@ -43,27 +45,31 @@ export function useRecentFoldersJumpList({
     if (!isMainWindow || !isLoaded) return;
 
     let isCancelled = false;
-    void updateRecentFoldersJumpList(recentFolders)
-      .then(async (removedPaths) => {
-        if (isCancelled || removedPaths.length === 0) return;
+    const timerId = setTimeout(() => {
+      void updateRecentFoldersJumpList(recentFolders)
+        .then(async (removedPaths) => {
+          if (isCancelled || removedPaths.length === 0) return;
 
-        const removedKeys = new Set(
-          removedPaths.map((path) => path.replace(/\\/g, '/').toLowerCase())
-        );
-        const currentSettings = useSettingsStore.getState().settings;
-        const nextRecentFolders = currentSettings.recentFolders.filter(
-          (folder) => !removedKeys.has(folder.path.replace(/\\/g, '/').toLowerCase())
-        );
-        if (nextRecentFolders.length !== currentSettings.recentFolders.length) {
-          await updateSettings({ recentFolders: nextRecentFolders });
-        }
-      })
-      .catch((error) => {
-        if (!isCancelled) console.warn('Failed to update Windows recent folders Jump List:', error);
-      });
+          const removedKeys = new Set(
+            removedPaths.map((path) => path.replace(/\\/g, '/').toLowerCase())
+          );
+          const currentSettings = useSettingsStore.getState().settings;
+          const nextRecentFolders = currentSettings.recentFolders.filter(
+            (folder) => !removedKeys.has(folder.path.replace(/\\/g, '/').toLowerCase())
+          );
+          if (nextRecentFolders.length !== currentSettings.recentFolders.length) {
+            await updateSettings({ recentFolders: nextRecentFolders });
+          }
+        })
+        .catch((error) => {
+          if (!isCancelled)
+            console.warn('Failed to update Windows recent folders Jump List:', error);
+        });
+    }, RECENT_FOLDERS_JUMP_LIST_DELAY_MS);
 
     return () => {
       isCancelled = true;
+      clearTimeout(timerId);
     };
   }, [isLoaded, isMainWindow, recentFolders, updateSettings]);
 }

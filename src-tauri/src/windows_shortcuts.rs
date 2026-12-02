@@ -2,10 +2,14 @@
 mod imp {
     use std::collections::HashSet;
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
     use std::thread;
+    use std::time::Duration;
+
+    use crate::atomic_file::write_text_file_atomically;
 
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -19,21 +23,78 @@ mod imp {
 
     const SHORTCUT_NAME: &str = "LightFrame.lnk";
     const APP_EXE_NAME: &str = "lightframe.exe";
+    const SHORTCUT_REPAIR_SENTINEL_FILE: &str = "shortcut-repair-v1.txt";
+    const SHORTCUT_REPAIR_STARTUP_DELAY: Duration = Duration::from_secs(3);
 
-    pub fn repair_lightframe_shortcuts_async() {
-        thread::spawn(|| {
-            if let Err(error) = repair_lightframe_shortcuts() {
-                eprintln!("Warning: failed to repair LightFrame shortcut icons: {}", error);
+    fn shortcut_repair_sentinel_path(cache_dir: &Path) -> PathBuf {
+        cache_dir.join(SHORTCUT_REPAIR_SENTINEL_FILE)
+    }
+
+    fn shortcut_repair_sentinel_value(version: &str, exe_path: &Path) -> String {
+        format!("{}|{}", version, exe_path.to_string_lossy())
+    }
+
+    fn shortcut_repair_sentinel_matches(cache_dir: &Path, version: &str, exe_path: &Path) -> bool {
+        let sentinel_path = shortcut_repair_sentinel_path(cache_dir);
+        let Ok(existing) = fs::read_to_string(sentinel_path) else {
+            return false;
+        };
+        existing.trim() == shortcut_repair_sentinel_value(version, exe_path)
+    }
+
+    fn write_shortcut_repair_sentinel(
+        cache_dir: &Path,
+        version: &str,
+        exe_path: &Path,
+    ) -> Result<(), String> {
+        fs::create_dir_all(cache_dir)
+            .map_err(|error| format!("failed to create shortcut sentinel directory: {}", error))?;
+        let sentinel_path = shortcut_repair_sentinel_path(cache_dir);
+        let value = shortcut_repair_sentinel_value(version, exe_path);
+        write_text_file_atomically(&sentinel_path, &value, "shortcut-repair-sentinel")
+    }
+
+    pub fn repair_lightframe_shortcuts_async(cache_dir: Option<PathBuf>) {
+        thread::spawn(move || {
+            let exe_path = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!(
+                        "Warning: failed to repair LightFrame shortcut icons: failed to resolve current executable: {}",
+                        error
+                    );
+                    return;
+                }
+            };
+
+            let version = env!("CARGO_PKG_VERSION");
+            if cache_dir
+                .as_deref()
+                .is_some_and(|dir| shortcut_repair_sentinel_matches(dir, version, &exe_path))
+            {
+                return;
+            }
+
+            thread::sleep(SHORTCUT_REPAIR_STARTUP_DELAY);
+
+            match repair_lightframe_shortcuts(&exe_path) {
+                Ok(true) => {
+                    if let Some(dir) = cache_dir.as_deref() {
+                        let _ = write_shortcut_repair_sentinel(dir, version, &exe_path);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("Warning: failed to repair LightFrame shortcut icons: {}", error);
+                }
             }
         });
     }
 
-    fn repair_lightframe_shortcuts() -> Result<(), String> {
-        let exe_path = std::env::current_exe()
-            .map_err(|error| format!("failed to resolve current executable: {}", error))?;
+    fn repair_lightframe_shortcuts(exe_path: &Path) -> Result<bool, String> {
         let shortcuts = lightframe_shortcut_candidates();
         if shortcuts.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
 
         let _com = ComApartment::new()?;
@@ -41,7 +102,7 @@ mod imp {
         let mut failures = Vec::new();
 
         for shortcut_path in shortcuts {
-            match repair_shortcut_icon(&shortcut_path, &exe_path) {
+            match repair_shortcut_icon(&shortcut_path, exe_path) {
                 Ok(true) => repaired += 1,
                 Ok(false) => {}
                 Err(error) => failures.push(format!("{}: {}", shortcut_path.display(), error)),
@@ -57,9 +118,10 @@ mod imp {
             for failure in failures {
                 eprintln!("  {}", failure);
             }
+            return Ok(false);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn lightframe_shortcut_candidates() -> Vec<PathBuf> {
@@ -370,6 +432,22 @@ mod imp {
             assert_eq!(repaired_icon.index, 0);
             assert!(paths_match(Path::new(&repaired_icon.path), &exe_path));
         }
+
+        #[test]
+        fn shortcut_repair_sentinel_matches_only_same_version_and_exe_path() {
+            let dir = tempdir().unwrap();
+            let cache_dir = dir.path().join("cache");
+            let exe_path = PathBuf::from(r"C:\Program Files\LightFrame\lightframe.exe");
+            let moved_exe_path = PathBuf::from(r"D:\Apps\LightFrame\lightframe.exe");
+
+            assert!(!shortcut_repair_sentinel_matches(&cache_dir, "1.2.3", &exe_path));
+
+            write_shortcut_repair_sentinel(&cache_dir, "1.2.3", &exe_path).unwrap();
+
+            assert!(shortcut_repair_sentinel_matches(&cache_dir, "1.2.3", &exe_path));
+            assert!(!shortcut_repair_sentinel_matches(&cache_dir, "1.2.4", &exe_path));
+            assert!(!shortcut_repair_sentinel_matches(&cache_dir, "1.2.3", &moved_exe_path));
+        }
     }
 }
 
@@ -377,4 +455,4 @@ mod imp {
 pub use imp::repair_lightframe_shortcuts_async;
 
 #[cfg(not(windows))]
-pub fn repair_lightframe_shortcuts_async() {}
+pub fn repair_lightframe_shortcuts_async(_cache_dir: Option<std::path::PathBuf>) {}
