@@ -57,50 +57,44 @@ deleting leftovers as a fallback. Retry the same close only after safe resolutio
 
 ## Current release automation
 
-[`release.yml`](../.github/workflows/release.yml) runs on any pushed `v*` tag. It installs pinned
-frontend dependencies and Rust stable, then uses Tauri Action on Windows to build installers and
-updater artifacts. Tauri's build hook builds the frontend. Before building, the workflow runs
-the Windows generated-cleanup fixture suite. It then creates a draft with
-tag `app-v__VERSION__` and title `LightFrame v__VERSION__`, substituting the configured app version.
-The triggering tag and generated release tag are distinct. A hyphen in the triggering tag sets
-the prerelease flag.
+[`release.yml`](../.github/workflows/release.yml) runs automatically on `push` to `main` whenever
+any of the four version files (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`,
+`src-tauri/tauri.conf.json`) change, and also supports manual `workflow_dispatch` runs (with
+optional `draft` and `force` inputs).
 
-The release workflow does **not** run the full frontend/Rust/advisory/startup gates, wait for
-same-SHA CI success, or validate trigger-tag/manifest equality. The version script checks
-`package.json`, `Cargo.toml`, and `tauri.conf.json`, but not the Cargo.lock root package, release
-tags, or generated updater metadata. These are remaining [task 56](../.agent/roadmap/tasks/56-version-lock-and-release-gate-correctness.md)
-requirements. Task 56 remains open despite version alignment at this baseline.
+1. `detect-release` runs `pnpm run quality:version` (validating all four version files, including
+   the root `lightframe` entry in `src-tauri/Cargo.lock`) and checks whether `v<version>` already
+   exists on `origin`. Non-release updates to `package.json` exit cleanly as a no-op.
+2. `publish-tauri` runs the Windows generated-cleanup fixture suite, caches Rust dependencies,
+   builds the Windows installers and updater artifacts with `tauri-apps/tauri-action@v1`, generates
+   release notes via GitHub's `generate-notes` API, creates the single `v<version>` release, and
+   publishes it automatically (unless `draft=true` was requested via `workflow_dispatch`). A hyphen
+   in the version sets `prerelease: true`.
+3. For published prereleases, `publish-preview-manifest` immediately copies `latest.json` from the
+   new `v<version>` release to the fixed `app-preview-channel` prerelease. [`preview-channel.yml`](../.github/workflows/preview-channel.yml)
+   also remains active for manually published draft prereleases (`v*` or legacy `app-v*` tags).
 
 ## Maintainer release procedure
 
-Publishing, tagging, or pushing requires explicit delivery authorization when an agent acts.
+Publishing or pushing requires explicit delivery authorization when an agent acts.
 
-1. On a scoped version branch, synchronize `package.json`, `src-tauri/Cargo.toml`,
-   `src-tauri/tauri.conf.json`, and the root `lightframe` entry in `src-tauri/Cargo.lock`.
-   Use Cargo to refresh the lockfile (for example `cargo check --manifest-path src-tauri/Cargo.toml`)
-   and review the diff. Run `pnpm run quality:version` and inspect the lockfile root manually.
-   There is currently no `version:set` script.
-2. Review the version PR and complete required checks before merge. Check the intended exact
-   release commit's frontend, Rust, advisory and Windows startup results, including any new merge
-   commit. The release workflow will not enforce this prerequisite.
-3. With that checked commit and all four version entries at the intended version, push the
-   conventional trigger tag. The following example uses version 8.8.0.
+1. Include the version bump in your release-bound PR (or a short release branch from `main`) using
+   the single command that updates all four synchronized files:
 
-   ```bash
-   git tag v8.8.0
-   git push origin v8.8.0
+   ```powershell
+   pnpm run version:bump patch   # or minor, major, or an explicit semver like 8.9.0-beta.1
+   pnpm run quality:version
    ```
 
-   For preview, use matching semver prerelease manifests and trigger tag, such as
-   `8.8.0-beta.1` / `v8.8.0-beta.1`. The current `v*` trigger does not reject malformed or
-   mismatched tags.
+   Use `--dry-run` to preview without modifying files.
 
-4. Review the resulting `app-v8.8.0` draft or prerelease equivalent. Check its target SHA, build logs,
-   installer assets, updater `latest.json`, version and release notes. Confirm it represents the
-   intended checked commit before publication.
-5. Publish deliberately through GitHub Releases. For example,
-   `gh release edit app-v8.8.0 --draft=false` publishes that stable draft. Draft creation alone
-   does not make an installer publicly available or complete release review.
+2. Open the PR, wait for the required CI checks (frontend, Rust, advisory, and Windows startup
+   smoke) to pass, and merge to `main`.
+3. Merging to `main` automatically tags `v<version>`, builds installers and `latest.json`,
+   generates release notes, publishes the release, and (for prereleases) updates
+   `app-preview-channel`. No manual `git tag` or manual draft-publish step is needed.
+4. For a staged draft or manual rebuild, run the **Release** workflow via `workflow_dispatch` with
+   `draft=true` and/or `force=true`.
 
 Local installer generation is described in [local desktop packaging](../.agent/workflows/local-deployment.md).
 
