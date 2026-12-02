@@ -35,18 +35,30 @@ async function restoreStartupWindowBeforeShow({
   isProjectorWindow,
   loadSettings,
   isCancelled,
+  onAlreadyVisible,
 }: Pick<
   StartupLifecycleOptions,
   'appWindow' | 'isMainWindow' | 'isProjectorWindow' | 'loadSettings'
 > & {
   isCancelled: () => boolean;
+  onAlreadyVisible: () => void;
 }) {
-  await loadSettings();
+  const alreadyVisiblePromise =
+    isMainWindow && typeof appWindow.isVisible === 'function'
+      ? appWindow.isVisible().catch(() => false)
+      : Promise.resolve(false);
+
+  const [, alreadyVisible] = await Promise.all([loadSettings(), alreadyVisiblePromise]);
   if (isCancelled()) return;
 
   const loadedSettings = useSettingsStore.getState().settings;
   const loadedDefaultFitMode = isProjectorWindow ? 'fit' : loadedSettings.defaultFitMode;
   useViewerStore.getState().setDefaultZoomMode(loadedDefaultFitMode);
+
+  if (alreadyVisible) {
+    onAlreadyVisible();
+    return;
+  }
 
   let canContinueRestore = true;
   const restoreResult = await waitForWindowRestoreBeforeShow(
@@ -128,6 +140,10 @@ export function useAppStartupLifecycle({
           isProjectorWindow,
           loadSettings,
           isCancelled: () => isCancelled,
+          onAlreadyVisible: () => {
+            startupShowAttemptedRef.current = true;
+            setStartupShowAttempted(true);
+          },
         });
         if (startupSessionPromise) {
           const result = await startupSessionPromise;

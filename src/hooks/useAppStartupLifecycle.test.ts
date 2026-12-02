@@ -6,6 +6,9 @@ import { useViewerStore } from '../state/viewerStore';
 import { beginSessionIngress, installOpenedSession } from './useImageNavigation';
 import type { FolderSessionSnapshot } from '../services/folderSession';
 
+import { restoreMainWindowBounds } from '../services/mainWindowRestore';
+import { waitForWindowRestoreBeforeShow } from '../services/windowBounds';
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
@@ -200,5 +203,33 @@ describe('useAppStartupLifecycle', () => {
       discardOnly: true,
     });
     expect(invoke).not.toHaveBeenCalledWith('close_folder_session', { sessionId: 'newer' });
+  });
+
+  it('skips redundant restore and show when the main window is already visible from native setup', async () => {
+    const isVisible = vi.fn().mockResolvedValue(true);
+    const appWindow = { label: 'main', show: mocks.show, isVisible } as never;
+    mocks.takeStartupSession.mockResolvedValue({
+      ...nativeSnapshot,
+      selectedImageId: 'a',
+    });
+
+    renderHook(() =>
+      useAppStartupLifecycle({
+        appWindow,
+        isMainWindow: true,
+        isProjectorWindow: false,
+        loadSettings: mocks.loadSettings,
+        openImage: mocks.openImage,
+        setError: mocks.setError,
+      })
+    );
+
+    await waitFor(() => expect(useViewerStore.getState().sessionId).toBe('startup'));
+    expect(isVisible).toHaveBeenCalledTimes(1);
+    expect(mocks.loadSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.takeStartupSession).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(restoreMainWindowBounds)).not.toHaveBeenCalled();
+    expect(vi.mocked(waitForWindowRestoreBeforeShow)).not.toHaveBeenCalled();
+    expect(mocks.show).not.toHaveBeenCalled();
   });
 });

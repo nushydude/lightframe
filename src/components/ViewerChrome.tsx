@@ -10,8 +10,8 @@ import {
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
-import { ExifPanel } from './ExifPanel';
 import { ImageCaptionOverlay } from './ImageCaptionOverlay';
+import { LazySurface } from './LazySurface';
 import { parseComfyPrompt } from '../services/comfyPrompt';
 import {
   closeSecondaryWindow,
@@ -52,12 +52,16 @@ import { useToastStore } from '../state/toastStore';
 import { getCurationFilterLabel, type CurationFilter } from '../services/curationFilter';
 import type { PinnableToolbarActionId, QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
-import { EditQueuePanel } from './EditQueuePanel';
 import { ToolbarIcon } from './ToolbarIcon';
 import { FolderSortMenu } from './FolderSortMenu';
-import { QualityExportMenu } from './QualityExportMenu';
 import { MenuLabel, SlideshowOptions } from './ViewerChromeMenus';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
+
+const loadExifPanel = () => import('./ExifPanel').then(({ ExifPanel }) => ({ default: ExifPanel }));
+const loadQualityExportMenu = () =>
+  import('./QualityExportMenu').then(({ QualityExportMenu }) => ({ default: QualityExportMenu }));
+const loadEditQueuePanel = () =>
+  import('./EditQueuePanel').then(({ EditQueuePanel }) => ({ default: EditQueuePanel }));
 
 interface ViewerChromeProps {
   onOpenFile: () => void;
@@ -243,6 +247,8 @@ export function ViewerChrome({
   const setCurationFilter = useViewerStore((state) => state.setCurationFilter);
   const zoomIn = useViewerStore((state) => state.zoomIn);
   const zoomOut = useViewerStore((state) => state.zoomOut);
+  const imageSmoothing = useViewerStore((state) => state.imageSmoothing);
+  const imageSharpening = useViewerStore((state) => state.imageSharpening);
   const rotation = useViewerStore((state) => state.rotation);
   const isCropMode = useViewerStore((state) => state.isCropMode);
   const cropRect = useViewerStore((state) => state.cropRect);
@@ -317,6 +323,7 @@ export function ViewerChrome({
   const [markedTransferMenuMode, setMarkedTransferMenuMode] = useState<'copy' | 'move' | null>(
     null
   );
+  const [isQualityMenuOpen, setIsQualityMenuOpen] = useState(false);
   const [isEditQueuePanelOpen, setIsEditQueuePanelOpen] = useState(false);
   const [isCustomizingToolbar, setIsCustomizingToolbar] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({
@@ -436,9 +443,13 @@ export function ViewerChrome({
 
   const closeOverflowMenus = useCallback(() => {
     let closedAny =
-      markedTransferMenuMode !== null || isMarkedActionsMenuOpen || isEditQueuePanelOpen;
+      markedTransferMenuMode !== null ||
+      isMarkedActionsMenuOpen ||
+      isQualityMenuOpen ||
+      isEditQueuePanelOpen;
     setMarkedTransferMenuMode(null);
     setIsMarkedActionsMenuOpen(false);
+    setIsQualityMenuOpen(false);
     setIsEditQueuePanelOpen(false);
     const menuNodes = [chromeRootRef.current, ...menuRefs.map((ref) => ref.current)];
 
@@ -459,7 +470,13 @@ export function ViewerChrome({
     }
 
     return closedAny;
-  }, [isEditQueuePanelOpen, isMarkedActionsMenuOpen, markedTransferMenuMode, menuRefs]);
+  }, [
+    isEditQueuePanelOpen,
+    isMarkedActionsMenuOpen,
+    isQualityMenuOpen,
+    markedTransferMenuMode,
+    menuRefs,
+  ]);
 
   const closeContextMenu = useCallback(() => {
     setContextMenu((current) => (current.open ? { ...current, open: false, path: null } : current));
@@ -2072,20 +2089,24 @@ export function ViewerChrome({
       )}
 
       {showExif && currentImagePath && (
-        <ExifPanel
-          filePath={currentImagePath}
-          caption={imageCaption}
-          onCopyCaption={() => void handleCopyCaption()}
-          comfyMetadata={embeddedComfyMetadata}
-          comfyPrompt={comfyPrompt}
-          comfyLoading={comfyMetadataLoading}
-          onCopyPrompt={(prompt) => void handleCopyComfyText(prompt, 'Positive prompt copied')}
-          onCopyWorkflow={(workflow) =>
-            void handleCopyComfyText(workflow, 'Raw workflow JSON copied')
-          }
-          hasThumbnails={showThumbnails && viewMode === 'viewer'}
-          refreshToken={exifRefreshToken}
-          onClose={() => setShowExif(false)}
+        <LazySurface
+          label="Image info"
+          loader={loadExifPanel}
+          props={{
+            filePath: currentImagePath,
+            caption: imageCaption,
+            onCopyCaption: () => void handleCopyCaption(),
+            comfyMetadata: embeddedComfyMetadata,
+            comfyPrompt,
+            comfyLoading: comfyMetadataLoading,
+            onCopyPrompt: (prompt: string) =>
+              void handleCopyComfyText(prompt, 'Positive prompt copied'),
+            onCopyWorkflow: (workflow: string) =>
+              void handleCopyComfyText(workflow, 'Raw workflow JSON copied'),
+            hasThumbnails: showThumbnails && viewMode === 'viewer',
+            refreshToken: exifRefreshToken,
+            onClose: () => setShowExif(false),
+          }}
         />
       )}
 
@@ -2397,11 +2418,35 @@ export function ViewerChrome({
           </button>
         )}
 
-        <QualityExportMenu
-          currentImagePath={currentImagePath}
-          menuRef={qualityMenuRef}
-          onQueueOpened={() => setIsEditQueuePanelOpen(true)}
-        />
+        <details
+          ref={qualityMenuRef}
+          className="quality-menu"
+          onToggle={(event) => setIsQualityMenuOpen(event.currentTarget.open)}
+        >
+          <summary
+            className={`control-btn control-btn--text has-tooltip ${imageSmoothing > 0 || imageSharpening > 0 ? 'active' : ''}`}
+            onClick={(event) => {
+              const details = event.currentTarget.parentElement as HTMLDetailsElement | null;
+              setIsQualityMenuOpen(!details?.open);
+            }}
+            data-tooltip="Scaled export quality"
+            title="Scaled export quality"
+            aria-label="Scaled export quality"
+            id="btn-quality-panel"
+          >
+            HQ
+          </summary>
+          {isQualityMenuOpen && (
+            <LazySurface
+              label="Scaled export"
+              loader={loadQualityExportMenu}
+              props={{
+                currentImagePath,
+                onQueueOpened: () => setIsEditQueuePanelOpen(true),
+              }}
+            />
+          )}
+        </details>
 
         <details
           className="edit-queue-menu"
@@ -2427,7 +2472,9 @@ export function ViewerChrome({
                 ? ` !${editQueueFailedCount}`
                 : ''}
           </summary>
-          {isEditQueuePanelOpen && <EditQueuePanel />}
+          {isEditQueuePanelOpen && (
+            <LazySurface label="Editing queue" loader={loadEditQueuePanel} props={{}} />
+          )}
         </details>
 
         {(isCropMode || pendingCropPreview) && (

@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useState } from 'react';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { getFileName, getImageMetadata, saveScaledCopy } from '../services/tauriCommands';
 import { useEditQueueStore } from '../state/editQueueStore';
@@ -146,11 +146,9 @@ function QualityPreview({
 export function QualityExportMenu({
   currentImagePath,
   onQueueOpened,
-  menuRef,
 }: {
   currentImagePath: string | null;
   onQueueOpened: () => void;
-  menuRef: RefObject<HTMLDetailsElement | null>;
 }) {
   const smoothing = useViewerStore((state) => state.imageSmoothing);
   const sharpening = useViewerStore((state) => state.imageSharpening);
@@ -162,12 +160,24 @@ export function QualityExportMenu({
   const [width, setWidth] = useState('');
   const [height, setHeight] = useState('');
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
-  const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => {
+    let isCurrent = true;
     setWidth('');
     setHeight('');
     setAspectRatio(null);
+    if (!currentImagePath) return;
+
+    void sourceDimensions(currentImagePath).then((dimensions) => {
+      if (!isCurrent || !dimensions) return;
+      setAspectRatio(dimensions.width / dimensions.height);
+      setWidth(String(dimensions.width));
+      setHeight(String(dimensions.height));
+    });
+
+    return () => {
+      isCurrent = false;
+    };
   }, [currentImagePath]);
 
   const syncDimensions = async () => {
@@ -289,114 +299,89 @@ export function QualityExportMenu({
     validationMessage(parseDimension(width), parseDimension(height));
 
   return (
-    <details
-      ref={menuRef}
-      className="quality-menu"
-      onToggle={(event) => {
-        const open = event.currentTarget.open;
-        setIsOpen(open);
-        if (open && (!width || !height)) void syncDimensions();
-      }}
-    >
-      <summary
-        className={`control-btn control-btn--text has-tooltip ${smoothing > 0 || sharpening > 0 ? 'active' : ''}`}
-        onClick={(event) => {
-          const details = event.currentTarget.parentElement as HTMLDetailsElement | null;
-          setIsOpen(!details?.open);
-        }}
-        data-tooltip="Scaled export quality"
-        title="Scaled export quality"
-        aria-label="Scaled export quality"
-        id="btn-quality-panel"
-      >
-        HQ
-      </summary>
-      <div className="quality-panel">
-        {isOpen && (
-          <QualityPreview
-            currentImagePath={currentImagePath}
-            smoothing={smoothing}
-            sharpening={sharpening}
-          />
-        )}
-        <label className="quality-field">
-          <span>Export smooth</span>
+    <div className="quality-panel">
+      <QualityPreview
+        currentImagePath={currentImagePath}
+        smoothing={smoothing}
+        sharpening={sharpening}
+      />
+      <label className="quality-field">
+        <span>Export smooth</span>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          value={smoothing}
+          onChange={(event) => setSmoothing(Number(event.target.value))}
+          aria-label="Export smoothing"
+        />
+      </label>
+      <label className="quality-field">
+        <span>Export sharpen</span>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          value={sharpening}
+          onChange={(event) => setSharpening(Number(event.target.value))}
+          aria-label="Export sharpening"
+        />
+      </label>
+      <div className="quality-dimensions">
+        <label className="quality-number-field">
+          <span>W</span>
           <input
-            type="range"
-            min="0"
-            max="100"
-            value={smoothing}
-            onChange={(event) => setSmoothing(Number(event.target.value))}
-            aria-label="Export smoothing"
+            type="number"
+            min="1"
+            max={MAX_DIMENSION}
+            value={width}
+            onChange={(event) => updateWidth(event.target.value)}
+            aria-label="Scaled copy width"
           />
         </label>
-        <label className="quality-field">
-          <span>Export sharpen</span>
+        <label className="quality-number-field">
+          <span>H</span>
           <input
-            type="range"
-            min="0"
-            max="100"
-            value={sharpening}
-            onChange={(event) => setSharpening(Number(event.target.value))}
-            aria-label="Export sharpening"
+            type="number"
+            min="1"
+            max={MAX_DIMENSION}
+            value={height}
+            onChange={(event) => updateHeight(event.target.value)}
+            aria-label="Scaled copy height"
           />
         </label>
-        <div className="quality-dimensions">
-          <label className="quality-number-field">
-            <span>W</span>
-            <input
-              type="number"
-              min="1"
-              max={MAX_DIMENSION}
-              value={width}
-              onChange={(event) => updateWidth(event.target.value)}
-              aria-label="Scaled copy width"
-            />
-          </label>
-          <label className="quality-number-field">
-            <span>H</span>
-            <input
-              type="number"
-              min="1"
-              max={MAX_DIMENSION}
-              value={height}
-              onChange={(event) => updateHeight(event.target.value)}
-              aria-label="Scaled copy height"
-            />
-          </label>
-        </div>
-        <div className={`quality-limit ${blockingMessage ? 'warning' : ''}`} aria-live="polite">
-          {blockingMessage ?? `Maximum export size is ${MAX_MEGAPIXELS} MP.`}
-        </div>
-        <div className="quality-actions">
-          <button
-            className="setting-button-secondary"
-            type="button"
-            onClick={() => void syncDimensions()}
-          >
-            1:1
-          </button>
-          <button className="setting-button-secondary" type="button" onClick={resetAdjustments}>
-            Reset
-          </button>
-          <button
-            className="setting-button-secondary"
-            type="button"
-            onClick={() => void queueCopy()}
-            disabled={Boolean(blockingMessage)}
-          >
-            Queue
-          </button>
-          <button
-            className="setting-button-primary"
-            type="button"
-            onClick={() => void saveCopy()}
-            disabled={Boolean(blockingMessage)}
-          >
-            Save
-          </button>
-        </div>
       </div>
-    </details>
+      <div className={`quality-limit ${blockingMessage ? 'warning' : ''}`} aria-live="polite">
+        {blockingMessage ?? `Maximum export size is ${MAX_MEGAPIXELS} MP.`}
+      </div>
+      <div className="quality-actions">
+        <button
+          className="setting-button-secondary"
+          type="button"
+          onClick={() => void syncDimensions()}
+        >
+          1:1
+        </button>
+        <button className="setting-button-secondary" type="button" onClick={resetAdjustments}>
+          Reset
+        </button>
+        <button
+          className="setting-button-secondary"
+          type="button"
+          onClick={() => void queueCopy()}
+          disabled={Boolean(blockingMessage)}
+        >
+          Queue
+        </button>
+        <button
+          className="setting-button-primary"
+          type="button"
+          onClick={() => void saveCopy()}
+          disabled={Boolean(blockingMessage)}
+        >
+          Save
+        </button>
+      </div>
+    </div>
   );
 }

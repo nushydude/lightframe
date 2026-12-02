@@ -1,5 +1,5 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UpdateNotification } from './UpdateNotification';
 import { useSettingsStore } from '../state/settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
@@ -13,6 +13,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   useSettingsStore.setState({ settings: DEFAULT_SETTINGS, isLoaded: true });
 });
+afterEach(() => {
+  vi.useRealTimers();
+});
 describe('update availability handles', () => {
   it.each(['stable', 'preview'] as const)(
     'closes a positive %s check after copying metadata',
@@ -20,7 +23,7 @@ describe('update availability handles', () => {
       const close = vi.fn(async () => undefined);
       mocks.check.mockResolvedValue({ version: '9.0.0', body: '', close });
       useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, updateChannel: channel } });
-      render(<UpdateNotification />);
+      render(<UpdateNotification initialCheckDelayMs={0} />);
       await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
       expect(screen.getByText(/9.0.0/)).toBeInTheDocument();
     }
@@ -34,11 +37,36 @@ describe('update availability handles', () => {
         })
     );
     const close = vi.fn(async () => undefined);
-    const { unmount } = render(<UpdateNotification />);
+    const { unmount } = render(<UpdateNotification initialCheckDelayMs={0} />);
+    await waitFor(() => expect(mocks.check).toHaveBeenCalledTimes(1));
     unmount();
     await act(async () => {
       finish({ version: '9.0.0', close });
     });
     expect(close).toHaveBeenCalledTimes(1);
+  });
+  it('defers the initial update check and cancels it if unmounted before the delay', async () => {
+    vi.useFakeTimers();
+    mocks.check.mockResolvedValue(null);
+
+    const { unmount } = render(<UpdateNotification />);
+    expect(mocks.check).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7999);
+    });
+    expect(mocks.check).not.toHaveBeenCalled();
+
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mocks.check).not.toHaveBeenCalled();
+
+    render(<UpdateNotification />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(mocks.check).toHaveBeenCalledTimes(1);
   });
 });

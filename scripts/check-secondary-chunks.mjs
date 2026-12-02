@@ -9,6 +9,9 @@ const requiredModules = [
   'src/components/PerformanceTelemetryOverlay.tsx',
   'src/components/ContactSheet.tsx',
   'src/components/CompareView.tsx',
+  'src/components/ExifPanel.tsx',
+  'src/components/QualityExportMenu.tsx',
+  'src/components/EditQueuePanel.tsx',
 ];
 
 const missing = requiredModules.filter((module) => !manifest[module]);

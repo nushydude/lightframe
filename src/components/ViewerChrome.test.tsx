@@ -1892,7 +1892,7 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
-    fireEvent.change(screen.getByLabelText('Scaled copy width'), {
+    fireEvent.change(await screen.findByLabelText('Scaled copy width'), {
       target: { value: '600' },
     });
 
@@ -1943,7 +1943,7 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
-    fireEvent.change(screen.getByLabelText('Scaled copy width'), {
+    fireEvent.change(await screen.findByLabelText('Scaled copy width'), {
       target: { value: '600' },
     });
 
@@ -1965,7 +1965,7 @@ describe('ViewerChrome', () => {
         status: 'queued',
       },
     ]);
-    expect(screen.getByRole('region', { name: 'Editing queue' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'Editing queue' })).toBeInTheDocument();
   });
 
   it('rejects queued exports that reuse an active output path', async () => {
@@ -2008,9 +2008,10 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
+    const queueButton = await screen.findByRole('button', { name: 'Queue' });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Queue' }));
+      fireEvent.click(queueButton);
     });
 
     expect(useEditQueueStore.getState().jobs).toHaveLength(1);
@@ -2055,6 +2056,7 @@ describe('ViewerChrome', () => {
 
       await act(async () => {
         fireEvent.click(screen.getByLabelText('Scaled export quality'));
+        await vi.advanceTimersByTimeAsync(0);
       });
 
       const sample = screen.getByLabelText('Approximate scaled export preview sample');
@@ -2099,7 +2101,7 @@ describe('ViewerChrome', () => {
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
 
-    expect(screen.getByText(/Scaled export supports JPEG/)).toBeInTheDocument();
+    expect(await screen.findByText(/Scaled export supports JPEG/)).toBeInTheDocument();
     const saveButton = screen.getByRole('button', { name: 'Save' });
     expect(saveButton).toBeDisabled();
 
@@ -2138,9 +2140,10 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
+    const saveButton = await screen.findByRole('button', { name: 'Save' });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      fireEvent.click(saveButton);
     });
 
     expect(grantOutput).toHaveBeenCalledWith('C:/Images/photo-scaled-1200x800.jpg');
@@ -2177,9 +2180,10 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
+    const saveButton = await screen.findByRole('button', { name: 'Save' });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      fireEvent.click(saveButton);
     });
 
     expect(useToastStore.getState().toasts).toContainEqual(
@@ -2219,7 +2223,7 @@ describe('ViewerChrome', () => {
     render(<ViewerChrome {...defaultProps} />);
 
     fireEvent.click(screen.getByLabelText('Scaled export quality'));
-    fireEvent.change(screen.getByLabelText('Scaled copy width'), {
+    fireEvent.change(await screen.findByLabelText('Scaled copy width'), {
       target: { value: '65535' },
     });
 
