@@ -488,6 +488,49 @@ function getCommittedEditState(
   };
 }
 
+function resolveSurvivingAnchorPath(
+  visibleImages: ImageFile[],
+  currentImagePath: string | null,
+  currentIndex: number,
+  removedPathKeys: ReadonlySet<string>
+): string | null {
+  if (!currentImagePath) {
+    return null;
+  }
+
+  if (!removedPathKeys.has(normalizePathKey(currentImagePath))) {
+    return currentImagePath;
+  }
+
+  const currentVisibleIndex = visibleImages.findIndex((image) => image.path === currentImagePath);
+  const anchorIndex =
+    currentVisibleIndex >= 0
+      ? currentVisibleIndex
+      : currentIndex >= 0 && currentIndex < visibleImages.length
+        ? currentIndex
+        : -1;
+
+  if (anchorIndex < 0) {
+    return null;
+  }
+
+  for (let index = anchorIndex + 1; index < visibleImages.length; index += 1) {
+    const candidate = visibleImages[index];
+    if (candidate && !removedPathKeys.has(normalizePathKey(candidate.path))) {
+      return candidate.path;
+    }
+  }
+
+  for (let index = anchorIndex - 1; index >= 0; index -= 1) {
+    const candidate = visibleImages[index];
+    if (candidate && !removedPathKeys.has(normalizePathKey(candidate.path))) {
+      return candidate.path;
+    }
+  }
+
+  return null;
+}
+
 function getFilteredImagesState(
   state: ViewerState,
   nextAllImages: ImageFile[],
@@ -793,10 +836,7 @@ export const useViewerStore = create<ViewerState>((set, get) => {
         }
 
         const sourceImages = state.allImages.length > 0 ? state.allImages : state.images;
-        const preferredCurrentPath =
-          state.curationFilter === 'favorites'
-            ? state.currentImagePath
-            : (state.curationFilterReturnPath ?? state.currentImagePath);
+        const preferredCurrentPath = state.currentImagePath;
         const filterState = getFavoriteSafeImagesState(
           state,
           sourceImages,
@@ -942,6 +982,31 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       }
 
       if (newAllImages.length === 0) {
+        if (state.isFolderScanning) {
+          set((currentState) => {
+            const nextPendingEdits = { ...currentState.pendingEditsByPath };
+            for (const path of Object.keys(nextPendingEdits)) {
+              if (normalizedRemovedPaths.has(normalizePathKey(path))) {
+                delete nextPendingEdits[path];
+              }
+            }
+
+            return {
+              allImages: [],
+              images: [],
+              currentImagePath: null,
+              currentIndex: -1,
+              markedPaths: [],
+              pendingEditsByPath: nextPendingEdits,
+              rotation: 0,
+              cropRect: null,
+              pendingCropPreview: null,
+              isCropMode: false,
+              viewMode: currentState.viewMode === 'compare' ? 'viewer' : currentState.viewMode,
+            };
+          });
+          return;
+        }
         get().reset();
         return;
       }
@@ -954,8 +1019,22 @@ export const useViewerStore = create<ViewerState>((set, get) => {
           }
         }
 
+        const preferredCurrentPath = resolveSurvivingAnchorPath(
+          currentState.images,
+          currentState.currentImagePath,
+          currentState.currentIndex,
+          normalizedRemovedPaths
+        );
+
         return {
-          ...getFavoriteSafeImagesState(currentState, newAllImages, currentState.curationFilter),
+          ...getFavoriteSafeImagesState(
+            currentState,
+            newAllImages,
+            currentState.curationFilter,
+            currentState.favoritePaths,
+            currentState.curationStateByPath,
+            preferredCurrentPath
+          ),
           markedPaths: currentState.markedPaths.filter(
             (path) => !normalizedRemovedPaths.has(normalizePathKey(path))
           ),

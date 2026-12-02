@@ -934,4 +934,148 @@ describe('viewerStore', () => {
     expect(useViewerStore.getState().viewMode).toBe('viewer');
     expect(useViewerStore.getState().compareSecondaryIndex).toBe(-1);
   });
+
+  it('anchors selection to the next or previous surviving neighbor when removing the current image', () => {
+    const folderImages = [
+      {
+        image_id: 'img-1',
+        path: '1.jpg',
+        file_name: '1.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        image_id: 'img-2',
+        path: '2.jpg',
+        file_name: '2.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+      {
+        image_id: 'img-3',
+        path: '3.jpg',
+        file_name: '3.jpg',
+        extension: 'jpg',
+        size_bytes: 300,
+        modified_at: '3000',
+      },
+      {
+        image_id: 'img-4',
+        path: '4.jpg',
+        file_name: '4.jpg',
+        extension: 'jpg',
+        size_bytes: 400,
+        modified_at: '4000',
+      },
+    ];
+
+    useViewerStore.getState().setImages(folderImages);
+    useViewerStore.getState().setCurrentIndex(1);
+    expect(useViewerStore.getState().currentImagePath).toBe('2.jpg');
+
+    // Removing the current image and its immediate successor anchors to the next surviving image.
+    useViewerStore.getState().removeImagesByPaths(['2.jpg', '3.jpg']);
+    expect(useViewerStore.getState().images.map((image) => image.path)).toEqual(['1.jpg', '4.jpg']);
+    expect(useViewerStore.getState().currentImagePath).toBe('4.jpg');
+    expect(useViewerStore.getState().currentIndex).toBe(1);
+
+    // Removing the last visible image anchors to the nearest previous surviving image.
+    useViewerStore.getState().removeImagesByPaths(['4.jpg']);
+    expect(useViewerStore.getState().images.map((image) => image.path)).toEqual(['1.jpg']);
+    expect(useViewerStore.getState().currentImagePath).toBe('1.jpg');
+    expect(useViewerStore.getState().currentIndex).toBe(0);
+  });
+
+  it('preserves live selection in non-favorites curation filters during syncFavoriteFilter', () => {
+    const folderImages = [
+      { path: '1.jpg', file_name: '1.jpg', extension: 'jpg', size_bytes: 0, modified_at: null },
+      { path: '2.jpg', file_name: '2.jpg', extension: 'jpg', size_bytes: 0, modified_at: null },
+      { path: '3.jpg', file_name: '3.jpg', extension: 'jpg', size_bytes: 0, modified_at: null },
+      { path: '4.jpg', file_name: '4.jpg', extension: 'jpg', size_bytes: 0, modified_at: null },
+    ];
+    useViewerStore.getState().setImages(folderImages);
+    useViewerStore.getState().setCurrentIndex(3); // 4.jpg will be stored as curationFilterReturnPath
+    useViewerStore.getState().syncFavoriteFilter({
+      '1.jpg': { rating: 4, updated_at: 10 },
+      '2.jpg': { rating: 5, updated_at: 20 },
+      '3.jpg': { rating: 4, updated_at: 30 },
+    });
+
+    useViewerStore.getState().setCurationFilter('rated4');
+    // Order in rated4: 2.jpg (5*), 3.jpg (4*, t=30), 1.jpg (4*, t=10)
+    useViewerStore.getState().setCurrentIndex(0);
+    expect(useViewerStore.getState().currentImagePath).toBe('2.jpg');
+
+    // Updating curation metadata while in rated4 must stay on 2.jpg, not jump to 4.jpg / last item.
+    useViewerStore.getState().syncFavoriteFilter({
+      '1.jpg': { rating: 4, updated_at: 10 },
+      '2.jpg': { rating: 5, updated_at: 20 },
+      '3.jpg': { rating: 5, updated_at: 40 },
+    });
+
+    expect(useViewerStore.getState().currentImagePath).toBe('2.jpg');
+    expect(useViewerStore.getState().currentIndex).toBe(1);
+
+    // Clearing the filter still returns to the pre-filter return path.
+    useViewerStore.getState().setCurationFilter('all');
+    expect(useViewerStore.getState().currentImagePath).toBe('4.jpg');
+    expect(useViewerStore.getState().currentIndex).toBe(3);
+  });
+
+  it('preserves session and scan state when deleting the sole image during an active folder scan', () => {
+    const initialGeneration = useViewerStore.getState().loadGeneration;
+    useViewerStore.setState({
+      sessionId: 'session-startup',
+      folderPath: 'c:/startup',
+      isFolderScanning: true,
+      allImages: [
+        {
+          image_id: 'only',
+          path: 'c:/startup/only.jpg',
+          file_name: 'only.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1000',
+        },
+      ],
+      images: [
+        {
+          image_id: 'only',
+          path: 'c:/startup/only.jpg',
+          file_name: 'only.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1000',
+        },
+      ],
+      currentImagePath: 'c:/startup/only.jpg',
+      currentIndex: 0,
+      markedPaths: ['c:/startup/only.jpg'],
+      pendingEditsByPath: {
+        'c:/startup/only.jpg': {
+          rotationDegrees: 90,
+          cropRect: null,
+          pendingCropPreview: null,
+          updatedAt: 1,
+          history: [],
+        },
+      },
+    });
+
+    useViewerStore.getState().removeImagesByPaths(['c:/startup/only.jpg']);
+
+    const state = useViewerStore.getState();
+    expect(state.sessionId).toBe('session-startup');
+    expect(state.folderPath).toBe('c:/startup');
+    expect(state.isFolderScanning).toBe(true);
+    expect(state.loadGeneration).toBe(initialGeneration);
+    expect(state.allImages).toEqual([]);
+    expect(state.images).toEqual([]);
+    expect(state.currentImagePath).toBeNull();
+    expect(state.currentIndex).toBe(-1);
+    expect(state.markedPaths).toEqual([]);
+    expect(state.pendingEditsByPath).toEqual({});
+  });
 });

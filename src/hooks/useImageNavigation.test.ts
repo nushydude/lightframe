@@ -1587,4 +1587,140 @@ describe('useImageNavigation', () => {
     expect(useViewerStore.getState().currentImagePath).toBe('c:/test/d-renamed.jpg');
     expect(useViewerStore.getState().currentIndex).toBe(1);
   });
+
+  it.each(['modified', 'created', 'size'] as const)(
+    'does not flip %s ascending sort direction when deleting an image',
+    async (sortOrder) => {
+      const folderImages = [
+        {
+          path: 'c:/test/a.jpg',
+          file_name: 'a.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          created_at: '1000',
+          modified_at: '1000',
+        },
+        {
+          path: 'c:/test/b.jpg',
+          file_name: 'b.jpg',
+          extension: 'jpg',
+          size_bytes: 200,
+          created_at: '2000',
+          modified_at: '2000',
+        },
+        {
+          path: 'c:/test/c.jpg',
+          file_name: 'c.jpg',
+          extension: 'jpg',
+          size_bytes: 300,
+          created_at: '3000',
+          modified_at: '3000',
+        },
+        {
+          path: 'c:/test/d.jpg',
+          file_name: 'd.jpg',
+          extension: 'jpg',
+          size_bytes: 400,
+          created_at: '4000',
+          modified_at: '4000',
+        },
+      ];
+
+      useSettingsStore.setState({
+        settings: {
+          ...useSettingsStore.getState().settings,
+          sortOrder,
+          sortDirection: 'ascending',
+        },
+      });
+      vi.mocked(readFolderIndex).mockResolvedValue([]);
+      vi.mocked(refreshFolderIndex).mockResolvedValue(folderImages);
+
+      const { result } = renderHook(() => useImageNavigation());
+      await act(async () => {
+        await result.current.openFolder('c:/test');
+      });
+
+      expect(useViewerStore.getState().images.map((image) => image.file_name)).toEqual([
+        'a.jpg',
+        'b.jpg',
+        'c.jpg',
+        'd.jpg',
+      ]);
+      expect(useViewerStore.getState().currentImagePath).toBe('c:/test/a.jpg');
+      expect(useViewerStore.getState().currentIndex).toBe(0);
+
+      act(() => {
+        useViewerStore.getState().removeImagesByPaths(['c:/test/a.jpg']);
+      });
+
+      await waitFor(() => {
+        expect(useViewerStore.getState().images.map((image) => image.file_name)).toEqual([
+          'b.jpg',
+          'c.jpg',
+          'd.jpg',
+        ]);
+      });
+      expect(useViewerStore.getState().currentImagePath).toBe('c:/test/b.jpg');
+      expect(useViewerStore.getState().currentIndex).toBe(0);
+    }
+  );
+
+  it('allows an in-flight single-file startup folder scan to populate siblings after deleting the initial file', async () => {
+    const remainingSiblings = [
+      {
+        path: 'c:/test/img2.jpg',
+        file_name: 'img2.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+      {
+        path: 'c:/test/img3.jpg',
+        file_name: 'img3.jpg',
+        extension: 'jpg',
+        size_bytes: 300,
+        modified_at: '3000',
+      },
+    ];
+    (getParentFolder as any).mockReturnValue('c:/test');
+
+    let resolveScan: ((images: typeof remainingSiblings) => void) | undefined;
+    (scanFolder as any).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveScan = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => useImageNavigation());
+
+    await act(async () => {
+      await result.current.openImageForStartup('c:/test/img1.jpg');
+    });
+
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/test/img1.jpg');
+    expect(useViewerStore.getState().isFolderScanning).toBe(true);
+    const startupGeneration = useViewerStore.getState().loadGeneration;
+
+    act(() => {
+      useViewerStore.getState().removeImagesByPaths(['c:/test/img1.jpg']);
+    });
+
+    expect(useViewerStore.getState().isFolderScanning).toBe(true);
+    expect(useViewerStore.getState().loadGeneration).toBe(startupGeneration);
+    expect(useViewerStore.getState().currentImagePath).toBeNull();
+
+    resolveScan?.(remainingSiblings);
+
+    await waitFor(() => {
+      expect(useViewerStore.getState().isFolderScanning).toBe(false);
+      expect(useViewerStore.getState().images.map((image) => image.path)).toEqual([
+        'c:/test/img2.jpg',
+        'c:/test/img3.jpg',
+      ]);
+    });
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/test/img2.jpg');
+    expect(useViewerStore.getState().currentIndex).toBe(0);
+  });
 });
