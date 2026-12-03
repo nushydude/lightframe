@@ -18,6 +18,7 @@ export interface KeyboardHandlers {
   goLast: () => void;
   refreshFolder: () => void;
   deleteCurrentImage: () => void | Promise<void>;
+  undoLastDelete?: () => void | Promise<boolean | void>;
   startSlideshow: () => void;
   stopSlideshow: () => void | Promise<void>;
   toggleSlideshowPause: () => void;
@@ -71,6 +72,20 @@ function dispatchFileShortcut(event: KeyboardEvent, context: ApplicationShortcut
   return false;
 }
 
+function dispatchUndoShortcut(event: KeyboardEvent, context: ApplicationShortcutContext): boolean {
+  if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return false;
+  if (event.key !== 'z' && event.key !== 'Z') return false;
+  const state = useViewerStore.getState();
+  if (state.isCropMode) return false;
+  event.preventDefault();
+  if (context.currentImagePath && state.pendingEditsByPath[context.currentImagePath]) {
+    state.undoLastEdit(context.currentImagePath);
+  } else {
+    void context.handlers.undoLastDelete?.();
+  }
+  return true;
+}
+
 function dispatchPanelShortcut(event: KeyboardEvent, context: ApplicationShortcutContext): boolean {
   const { handlers } = context;
   if (!event.ctrlKey) return false;
@@ -99,7 +114,11 @@ function dispatchApplicationModifierShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
 ): boolean {
-  return dispatchFileShortcut(event, context) || dispatchPanelShortcut(event, context);
+  return (
+    dispatchUndoShortcut(event, context) ||
+    dispatchFileShortcut(event, context) ||
+    dispatchPanelShortcut(event, context)
+  );
 }
 
 function dispatchEscapeShortcut(

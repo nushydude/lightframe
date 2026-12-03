@@ -28,6 +28,7 @@ interface CreateViewerCommandsOptions {
   copyCurrentImage: () => Promise<void>;
   copyCurrentImagePath: () => Promise<void>;
   deleteCurrentImage: () => Promise<void>;
+  undoLastDelete?: () => Promise<unknown>;
   toggleProjector: () => Promise<void>;
   enterCropMode: () => void;
   startSlideshow: () => void;
@@ -224,6 +225,18 @@ export function createViewerCommands(options: CreateViewerCommandsOptions): View
       isEnabled: (state) => Boolean(state.currentImagePath),
       run: () => options.deleteCurrentImage(),
     },
+    ...(options.undoLastDelete
+      ? [
+          {
+            id: 'undo-last-delete',
+            label: 'Undo Last Delete',
+            keywords: ['undo', 'restore', 'trash', 'recycle', 'delete'],
+            shortcut: 'Ctrl+Z',
+            isEnabled: (state: ViewerState) => Boolean(state.sessionId),
+            run: () => void options.undoLastDelete?.(),
+          },
+        ]
+      : []),
     {
       id: 'toggle-projector',
       label: 'Toggle Projector Mode',

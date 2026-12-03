@@ -5,6 +5,7 @@ import {
   copyCurrentImagePath,
   deleteCurrentImage,
   openCurrentImageInEditor,
+  undoLastDeletedImage,
 } from '../services/viewerActions';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
 
@@ -54,6 +55,7 @@ export function useAppKeyboardShortcuts({
         currentImagePath: useViewerStore.getState().currentImagePath,
         removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
       }),
+    undoLastDelete: () => undoLastDeletedImage(),
     startSlideshow,
     stopSlideshow,
     toggleSlideshowPause,

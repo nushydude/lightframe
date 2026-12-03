@@ -825,6 +825,7 @@ fn registered_command_surface_has_no_legacy_privileged_path_or_plugin_reveal_byp
         "get_thumbnail",
         "get_exif_metadata",
         "move_to_trash",
+        "restore_last_trashed_image",
         "transfer_images_to_folder",
         "save_rotated_image",
         "save_cropped_copy",
@@ -1034,4 +1035,109 @@ fn apply_delta_rejects_secondary_window_out_of_root_traversal_and_directory_alia
     let current = state.snapshot("main", &opened.session_id, false).unwrap();
     assert_eq!(current.images.len(), 1);
     assert_eq!(current.images[0].image.file_name, "inside.png");
+}
+
+#[test]
+fn undo_delete_stack_is_bounded_and_cleared_on_session_replace_or_close() {
+    let root = tempdir().unwrap();
+    image(root.path(), "keep.jpg");
+    let state = Authority::default();
+    let first = open(&state, root.path());
+
+    for index in 0..(MAX_DELETED_UNDO_ENTRIES + 4) {
+        let path = root.path().join(format!("deleted-{index}.jpg"));
+        state.record_deleted_image("main", &first.session_id, path).unwrap();
+    }
+
+    {
+        let registry = state.lock().unwrap();
+        let stack = &registry.session.as_ref().unwrap().deleted_undo_stack;
+        assert_eq!(stack.len(), MAX_DELETED_UNDO_ENTRIES);
+        assert_eq!(stack.first().unwrap().original_path.file_name().unwrap(), "deleted-4.jpg");
+        assert_eq!(
+            stack.last().unwrap().original_path.file_name().unwrap(),
+            format!("deleted-{}.jpg", MAX_DELETED_UNDO_ENTRIES + 3).as_str()
+        );
+    }
+
+    // Replacing the session clears the previous undo stack.
+    let second = open(&state, root.path());
+    assert!(state.restore_last_deleted("main", &second.session_id).unwrap().is_none());
+    // Stale session id fails closed.
+    assert!(state.restore_last_deleted("main", &first.session_id).is_err());
+
+    // Closing the session clears the undo stack as well.
+    state
+        .record_deleted_image("main", &second.session_id, root.path().join("deleted-after.jpg"))
+        .unwrap();
+    state.close("main", &second.session_id).unwrap();
+    assert!(state.restore_last_deleted("main", &second.session_id).is_err());
+}
+
+#[test]
+fn undo_delete_refuses_overwrite_when_file_already_exists_at_original_path() {
+    let root = tempdir().unwrap();
+    let existing = image(root.path(), "existing.jpg");
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    state.record_deleted_image("main", &opened.session_id, existing.clone()).unwrap();
+    let err = state.restore_last_deleted("main", &opened.session_id).unwrap_err();
+    assert!(err.contains("already exists"), "unexpected error: {err}");
+    assert_eq!(fs::read(&existing).unwrap(), b"synthetic image");
+}
+
+#[test]
+fn undo_delete_returns_none_when_empty_and_enforces_main_window() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.jpg");
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    assert!(state.restore_last_deleted("main", &opened.session_id).unwrap().is_none());
+    assert!(state
+        .restore_last_deleted("secondary", &opened.session_id)
+        .unwrap_err()
+        .contains("WINDOW_DENIED"));
+    assert!(state
+        .record_deleted_image("secondary", &opened.session_id, root.path().join("photo.jpg"))
+        .unwrap_err()
+        .contains("WINDOW_DENIED"));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn undo_delete_select_matching_trash_item_prefers_newest_matching_entry() {
+    let root = tempdir().unwrap();
+    let other_root = tempdir().unwrap();
+    let target = root.path().join("photo.jpg");
+    let items = vec![
+        trash::TrashItem {
+            id: "old".into(),
+            name: "photo.jpg".into(),
+            original_parent: root.path().to_path_buf(),
+            time_deleted: 100,
+        },
+        trash::TrashItem {
+            id: "other-dir".into(),
+            name: "photo.jpg".into(),
+            original_parent: other_root.path().to_path_buf(),
+            time_deleted: 500,
+        },
+        trash::TrashItem {
+            id: "newest".into(),
+            name: "photo.jpg".into(),
+            original_parent: root.path().to_path_buf(),
+            time_deleted: 300,
+        },
+        trash::TrashItem {
+            id: "other-name".into(),
+            name: "other.jpg".into(),
+            original_parent: root.path().to_path_buf(),
+            time_deleted: 400,
+        },
+    ];
+
+    let matched = select_matching_trash_item(items, &target).expect("expected matching item");
+    assert_eq!(matched.id, std::ffi::OsString::from("newest"));
 }

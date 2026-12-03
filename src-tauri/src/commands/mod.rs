@@ -561,6 +561,10 @@ pub struct AppSettings {
     pub external_editor_label: Option<String>,
     #[serde(default)]
     pub persisted_marked_folders: Vec<PersistedMarkedFolder>,
+    #[serde(default)]
+    pub skip_delete_confirmation: bool,
+    #[serde(default)]
+    pub sync_curation_to_xmp_sidecar: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -690,6 +694,8 @@ impl Default for AppSettings {
             external_editor_path: None,
             external_editor_label: None,
             persisted_marked_folders: Vec::new(),
+            skip_delete_confirmation: false,
+            sync_curation_to_xmp_sidecar: false,
         }
     }
 }
@@ -1103,6 +1109,132 @@ fn restore_normal_orientation(
             .map_err(|error| format!("Failed to preserve metadata after {context}: {error}"))?;
     }
 
+    Ok(())
+}
+
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
+fn has_non_normal_exif_orientation(jpeg_bytes: &[u8]) -> bool {
+    let mut cursor = io::Cursor::new(jpeg_bytes);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut cursor) else {
+        return false;
+    };
+    exif_data
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .is_some_and(|orientation| orientation != 1)
+}
+
+fn try_lossless_jpeg_crop_bytes(
+    jpeg_bytes: &[u8],
+    crop_rect: CropRect,
+    rotation_degrees: i32,
+) -> Option<Vec<u8>> {
+    if rotation_degrees.rem_euclid(360) != 0 {
+        return None;
+    }
+    if has_non_normal_exif_orientation(jpeg_bytes) {
+        return None;
+    }
+    let decoder = libjpeg_turbo_rs::Decoder::new(jpeg_bytes).ok()?;
+    let header = decoder.header();
+    if header.is_lossless || header.components.is_empty() {
+        return None;
+    }
+    let width = u32::from(header.width);
+    let height = u32::from(header.height);
+    if validate_crop_rect(crop_rect, width, height).is_err() {
+        return None;
+    }
+    let max_h = header
+        .components
+        .iter()
+        .map(|component| u32::from(component.horizontal_sampling))
+        .max()
+        .unwrap_or(0);
+    let max_v = header
+        .components
+        .iter()
+        .map(|component| u32::from(component.vertical_sampling))
+        .max()
+        .unwrap_or(0);
+    if max_h == 0 || max_v == 0 || max_h > 4 || max_v > 4 {
+        return None;
+    }
+    let mcu_w = max_h * 8;
+    let mcu_h = max_v * 8;
+    if !crop_rect.x.is_multiple_of(mcu_w) || !crop_rect.y.is_multiple_of(mcu_h) {
+        return None;
+    }
+
+    libjpeg_turbo_rs::transform_jpeg_with_options(
+        jpeg_bytes,
+        &TransformOptions {
+            op: TransformOp::None,
+            crop: Some(libjpeg_turbo_rs::CropRegion {
+                x: crop_rect.x as usize,
+                y: crop_rect.y as usize,
+                width: crop_rect.width as usize,
+                height: crop_rect.height as usize,
+            }),
+            trim: false,
+            perfect: true,
+            copy_markers: MarkerCopyMode::All,
+            ..Default::default()
+        },
+    )
+    .ok()
+}
+
+fn try_lossless_jpeg_crop(
+    source: &image_resource_policy::ImageSource,
+    crop_rect: CropRect,
+    rotation_degrees: i32,
+    operation: image_resource_policy::OperationClass,
+) -> Result<Option<Vec<u8>>, String> {
+    if rotation_degrees.rem_euclid(360) != 0 {
+        return Ok(None);
+    }
+    let (source_width, source_height) = validate_source_for_operation(source, operation)?;
+    let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+    if image_resource_policy::validate_output_dimensions(crop_rect.width, crop_rect.height, &limits)
+        .is_err()
+        || image_resource_policy::validate_lossless_rotation_memory(
+            source_width,
+            source_height,
+            source.encoded_len(),
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let jpeg_bytes = source.read_bytes().map_err(|error| policy_error(operation, error))?;
+    Ok(try_lossless_jpeg_crop_bytes(&jpeg_bytes, crop_rect, rotation_degrees))
+}
+
+fn write_bytes_atomically_to_copy(
+    output_path: &Path,
+    bytes: &[u8],
+    error_prefix: &str,
+) -> Result<(), String> {
+    let temp_path = build_crop_temp_path(output_path)?;
+    if let Err(err) = fs::write(&temp_path, bytes) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("{error_prefix}: {err}"));
+    }
+    let replace_result = if output_path.exists() {
+        replace_file_safely(&temp_path, output_path)
+    } else {
+        fs::rename(&temp_path, output_path).map_err(|err| format!("{error_prefix}: {err}"))
+    };
+    if let Err(err) = replace_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -2203,6 +2335,22 @@ fn save_cropped_copy_blocking(
         image_resource_policy::OperationClass::Crop,
     )
     .map_err(|error| policy_error(image_resource_policy::OperationClass::Crop, error))?;
+    if is_jpeg_path(input_path) && is_jpeg_path(output_path_ref) {
+        if let Some(lossless_bytes) = try_lossless_jpeg_crop(
+            &source,
+            crop_rect,
+            rotation_degrees.unwrap_or(0),
+            image_resource_policy::OperationClass::Crop,
+        )? {
+            crate::media_executor::checkpoint()?;
+            write_bytes_atomically_to_copy(
+                output_path_ref,
+                &lossless_bytes,
+                "Failed to save cropped copy",
+            )?;
+            return Ok(());
+        }
+    }
     let img = open_image_with_resource_limits(&source, image_resource_policy::OperationClass::Crop)
         .map_err(|error| format!("Failed to open image for crop: {error}"))?;
     let cropped = crop_before_rotation(
@@ -2237,6 +2385,27 @@ fn overwrite_with_crop_blocking(
         image_resource_policy::OperationClass::Overwrite,
     )
     .map_err(|error| policy_error(image_resource_policy::OperationClass::Overwrite, error))?;
+    if is_jpeg_path(input_path) {
+        if let Some(lossless_bytes) = try_lossless_jpeg_crop(
+            &source,
+            crop_rect,
+            rotation_degrees.unwrap_or(0),
+            image_resource_policy::OperationClass::Overwrite,
+        )? {
+            let temp_path = build_crop_temp_path(input_path)?;
+            if let Err(err) = fs::write(&temp_path, &lossless_bytes) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(format!("Failed to write temporary cropped image: {err}"));
+            }
+            if let Err(err) = checkpoint_before_edit_publish(&temp_path)
+                .and_then(|()| source.replace(&temp_path, input_path))
+            {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
     let metadata = crate::image_metadata::read_edit_exif(&source)?;
     let img =
         open_image_with_resource_limits(&source, image_resource_policy::OperationClass::Overwrite)
@@ -4282,6 +4451,96 @@ mod tests {
         assert_eq!(settings.external_editor_path, None);
         assert_eq!(settings.external_editor_label, None);
         assert!(settings.persisted_marked_folders.is_empty());
+        assert!(!settings.skip_delete_confirmation);
+        assert!(!settings.sync_curation_to_xmp_sidecar);
+    }
+
+    fn build_test_jpeg_with_com_marker(width: u32, height: u32, comment: &[u8]) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])
+        });
+        let mut encoded = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90)
+            .encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
+        assert_eq!(&encoded[0..2], &[0xFF, 0xD8]);
+        let marker_len = (comment.len() + 2) as u16;
+        let mut with_com = Vec::with_capacity(encoded.len() + 4 + comment.len());
+        with_com.extend_from_slice(&encoded[0..2]);
+        with_com.extend_from_slice(&[0xFF, 0xFE]);
+        with_com.extend_from_slice(&marker_len.to_be_bytes());
+        with_com.extend_from_slice(comment);
+        with_com.extend_from_slice(&encoded[2..]);
+        with_com
+    }
+
+    #[test]
+    fn lossless_jpeg_crop_produces_exact_dimensions_and_preserves_markers() {
+        let marker = b"LightFrameLosslessMarker";
+        let jpeg = build_test_jpeg_with_com_marker(64, 64, marker);
+        let cropped = try_lossless_jpeg_crop_bytes(
+            &jpeg,
+            CropRect { x: 16, y: 16, width: 32, height: 24 },
+            0,
+        )
+        .expect("MCU-aligned crop should take lossless fast path");
+
+        let decoder = libjpeg_turbo_rs::Decoder::new(&cropped).unwrap();
+        assert_eq!(decoder.header().width, 32);
+        assert_eq!(decoder.header().height, 24);
+        assert!(
+            cropped.windows(marker.len()).any(|window| window == marker),
+            "expected COM marker to be preserved losslessly"
+        );
+    }
+
+    #[test]
+    fn lossless_jpeg_crop_falls_back_for_unaligned_origin_or_nonzero_rotation() {
+        let jpeg = build_test_jpeg_with_com_marker(64, 64, b"marker");
+        assert!(try_lossless_jpeg_crop_bytes(
+            &jpeg,
+            CropRect { x: 3, y: 16, width: 32, height: 24 },
+            0,
+        )
+        .is_none());
+        assert!(try_lossless_jpeg_crop_bytes(
+            &jpeg,
+            CropRect { x: 16, y: 16, width: 32, height: 24 },
+            90,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn lossless_jpeg_crop_save_copy_and_overwrite_preserve_markers_and_fallback_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = b"LosslessCropCopyMarker";
+        let jpeg = build_test_jpeg_with_com_marker(64, 64, marker);
+        let src_path = dir.path().join("source.jpg");
+        let copy_path = dir.path().join("cropped.jpg");
+        fs::write(&src_path, &jpeg).unwrap();
+
+        save_cropped_copy_blocking(
+            src_path.to_string_lossy().into_owned(),
+            CropRect { x: 16, y: 16, width: 32, height: 32 },
+            copy_path.to_string_lossy().into_owned(),
+            Some(0),
+        )
+        .unwrap();
+        let copy_bytes = fs::read(&copy_path).unwrap();
+        let copy_header = libjpeg_turbo_rs::Decoder::new(&copy_bytes).unwrap();
+        assert_eq!((copy_header.header().width, copy_header.header().height), (32, 32));
+        assert!(copy_bytes.windows(marker.len()).any(|w| w == marker));
+
+        // Non-MCU-aligned overwrite falls back cleanly to re-encode and produces exact dimensions.
+        overwrite_with_crop_blocking(
+            src_path.to_string_lossy().into_owned(),
+            CropRect { x: 5, y: 7, width: 30, height: 26 },
+            Some(0),
+        )
+        .unwrap();
+        let (w, h) = image::image_dimensions(&src_path).unwrap();
+        assert_eq!((w, h), (30, 26));
     }
 
     #[cfg(windows)]

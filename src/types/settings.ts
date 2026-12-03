@@ -77,6 +77,8 @@ export interface AppSettings {
   externalEditorPath?: string;
   externalEditorLabel?: string;
   persistedMarkedFolders: PersistedMarkedFolder[];
+  skipDeleteConfirmation: boolean;
+  syncCurationToXmpSidecar: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -105,6 +107,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   quickDestinations: [],
   pinnedToolbarActions: [],
   persistedMarkedFolders: [],
+  skipDeleteConfirmation: false,
+  syncCurationToXmpSidecar: false,
 };
 
 const MAX_RECENT_FOLDERS = 12;
@@ -156,6 +160,8 @@ export function settingsToRust(settings: AppSettings): Record<string, unknown> {
       marked_paths: folder.markedPaths,
       updated_at: folder.updatedAt,
     })),
+    skip_delete_confirmation: settings.skipDeleteConfirmation,
+    sync_curation_to_xmp_sidecar: settings.syncCurationToXmpSidecar,
   };
 }
 
@@ -210,6 +216,14 @@ export function settingsFromRust(raw: Record<string, unknown>): AppSettings {
     externalEditorPath: optionalTrimmedString(raw.external_editor_path),
     externalEditorLabel: optionalTrimmedString(raw.external_editor_label),
     persistedMarkedFolders: parsePersistedMarkedFolders(raw.persisted_marked_folders),
+    skipDeleteConfirmation: booleanSetting(
+      raw.skip_delete_confirmation,
+      DEFAULT_SETTINGS.skipDeleteConfirmation
+    ),
+    syncCurationToXmpSidecar: booleanSetting(
+      raw.sync_curation_to_xmp_sidecar,
+      DEFAULT_SETTINGS.syncCurationToXmpSidecar
+    ),
   };
 }
 

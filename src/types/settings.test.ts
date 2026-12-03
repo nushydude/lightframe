@@ -159,6 +159,30 @@ describe('settingsToRust', () => {
     });
   });
 
+  it('maps skipDeleteConfirmation and syncCurationToXmpSidecar to and from rust payloads', () => {
+    expect(DEFAULT_SETTINGS.skipDeleteConfirmation).toBe(false);
+    expect(DEFAULT_SETTINGS.syncCurationToXmpSidecar).toBe(false);
+
+    const rust = settingsToRust({
+      ...DEFAULT_SETTINGS,
+      skipDeleteConfirmation: true,
+      syncCurationToXmpSidecar: true,
+    });
+
+    expect(rust).toMatchObject({
+      skip_delete_confirmation: true,
+      sync_curation_to_xmp_sidecar: true,
+    });
+
+    const parsed = settingsFromRust(rust);
+    expect(parsed.skipDeleteConfirmation).toBe(true);
+    expect(parsed.syncCurationToXmpSidecar).toBe(true);
+
+    const defaulted = settingsFromRust({});
+    expect(defaulted.skipDeleteConfirmation).toBe(false);
+    expect(defaulted.syncCurationToXmpSidecar).toBe(false);
+  });
+
   it('maps update channel to rust payloads', () => {
     const rust = settingsToRust({
       ...DEFAULT_SETTINGS,
