@@ -123,26 +123,30 @@ pub fn codec_capability_for_extension(extension: &str) -> CodecCapability {
             thumbnail: native_backend_or_browser(),
             detail: native_detail_backend(),
         },
+        "jxl" => CodecCapability {
+            metadata: native_backend_or_browser(),
+            metadata_fallback: native_metadata_fallback(),
+            thumbnail: native_backend_or_browser(),
+            detail: CodecBackend::Unsupported,
+        },
         "svg" => CodecCapability {
             metadata: CodecBackend::BrowserRenderable,
             metadata_fallback: None,
             thumbnail: CodecBackend::BrowserRenderable,
             detail: CodecBackend::Unsupported,
         },
-        "raf" | "nef" => CodecCapability {
+        "raf" | "nef" | "cr2" | "cr3" | "arw" | "dng" | "orf" | "rw2" => CodecCapability {
             metadata: CodecBackend::RustImage,
             metadata_fallback: None,
             thumbnail: CodecBackend::RustImage,
             detail: CodecBackend::Unsupported,
         },
-        "dng" | "cr2" | "cr3" | "nrw" | "arw" | "srf" | "sr2" | "orf" | "rw2" | "pef" | "srw" => {
-            CodecCapability {
-                metadata: raw_native_backend(),
-                metadata_fallback: None,
-                thumbnail: raw_native_backend(),
-                detail: CodecBackend::Unsupported,
-            }
-        }
+        "nrw" | "srf" | "sr2" | "pef" | "srw" => CodecCapability {
+            metadata: raw_native_backend(),
+            metadata_fallback: None,
+            thumbnail: raw_native_backend(),
+            detail: CodecBackend::Unsupported,
+        },
         _ => CodecCapability {
             metadata: CodecBackend::Unsupported,
             metadata_fallback: None,
@@ -226,7 +230,7 @@ pub fn generate_region_jpeg(
 fn reject_raf_container(path: &Path) -> Result<(), NativeError> {
     if crate::raw_preview::is_bounded_raw(path) {
         return Err(NativeError::Codec(
-            "RAF/NEF require the bounded embedded JPEG path; native container decoding is disabled"
+            "Bounded RAW formats (RAF/NEF/CR2/CR3/ARW/DNG/ORF/RW2) require the bounded embedded JPEG path; native container decoding is disabled"
                 .into(),
         ));
     }
@@ -1150,7 +1154,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn codec_capability_uses_windows_native_for_raw_previews_on_windows() {
-        for extension in ["dng", "cr2", "cr3", "arw", "orf", "rw2", "pef", "srw"] {
+        for extension in ["nrw", "srf", "sr2", "pef", "srw"] {
             let capability = codec_capability_for_extension(extension);
 
             assert_eq!(capability.metadata, CodecBackend::WindowsNative);
@@ -1160,10 +1164,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codec_capability_uses_rust_bounded_preview_for_expanded_raw_formats() {
+        for extension in ["raf", "nef", "cr2", "cr3", "arw", "dng", "orf", "rw2"] {
+            let capability = codec_capability_for_extension(extension);
+
+            assert_eq!(capability.metadata, CodecBackend::RustImage);
+            assert_eq!(capability.metadata_fallback, None);
+            assert_eq!(capability.thumbnail, CodecBackend::RustImage);
+            assert_eq!(capability.detail, CodecBackend::Unsupported);
+        }
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn codec_capability_keeps_raw_formats_on_placeholder_paths_without_windows_native() {
-        for extension in ["dng", "cr2", "cr3", "arw", "orf", "rw2", "pef", "srw"] {
+        for extension in ["nrw", "srf", "sr2", "pef", "srw"] {
             let capability = codec_capability_for_extension(extension);
 
             assert_eq!(capability.metadata, CodecBackend::Unsupported);
@@ -1178,8 +1194,9 @@ mod tests {
     fn native_preview_is_preferred_for_heif_formats_on_windows() {
         assert!(should_prefer_native_preview(Path::new("sample.heic")));
         assert!(should_prefer_native_preview(Path::new("sample.HEIF")));
-        assert!(should_prefer_native_preview(Path::new("sample.cr2")));
-        assert!(should_prefer_native_preview(Path::new("sample.DNG")));
+        assert!(should_prefer_native_preview(Path::new("sample.pef")));
+        assert!(!should_prefer_native_preview(Path::new("sample.cr2")));
+        assert!(!should_prefer_native_preview(Path::new("sample.DNG")));
         assert!(!should_prefer_native_preview(Path::new("sample.jpg")));
     }
 
@@ -1188,6 +1205,15 @@ mod tests {
     fn native_preview_is_not_preferred_without_windows_native_codecs() {
         assert!(!should_prefer_native_preview(Path::new("sample.heic")));
         assert!(!should_prefer_native_preview(Path::new("sample.cr2")));
+    }
+
+    #[test]
+    fn codec_capability_supports_jxl_via_native_or_browser() {
+        let capability = codec_capability_for_extension("jxl");
+        assert_eq!(capability.metadata, native_backend_or_browser());
+        assert_eq!(capability.metadata_fallback, native_metadata_fallback());
+        assert_eq!(capability.thumbnail, native_backend_or_browser());
+        assert_eq!(capability.detail, CodecBackend::Unsupported);
     }
 
     #[test]

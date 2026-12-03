@@ -19,6 +19,7 @@ import {
 } from '../services/thumbnailCache';
 import { closeSecondaryWindow, openSecondaryWindow } from '../services/tauriCommands';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
+import { useBurstGrouping } from '../hooks/useBurstAnalysis';
 import { useProjectorState } from '../hooks/useProjectorState';
 import { FolderSortMenu } from './FolderSortMenu';
 import { selectRangePaths, toggleSelectionPath } from '../services/contactSheetSelection';
@@ -141,6 +142,11 @@ export function ContactSheet({
   const lastRevealedCurrentPathRef = useRef<string | null>(null);
   const initialRevealPendingRef = useRef(true);
   const { handleThumbnailLoaded, isThumbnailConsumerActive } = useThumbnailRefreshSignal();
+  const {
+    enabled: burstEnabled,
+    groupByPath: burstGroupByPath,
+    sharpestPaths: burstSharpestPaths,
+  } = useBurstGrouping();
 
   const normalizedQuery = useMemo(() => normalizeContactSheetQuery(searchQuery), [searchQuery]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
@@ -1554,6 +1560,14 @@ export function ContactSheet({
                         {isFavorite && <span className="grid-curation-badge favorite">★</span>}
                         {rating > 0 && <span className="grid-curation-badge rating">{rating}</span>}
                       </div>
+                    )}
+                    {burstEnabled && burstGroupByPath[image.path] && (
+                      <span
+                        className={`burst-badge grid-burst-badge ${burstSharpestPaths.has(image.path) ? 'sharpest' : 'grouped'}`}
+                        aria-hidden="true"
+                      >
+                        {burstSharpestPaths.has(image.path) ? 'Sharpest' : 'Burst'}
+                      </span>
                     )}
                     {url ? (
                       <img src={url} alt="" draggable={false} />

@@ -17,6 +17,7 @@ import {
   preloadThumbnails,
 } from '../services/thumbnailCache';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
+import { useBurstGrouping } from '../hooks/useBurstAnalysis';
 
 const THUMBNAIL_ITEM_SIZE = 70;
 const THUMBNAIL_ITEM_GAP = 8;
@@ -115,6 +116,11 @@ export function ThumbnailStrip() {
   const metricsImagesRef = useRef(images);
   const hasSyncedInitialScrollRef = useRef(false);
   const { handleThumbnailLoaded, isThumbnailConsumerActive } = useThumbnailRefreshSignal();
+  const {
+    enabled: burstEnabled,
+    groupByPath: burstGroupByPath,
+    sharpestPaths: burstSharpestPaths,
+  } = useBurstGrouping();
 
   const [virtualMetrics, setVirtualMetrics] = useState<VirtualMetrics>(virtualMetricsRef.current);
   const renderMetrics =
@@ -401,6 +407,14 @@ export function ThumbnailStrip() {
                 <img src={url} alt="" draggable={false} />
               ) : (
                 <div className="thumbnail-placeholder" />
+              )}
+              {burstEnabled && burstGroupByPath[image.path] && (
+                <span
+                  className={`burst-badge ${burstSharpestPaths.has(image.path) ? 'sharpest' : 'grouped'}`}
+                  aria-hidden="true"
+                >
+                  {burstSharpestPaths.has(image.path) ? 'Sharpest' : 'Burst'}
+                </span>
               )}
             </button>
           );

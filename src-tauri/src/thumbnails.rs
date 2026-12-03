@@ -546,12 +546,12 @@ pub fn hash_cache_key(cache_key: &str) -> String {
 
 pub fn format_support_for_path(file_path: &Path) -> FormatSupport {
     match normalized_extension(file_path).as_deref() {
-        Some("raf" | "nef") => FormatSupport {
+        Some("raf" | "nef" | "cr2" | "cr3" | "arw" | "dng" | "orf" | "rw2") => FormatSupport {
             browser_renderable: false,
             rust_decode_supported: true,
             metadata_supported: true,
             thumbnail_supported: true,
-            support_note: Some("RAF and fixture-backed classic TIFF NEF dimensions, thumbnails, and previews use bounded embedded JPEGs, without a Windows RAW codec. NEF evidence is limited to Nikon D70s. Resolution is the embedded preview, not the sensor. No demosaic or ICC colour conversion is performed. JPEG decoder failures may use placeholders; container validation, resource admission, I/O, cancellation, source-change, and unsupported-profile errors return recoverable failures."),
+            support_note: Some("Bounded RAW (RAF, NEF, CR2, CR3, ARW, DNG, ORF, RW2) dimensions, thumbnails, and previews use bounded embedded JPEGs without a Windows RAW codec. Resolution is the embedded preview, not the sensor. No demosaic or ICC colour conversion is performed."),
         },
         Some("heic") => FormatSupport {
             browser_renderable: true,
@@ -578,6 +578,15 @@ pub fn format_support_for_path(file_path: &Path) -> FormatSupport {
             thumbnail_supported: true,
             support_note: Some(
                 "SVG files use a labeled placeholder thumbnail because LightFrame does not rasterize SVG thumbnails in Rust yet.",
+            ),
+        },
+        Some("jxl") => FormatSupport {
+            browser_renderable: true,
+            rust_decode_supported: false,
+            metadata_supported: true,
+            thumbnail_supported: true,
+            support_note: Some(
+                "JPEG XL uses Windows native codecs or browser decoding when available.",
             ),
         },
         Some("avif") => FormatSupport {
@@ -3546,7 +3555,7 @@ mod tests {
     #[test]
     fn native_thumbnail_input_growth_is_terminal_without_rust_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("growing.dng");
+        let path = dir.path().join("growing.pef");
         fs::write(&path, b"small input").unwrap();
         image_resource_policy::before_next_source_open(|path| {
             fs::OpenOptions::new()
@@ -4054,7 +4063,7 @@ mod tests {
     #[test]
     fn raw_preview_requests_return_stable_placeholder_asset() {
         let dir = tempdir().unwrap();
-        let image_path = dir.path().join("sample.cr2");
+        let image_path = dir.path().join("sample.pef");
         let cache_dir = dir.path().join("previews");
         fs::write(&image_path, b"not-a-decodable-raw").unwrap();
 
@@ -4068,7 +4077,7 @@ mod tests {
         assert_eq!(first.height, Some(PREVIEW_PLACEHOLDER_SIZE));
 
         let decoded = fs::read_to_string(&first.file_path).unwrap();
-        assert!(decoded.contains(">CR2<"));
+        assert!(decoded.contains(">PEF<"));
         assert!(decoded.contains("RAW preview unavailable"));
     }
 
@@ -4145,7 +4154,7 @@ mod tests {
         let cache_dir = dir.path().join("thumbs");
 
         for (extension, expected_label) in
-            [("heic", "HEIC"), ("heif", "HEIF"), ("avif", "AVIF"), ("svg", "SVG"), ("cr2", "CR2")]
+            [("heic", "HEIC"), ("heif", "HEIF"), ("avif", "AVIF"), ("svg", "SVG"), ("pef", "PEF")]
         {
             let image_path = dir.path().join(format!("sample.{}", extension));
             fs::write(&image_path, b"not-a-decodable-image").unwrap();
@@ -4188,7 +4197,7 @@ mod tests {
     #[test]
     fn cached_preview_lookup_skips_svg_fallbacks_for_native_raw_formats() {
         let formats =
-            cached_preview_formats(Path::new("sample.cr2"), "cached-preview-native-raw-empty-key");
+            cached_preview_formats(Path::new("sample.pef"), "cached-preview-native-raw-empty-key");
 
         assert_eq!(formats, &[GeneratedImageFormat::Jpeg]);
     }
@@ -4196,7 +4205,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cached_raw_fallbacks_are_reused_after_native_failure() {
-        let path = Path::new("sample.cr2");
+        let path = Path::new("sample.pef");
         let failed_key = "cached-raw-fallback-reuse-failed-key";
         let other_key = "cached-raw-fallback-reuse-other-key";
         remember_raw_native_decode_failure(path, failed_key);

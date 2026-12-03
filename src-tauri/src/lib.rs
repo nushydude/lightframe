@@ -1,3 +1,4 @@
+mod animation;
 mod atomic_file;
 mod authority;
 mod commands;
@@ -6,6 +7,7 @@ mod display_inhibition;
 mod folder_index;
 mod folder_watcher;
 mod generated_cache_maintenance;
+mod image_analysis;
 mod image_metadata;
 pub mod image_resource_policy;
 mod media_executor;
@@ -164,6 +166,9 @@ pub fn run() {
             authority::commands::save_scaled_copy,
             authority::commands::overwrite_with_crop,
             authority::commands::get_thumbnail,
+            authority::commands::get_thumbnail_metrics_batch,
+            authority::commands::get_animation_info,
+            authority::commands::get_animation_frame,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

@@ -34,6 +34,9 @@ interface CreateViewerCommandsOptions {
   startSlideshow: () => void;
   toggleCompareMode: () => void;
   toggleMarkedCurrent: () => void;
+  toggleBurstAnalysis?: () => void;
+  jumpToSharpestInBurst?: () => void;
+  markNonSharpestInBurst?: () => void;
   togglePerformanceTelemetry: () => void;
   resetPerformanceTelemetry: () => void;
 }
@@ -301,6 +304,41 @@ export function createViewerCommands(options: CreateViewerCommandsOptions): View
       isEnabled: (state) => Boolean(state.currentImagePath),
       run: () => options.toggleMarkedCurrent(),
     },
+    ...(options.toggleBurstAnalysis
+      ? [
+          {
+            id: 'toggle-burst-analysis',
+            label: 'Toggle Burst & Sharpness Analysis',
+            keywords: ['burst', 'sharpness', 'cull', 'dhash', 'focus', 'group'],
+            isEnabled: (state: ViewerState) => state.images.length > 1,
+            run: () => options.toggleBurstAnalysis?.(),
+          },
+        ]
+      : []),
+    ...(options.jumpToSharpestInBurst
+      ? [
+          {
+            id: 'jump-to-sharpest-in-burst',
+            label: 'Jump to Sharpest in Burst',
+            keywords: ['burst', 'sharpest', 'focus', 'jump', 'best'],
+            isEnabled: (state: ViewerState) =>
+              Boolean(state.currentImagePath) && state.images.length > 1,
+            run: () => options.jumpToSharpestInBurst?.(),
+          },
+        ]
+      : []),
+    ...(options.markNonSharpestInBurst
+      ? [
+          {
+            id: 'mark-non-sharpest-in-burst',
+            label: 'Mark Non-Sharpest in Current Burst',
+            keywords: ['burst', 'cull', 'mark', 'blurry', 'sharpest'],
+            isEnabled: (state: ViewerState) =>
+              Boolean(state.currentImagePath) && state.images.length > 1,
+            run: () => options.markNonSharpestInBurst?.(),
+          },
+        ]
+      : []),
     {
       id: 'toggle-performance-telemetry',
       label: 'Toggle Performance Telemetry',
