@@ -22,6 +22,8 @@ use std::{
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_GRANTS: usize = 64;
 const MAX_DELETED_UNDO_ENTRIES: usize = 16;
+const MAX_CAPTION_SEARCH_FILES: usize = 2_000;
+const MAX_CAPTION_FILE_BYTES: u64 = 16 * 1024;
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -652,6 +654,69 @@ impl Authority {
             snapshot: snap,
             restored_path: restored.to_string_lossy().into_owned(),
         }))
+    }
+    pub fn search_folder_captions(
+        &self,
+        window: &str,
+        session_id: &str,
+        query: &str,
+    ) -> Result<Vec<String>, String> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, image_paths) = {
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, false)?;
+            let mut paths =
+                session.images.values().map(|record| record.path.clone()).collect::<Vec<_>>();
+            paths.sort_by_key(|a| path_key(a));
+            paths.truncate(MAX_CAPTION_SEARCH_FILES);
+            (session.root.clone(), paths)
+        };
+
+        validate_root(&root)?;
+
+        let mut matches = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for image_path in image_paths {
+            let sidecar = image_path.with_extension("txt");
+            let Ok(meta) = fs::symlink_metadata(&sidecar) else {
+                continue;
+            };
+            if !ordinary_entry(&meta) || !meta.is_file() || meta.len() > MAX_CAPTION_FILE_BYTES {
+                continue;
+            }
+            let Ok(resolved) = canonical(&sidecar) else {
+                continue;
+            };
+            if !contained(&root, &resolved) || !resolved.is_file() {
+                continue;
+            }
+            let Ok(file) = fs::File::open(&resolved) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_CAPTION_FILE_BYTES + 1),
+                &mut bytes,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if bytes.len() as u64 > MAX_CAPTION_FILE_BYTES {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes).to_lowercase();
+            if text.contains(&needle) && seen.insert(path_key(&image_path)) {
+                matches.push(image_path.to_string_lossy().into_owned());
+            }
+        }
+        matches.sort();
+        Ok(matches)
     }
 }
 

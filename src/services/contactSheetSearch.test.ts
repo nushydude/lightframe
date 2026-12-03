@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   buildContactSheetResultIndex,
   createContactSheetSearch,
+  extractCaptionSearchQuery,
   normalizeContactSheetPath,
   normalizeContactSheetQuery,
   searchContactSheetImages,
+  type ContactSheetSearchContext,
 } from './contactSheetSearch';
 import type { ImageFile } from '../types/image';
 
@@ -146,4 +148,81 @@ it('starts a fresh search observation for each immutable catalog', () => {
   expect(next('mars')).toEqual([{ image: newCatalog[0], sourceIndex: 0 }]);
   expect(oldVisits).toBe(1);
   expect(newVisits).toBe(1);
+});
+
+describe('unified search with metadata, curation, and captions', () => {
+  const context: ContactSheetSearchContext = {
+    metadataByPath: {
+      one: {
+        cameraMake: 'Sony',
+        cameraModel: 'A7RV',
+        lens: '85mm f/1.4',
+        iso: 800,
+        promptText: 'cinematic golden hour portrait',
+      },
+      two: {
+        cameraMake: 'Nikon',
+        cameraModel: 'Z8',
+        lens: '24-70mm',
+        iso: 3200,
+        promptText: 'misty pine forest dawn',
+      },
+    },
+    curationByPath: {
+      one: { rating: 5, favorite: true },
+      two: { rating: 4, favorite: false },
+      three: { rating: 2, favorite: false },
+    },
+    captionMatchedPaths: new Set(['two']),
+  };
+
+  it('matches plain queries across filename, EXIF, prompt, and caption paths', () => {
+    const metadataOnlyContext: ContactSheetSearchContext = {
+      metadataByPath: context.metadataByPath,
+      curationByPath: context.curationByPath,
+    };
+    expect(searchContactSheetImages(images, 'a7rv', metadataOnlyContext)).toEqual([
+      { image: images[0], sourceIndex: 0 },
+    ]);
+    expect(searchContactSheetImages(images, 'misty', metadataOnlyContext)).toEqual([
+      { image: images[1], sourceIndex: 1 },
+    ]);
+    expect(searchContactSheetImages(images, '800', metadataOnlyContext)).toEqual([
+      { image: images[0], sourceIndex: 0 },
+    ]);
+    // Caption match hits 'two' even when query is not in filename or EXIF
+    expect(searchContactSheetImages(images, 'lora_tag', context)).toEqual([
+      { image: images[1], sourceIndex: 1 },
+    ]);
+  });
+
+  it('supports structured prefixes iso:, camera:, prompt:, caption:, rating:', () => {
+    expect(searchContactSheetImages(images, 'iso:3200', context)).toEqual([
+      { image: images[1], sourceIndex: 1 },
+    ]);
+    expect(searchContactSheetImages(images, 'camera:sony', context)).toEqual([
+      { image: images[0], sourceIndex: 0 },
+    ]);
+    expect(searchContactSheetImages(images, 'prompt:golden', context)).toEqual([
+      { image: images[0], sourceIndex: 0 },
+    ]);
+    expect(searchContactSheetImages(images, 'caption:anything', context)).toEqual([
+      { image: images[1], sourceIndex: 1 },
+    ]);
+    expect(
+      searchContactSheetImages(images, 'rating:4+', context).map((r) => r.sourceIndex)
+    ).toEqual([0, 1]);
+    expect(searchContactSheetImages(images, 'rating:5', context)).toEqual([
+      { image: images[0], sourceIndex: 0 },
+    ]);
+  });
+
+  it('extracts caption search queries only when applicable and >= 2 chars', () => {
+    expect(extractCaptionSearchQuery('')).toBeNull();
+    expect(extractCaptionSearchQuery('a')).toBeNull();
+    expect(extractCaptionSearchQuery('sunset')).toBe('sunset');
+    expect(extractCaptionSearchQuery('caption:portrait')).toBe('portrait');
+    expect(extractCaptionSearchQuery('rating:4+')).toBeNull();
+    expect(extractCaptionSearchQuery('iso:800')).toBeNull();
+  });
 });

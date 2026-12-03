@@ -37,6 +37,12 @@ interface CreateViewerCommandsOptions {
   toggleBurstAnalysis?: () => void;
   jumpToSharpestInBurst?: () => void;
   markNonSharpestInBurst?: () => void;
+  toggleHistogram?: () => void;
+  toggleFocusPeaking?: () => void;
+  toggleClippingOverlay?: () => void;
+  toggleLoupe?: () => void;
+  toggleLookPreview?: () => void;
+  smartFocusZoom?: () => void;
   togglePerformanceTelemetry: () => void;
   resetPerformanceTelemetry: () => void;
 }
@@ -336,6 +342,72 @@ export function createViewerCommands(options: CreateViewerCommandsOptions): View
             isEnabled: (state: ViewerState) =>
               Boolean(state.currentImagePath) && state.images.length > 1,
             run: () => options.markNonSharpestInBurst?.(),
+          },
+        ]
+      : []),
+    ...(options.toggleHistogram
+      ? [
+          {
+            id: 'toggle-live-histogram',
+            label: 'Toggle Live Histogram',
+            keywords: ['histogram', 'rgb', 'luminance', 'exposure', 'analysis'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.toggleHistogram?.(),
+          },
+        ]
+      : []),
+    ...(options.toggleFocusPeaking
+      ? [
+          {
+            id: 'toggle-focus-peaking',
+            label: 'Toggle Focus Peaking Overlay',
+            keywords: ['focus', 'peaking', 'sharpness', 'edges', 'analysis'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.toggleFocusPeaking?.(),
+          },
+        ]
+      : []),
+    ...(options.toggleClippingOverlay
+      ? [
+          {
+            id: 'toggle-clipping-overlay',
+            label: 'Toggle Highlight/Shadow Clipping',
+            keywords: ['clipping', 'highlights', 'shadows', 'zebra', 'exposure'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.toggleClippingOverlay?.(),
+          },
+        ]
+      : []),
+    ...(options.toggleLoupe
+      ? [
+          {
+            id: 'toggle-precision-loupe',
+            label: 'Toggle 1:1 Precision Loupe',
+            keywords: ['loupe', 'magnifier', 'zoom', 'inspect', '1:1'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.toggleLoupe?.(),
+          },
+        ]
+      : []),
+    ...(options.toggleLookPreview
+      ? [
+          {
+            id: 'toggle-look-preview',
+            label: 'Toggle Real-Time Look Preview',
+            keywords: ['look', 'preview', 'exposure', 'contrast', 'saturation', 'temperature'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.toggleLookPreview?.(),
+          },
+        ]
+      : []),
+    ...(options.smartFocusZoom
+      ? [
+          {
+            id: 'smart-focus-zoom',
+            label: 'Smart Focus Zoom (1:1)',
+            keywords: ['smart', 'focus', 'auto', 'zoom', 'sharpest', '1:1'],
+            isEnabled: (state: ViewerState) => Boolean(state.currentImagePath),
+            run: () => options.smartFocusZoom?.(),
           },
         ]
       : []),

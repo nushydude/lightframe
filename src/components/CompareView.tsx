@@ -1,18 +1,39 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { getPreviewAsset } from '../services/imageAssetCache';
 import { getFileName } from '../services/tauriCommands';
+import {
+  clampWipePercent,
+  resolveQuadCompareIndices,
+  type CompareLayoutMode,
+} from '../services/compareModes';
 import { useZoomPan } from '../hooks/useZoomPan';
 import { useViewerStore } from '../state/viewerStore';
 
 const PREVIEW_MAX_DIMENSION = 2048;
+const AUTO_FLICKER_INTERVAL_MS = 400;
+
+const COMPARE_MODE_OPTIONS: Array<{ mode: CompareLayoutMode; label: string }> = [
+  { mode: '2-up', label: '2-Up' },
+  { mode: '4-up', label: '4-Up' },
+  { mode: 'wipe', label: 'Split Wipe' },
+  { mode: 'flicker', label: 'Flicker / Diff' },
+];
 
 type ComparePaneProps = {
-  roleLabel: 'Primary' | 'Candidate';
+  roleLabel: string;
   isFocused: boolean;
   imagePath: string;
   index: number;
   imageCount: number;
   imageStyle: CSSProperties;
+  onFocusPane?: () => void;
   onWheelNext: () => void;
   onWheelPrev: () => void;
 };
@@ -50,6 +71,25 @@ function useComparePreview(path: string): { src: string; hasError: boolean } {
   return { src, hasError };
 }
 
+function ComparePaneContent({
+  src,
+  hasError,
+  imageStyle,
+}: {
+  src: string;
+  hasError: boolean;
+  imageStyle: CSSProperties;
+}) {
+  if (src) {
+    return <img src={src} alt="" draggable={false} style={imageStyle} />;
+  }
+  return (
+    <div className="compare-pane-placeholder">
+      {hasError ? 'Unable to load preview' : 'Loading preview...'}
+    </div>
+  );
+}
+
 function ComparePane({
   roleLabel,
   isFocused,
@@ -57,24 +97,29 @@ function ComparePane({
   index,
   imageCount,
   imageStyle,
+  onFocusPane,
   onWheelNext,
   onWheelPrev,
 }: ComparePaneProps) {
   const { src, hasError } = useComparePreview(imagePath);
-  const className = ['compare-pane', isFocused ? 'focused' : ''].filter(Boolean).join(' ');
   const containerRef = useRef<HTMLDivElement>(null);
   const { zoomMode, isDragging, handleMouseDown, handleMouseMove, handleMouseUp, handleWheel } =
     useZoomPan(containerRef, { onWheelNext, onWheelPrev });
+  const isZoomable = zoomMode === 'actual' || zoomMode === 'custom';
   const canvasClassName = [
     'compare-pane-canvas',
     isDragging ? 'dragging' : '',
-    zoomMode === 'actual' || zoomMode === 'custom' ? 'zoomable' : '',
+    isZoomable ? 'zoomable' : '',
   ]
     .filter(Boolean)
     .join(' ');
 
   return (
-    <section className={className} aria-label={`${roleLabel} image pane`}>
+    <section
+      className={isFocused ? 'compare-pane focused' : 'compare-pane'}
+      aria-label={`${roleLabel} image pane`}
+      onClick={onFocusPane}
+    >
       <header className="compare-pane-header">
         <div className="compare-pane-title-group">
           <span className="compare-pane-role">{roleLabel}</span>
@@ -96,15 +141,374 @@ function ComparePane({
         onMouseLeave={handleMouseUp}
         onWheel={handleWheel}
       >
-        {src ? (
-          <img src={src} alt="" draggable={false} style={imageStyle} />
-        ) : hasError ? (
-          <div className="compare-pane-placeholder">Unable to load preview</div>
-        ) : (
-          <div className="compare-pane-placeholder">Loading preview...</div>
-        )}
+        <ComparePaneContent src={src} hasError={hasError} imageStyle={imageStyle} />
       </div>
     </section>
+  );
+}
+
+function CompareWipeStage({
+  primaryPath,
+  secondaryPath,
+  imageStyle,
+}: {
+  primaryPath: string;
+  secondaryPath: string;
+  imageStyle: CSSProperties;
+}) {
+  const primary = useComparePreview(primaryPath);
+  const secondary = useComparePreview(secondaryPath);
+  const [wipePercent, setWipePercent] = useState(50);
+  const [isDraggingWipe, setIsDraggingWipe] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  const updateWipeFromClientX = (clientX: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    setWipePercent(clampWipePercent(((clientX - rect.left) / rect.width) * 100));
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    setIsDraggingWipe(true);
+    updateWipeFromClientX(event.clientX);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDraggingWipe) return;
+    updateWipeFromClientX(event.clientX);
+  };
+
+  const handlePointerUp = () => setIsDraggingWipe(false);
+
+  return (
+    <section className="compare-stage-card" aria-label="Split wipe compare stage">
+      <div className="compare-stage-header">
+        <span className="compare-stage-label">Primary: {getFileName(primaryPath)}</span>
+        <label className="compare-wipe-slider-group">
+          <span>{Math.round(wipePercent)}%</span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={Math.round(wipePercent)}
+            aria-label="Split wipe position"
+            onChange={(event) => setWipePercent(clampWipePercent(Number(event.target.value)))}
+          />
+        </label>
+        <span className="compare-stage-label">Candidate: {getFileName(secondaryPath)}</span>
+      </div>
+      <div
+        ref={stageRef}
+        className="compare-wipe-canvas"
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerUp}
+      >
+        {secondary.src && (
+          <img
+            src={secondary.src}
+            alt=""
+            className="compare-wipe-layer compare-wipe-secondary"
+            draggable={false}
+            style={imageStyle}
+          />
+        )}
+        {primary.src && (
+          <img
+            src={primary.src}
+            alt=""
+            className="compare-wipe-layer compare-wipe-primary"
+            draggable={false}
+            style={{
+              ...imageStyle,
+              clipPath: `inset(0 ${100 - wipePercent}% 0 0)`,
+            }}
+          />
+        )}
+        <div
+          className="compare-wipe-divider"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Split wipe divider"
+          style={{ left: `${wipePercent}%` }}
+          onPointerDown={handlePointerDown}
+        />
+      </div>
+    </section>
+  );
+}
+
+function CompareFlickerCanvas({
+  primarySrc,
+  secondarySrc,
+  activeSide,
+  diffBlend,
+  imageStyle,
+}: {
+  primarySrc: string;
+  secondarySrc: string;
+  activeSide: 'primary' | 'secondary';
+  diffBlend: boolean;
+  imageStyle: CSSProperties;
+}) {
+  if (diffBlend) {
+    return (
+      <div className="compare-flicker-canvas">
+        {primarySrc && (
+          <img
+            src={primarySrc}
+            alt=""
+            className="compare-wipe-layer"
+            draggable={false}
+            style={imageStyle}
+          />
+        )}
+        {secondarySrc && (
+          <img
+            src={secondarySrc}
+            alt=""
+            className="compare-wipe-layer compare-diff-layer"
+            draggable={false}
+            style={{ ...imageStyle, mixBlendMode: 'difference' }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  const activeSrc = activeSide === 'primary' ? primarySrc : secondarySrc;
+  return (
+    <div className="compare-flicker-canvas">
+      {activeSrc && (
+        <img
+          src={activeSrc}
+          alt=""
+          className="compare-wipe-layer"
+          draggable={false}
+          style={imageStyle}
+        />
+      )}
+    </div>
+  );
+}
+
+function CompareFlickerStage({
+  primaryPath,
+  secondaryPath,
+  imageStyle,
+}: {
+  primaryPath: string;
+  secondaryPath: string;
+  imageStyle: CSSProperties;
+}) {
+  const primary = useComparePreview(primaryPath);
+  const secondary = useComparePreview(secondaryPath);
+  const [activeSide, setActiveSide] = useState<'primary' | 'secondary'>('primary');
+  const [autoFlicker, setAutoFlicker] = useState(false);
+  const [diffBlend, setDiffBlend] = useState(false);
+
+  useEffect(() => {
+    if (!autoFlicker || diffBlend) return;
+    const timer = window.setInterval(() => {
+      setActiveSide((side) => (side === 'primary' ? 'secondary' : 'primary'));
+    }, AUTO_FLICKER_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [autoFlicker, diffBlend]);
+
+  const activeName =
+    activeSide === 'primary' ? getFileName(primaryPath) : getFileName(secondaryPath);
+  const statusLabel = diffBlend
+    ? `Difference: ${getFileName(primaryPath)} vs ${getFileName(secondaryPath)}`
+    : activeName;
+
+  return (
+    <section className="compare-stage-card" aria-label="Flicker and difference compare stage">
+      <div className="compare-stage-header">
+        <div className="compare-flicker-controls">
+          <button
+            type="button"
+            className="compare-mode-btn"
+            disabled={diffBlend}
+            onClick={() => setActiveSide((side) => (side === 'primary' ? 'secondary' : 'primary'))}
+          >
+            {activeSide === 'primary' ? 'Showing Primary' : 'Showing Candidate'}
+          </button>
+          <button
+            type="button"
+            className={autoFlicker && !diffBlend ? 'compare-mode-btn active' : 'compare-mode-btn'}
+            aria-pressed={autoFlicker && !diffBlend}
+            disabled={diffBlend}
+            onClick={() => setAutoFlicker((prev) => !prev)}
+          >
+            Auto-Flicker
+          </button>
+          <button
+            type="button"
+            className={diffBlend ? 'compare-mode-btn active' : 'compare-mode-btn'}
+            aria-pressed={diffBlend}
+            onClick={() => setDiffBlend((prev) => !prev)}
+          >
+            Difference
+          </button>
+        </div>
+        <span className="compare-stage-label">{statusLabel}</span>
+      </div>
+      <CompareFlickerCanvas
+        primarySrc={primary.src}
+        secondarySrc={secondary.src}
+        activeSide={activeSide}
+        diffBlend={diffBlend}
+        imageStyle={imageStyle}
+      />
+    </section>
+  );
+}
+
+function CompareQuadGrid({
+  images,
+  quadIndices,
+  focusedSlot,
+  imageStyle,
+  onFocusSlot,
+  onWheelNext,
+  onWheelPrev,
+}: {
+  images: Array<{ path: string }>;
+  quadIndices: number[];
+  focusedSlot: number;
+  imageStyle: CSSProperties;
+  onFocusSlot: (slot: number) => void;
+  onWheelNext: () => void;
+  onWheelPrev: () => void;
+}) {
+  return (
+    <div className="compare-grid compare-grid--4up">
+      {quadIndices.map((imgIndex, slot) => {
+        const img = images[imgIndex];
+        if (!img) return null;
+        return (
+          <ComparePane
+            key={`${slot}:${img.path}`}
+            roleLabel={slot === 0 ? 'Primary' : `Candidate ${slot}`}
+            isFocused={focusedSlot === slot}
+            imagePath={img.path}
+            index={imgIndex}
+            imageCount={images.length}
+            imageStyle={imageStyle}
+            onFocusPane={() => onFocusSlot(slot)}
+            onWheelNext={onWheelNext}
+            onWheelPrev={onWheelPrev}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function buildCompareImageStyle(
+  zoomMode: string,
+  zoomLevel: number,
+  panX: number,
+  panY: number
+): CSSProperties {
+  if (zoomMode === 'actual') {
+    return { transform: `translate(${panX}px, ${panY}px)`, maxWidth: 'none', maxHeight: 'none' };
+  }
+  if (zoomMode === 'custom') {
+    return {
+      transform: `translate(${panX}px, ${panY}px) scale(${zoomLevel})`,
+      maxWidth: 'none',
+      maxHeight: 'none',
+    };
+  }
+  return {};
+}
+
+function CompareModeStage({
+  layoutMode,
+  images,
+  comparePrimaryIndex,
+  compareSecondaryIndex,
+  compareFocusedPane,
+  quadIndices,
+  focusedQuadSlot,
+  imageStyle,
+  onFocusQuadSlot,
+  onWheelNext,
+  onWheelPrev,
+}: {
+  layoutMode: CompareLayoutMode;
+  images: Array<{ path: string }>;
+  comparePrimaryIndex: number;
+  compareSecondaryIndex: number;
+  compareFocusedPane: 'primary' | 'secondary';
+  quadIndices: number[];
+  focusedQuadSlot: number;
+  imageStyle: CSSProperties;
+  onFocusQuadSlot: (slot: number) => void;
+  onWheelNext: () => void;
+  onWheelPrev: () => void;
+}) {
+  const primaryPath = images[comparePrimaryIndex].path;
+  const secondaryPath = images[compareSecondaryIndex].path;
+
+  if (layoutMode === '4-up') {
+    return (
+      <CompareQuadGrid
+        images={images}
+        quadIndices={quadIndices}
+        focusedSlot={focusedQuadSlot}
+        imageStyle={imageStyle}
+        onFocusSlot={onFocusQuadSlot}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
+      />
+    );
+  }
+  if (layoutMode === 'wipe') {
+    return (
+      <CompareWipeStage
+        primaryPath={primaryPath}
+        secondaryPath={secondaryPath}
+        imageStyle={imageStyle}
+      />
+    );
+  }
+  if (layoutMode === 'flicker') {
+    return (
+      <CompareFlickerStage
+        primaryPath={primaryPath}
+        secondaryPath={secondaryPath}
+        imageStyle={imageStyle}
+      />
+    );
+  }
+  return (
+    <div className="compare-grid compare-grid--2up">
+      <ComparePane
+        roleLabel="Primary"
+        isFocused={compareFocusedPane === 'primary'}
+        imagePath={primaryPath}
+        index={comparePrimaryIndex}
+        imageCount={images.length}
+        imageStyle={imageStyle}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
+      />
+      <ComparePane
+        roleLabel="Candidate"
+        isFocused={compareFocusedPane === 'secondary'}
+        imagePath={secondaryPath}
+        index={compareSecondaryIndex}
+        imageCount={images.length}
+        imageStyle={imageStyle}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
+      />
+    </div>
   );
 }
 
@@ -118,27 +522,19 @@ export function CompareView() {
   const panX = useViewerStore((state) => state.panX);
   const panY = useViewerStore((state) => state.panY);
   const moveCompareFocusedCandidate = useViewerStore((state) => state.moveCompareFocusedCandidate);
+  const [layoutMode, setLayoutMode] = useState<CompareLayoutMode>('2-up');
+  const [focusedQuadSlot, setFocusedQuadSlot] = useState(0);
+
   const primaryImage = images[comparePrimaryIndex];
   const secondaryImage = images[compareSecondaryIndex];
-  const imageStyle = useMemo<CSSProperties>(() => {
-    if (zoomMode === 'actual') {
-      return {
-        transform: `translate(${panX}px, ${panY}px)`,
-        maxWidth: 'none',
-        maxHeight: 'none',
-      };
-    }
-
-    if (zoomMode === 'custom') {
-      return {
-        transform: `translate(${panX}px, ${panY}px) scale(${zoomLevel})`,
-        maxWidth: 'none',
-        maxHeight: 'none',
-      };
-    }
-
-    return {};
-  }, [panX, panY, zoomLevel, zoomMode]);
+  const quadIndices = useMemo(
+    () => resolveQuadCompareIndices(comparePrimaryIndex, compareSecondaryIndex, images.length),
+    [comparePrimaryIndex, compareSecondaryIndex, images.length]
+  );
+  const imageStyle = useMemo(
+    () => buildCompareImageStyle(zoomMode, zoomLevel, panX, panY),
+    [panX, panY, zoomLevel, zoomMode]
+  );
 
   if (!primaryImage || !secondaryImage) {
     return (
@@ -149,24 +545,34 @@ export function CompareView() {
   }
 
   return (
-    <div className="compare-view" role="region" aria-label="Compare view">
-      <ComparePane
-        roleLabel="Primary"
-        isFocused={compareFocusedPane === 'primary'}
-        imagePath={primaryImage.path}
-        index={comparePrimaryIndex}
-        imageCount={images.length}
+    <div
+      className={`compare-view compare-view--${layoutMode}`}
+      role="region"
+      aria-label="Compare view"
+    >
+      <div className="compare-mode-bar" role="toolbar" aria-label="Compare layout modes">
+        {COMPARE_MODE_OPTIONS.map(({ mode, label }) => (
+          <button
+            key={mode}
+            type="button"
+            className={layoutMode === mode ? 'compare-mode-btn active' : 'compare-mode-btn'}
+            aria-pressed={layoutMode === mode}
+            onClick={() => setLayoutMode(mode)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <CompareModeStage
+        layoutMode={layoutMode}
+        images={images}
+        comparePrimaryIndex={comparePrimaryIndex}
+        compareSecondaryIndex={compareSecondaryIndex}
+        compareFocusedPane={compareFocusedPane}
+        quadIndices={quadIndices}
+        focusedQuadSlot={focusedQuadSlot}
         imageStyle={imageStyle}
-        onWheelNext={() => void moveCompareFocusedCandidate(1)}
-        onWheelPrev={() => void moveCompareFocusedCandidate(-1)}
-      />
-      <ComparePane
-        roleLabel="Candidate"
-        isFocused={compareFocusedPane === 'secondary'}
-        imagePath={secondaryImage.path}
-        index={compareSecondaryIndex}
-        imageCount={images.length}
-        imageStyle={imageStyle}
+        onFocusQuadSlot={setFocusedQuadSlot}
         onWheelNext={() => void moveCompareFocusedCandidate(1)}
         onWheelPrev={() => void moveCompareFocusedCandidate(-1)}
       />

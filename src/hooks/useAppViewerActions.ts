@@ -11,9 +11,12 @@ import {
 } from '../services/performanceTelemetry';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
+import { useViewerAnalysisStore } from '../state/viewerAnalysisStore';
 import { useBurstAnalysisStore } from '../state/burstAnalysisStore';
 import { useToastStore } from '../state/toastStore';
 import { getNonSharpestBurstPaths, groupBurstImages } from '../services/burstCulling';
+import { sampleImageRgbaBounded } from '../services/imageHistogram';
+import { detectSharpestFocusPoint } from '../services/focusPoint';
 import {
   openCurrentImageInEditor,
   copyCurrentImage,
@@ -187,7 +190,39 @@ function createCommandPaletteCommands(options: {
         message: `Marked ${toMark.length} non-sharpest ${toMark.length === 1 ? 'shot' : 'shots'} in burst.`,
       });
     },
+    toggleHistogram: () => useViewerAnalysisStore.getState().toggleHistogram(),
+    toggleFocusPeaking: () => useViewerAnalysisStore.getState().toggleFocusPeaking(),
+    toggleClippingOverlay: () => useViewerAnalysisStore.getState().toggleClippingOverlay(),
+    toggleLoupe: () => useViewerAnalysisStore.getState().toggleLoupe(),
+    toggleLookPreview: () => useViewerAnalysisStore.getState().toggleLookPreview(),
+    smartFocusZoom: () => runSmartFocusZoom(),
   });
+}
+
+function runSmartFocusZoom(): void {
+  const viewer = useViewerStore.getState();
+  if (!viewer.currentImagePath) return;
+
+  if (viewer.zoomMode !== 'fit') {
+    viewer.setZoomMode('fit');
+    return;
+  }
+
+  const img = document.querySelector<HTMLImageElement>('img[data-active-viewer-image="true"]');
+  if (!img || !img.naturalWidth || !img.naturalHeight) {
+    viewer.setZoomMode('actual');
+    return;
+  }
+
+  const sample = sampleImageRgbaBounded(img, 160);
+  const focus = sample
+    ? detectSharpestFocusPoint(sample.data, sample.width, sample.height)
+    : { x: 0.5, y: 0.5 };
+
+  viewer.setZoomMode('actual');
+  const panX = Math.round((0.5 - focus.x) * img.naturalWidth);
+  const panY = Math.round((0.5 - focus.y) * img.naturalHeight);
+  viewer.setPan(panX, panY);
 }
 
 /** Owns App callbacks that coordinate viewer/projector/slideshow commands. */

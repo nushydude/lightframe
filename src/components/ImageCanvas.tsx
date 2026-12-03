@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useRef,
   useState,
   useCallback,
@@ -10,6 +12,8 @@ import {
 } from 'react';
 import { useViewerStore, type ZoomMode } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
+import { useViewerAnalysisStore } from '../state/viewerAnalysisStore';
+import { buildLookPreviewFilter } from '../services/visualAnalysis';
 import {
   getPreviewAsset,
   preloadPreviewAsset,
@@ -90,6 +94,10 @@ type VirtualNavPointerStart = {
   x: number;
   y: number;
 };
+
+const ViewerAnalysisHud = lazy(() =>
+  import('./ViewerAnalysisHud').then((module) => ({ default: module.ViewerAnalysisHud }))
+);
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
@@ -1116,6 +1124,20 @@ export function ImageCanvas({
     isCropMode,
   ]);
 
+  const hasActiveAnalysisHud = useViewerAnalysisStore(
+    (state) =>
+      state.showHistogram ||
+      state.showFocusPeaking ||
+      state.showClippingOverlay ||
+      state.showLoupe ||
+      state.showLookPreview
+  );
+  const lookAdjustments = useViewerAnalysisStore((state) => state.lookAdjustments);
+  const lookPreviewFilter = useMemo(
+    () => buildLookPreviewFilter(lookAdjustments),
+    [lookAdjustments]
+  );
+
   const containerClasses = [
     'image-canvas',
     isDragging ? 'dragging' : '',
@@ -1123,7 +1145,7 @@ export function ImageCanvas({
   ]
     .filter(Boolean)
     .join(' ');
-  const imageStyle = getImageStyle({
+  const baseImageStyle = getImageStyle({
     zoomMode,
     panX,
     panY,
@@ -1134,6 +1156,9 @@ export function ImageCanvas({
     pendingCropPreview,
     isCropMode,
   });
+  const imageStyle = lookPreviewFilter
+    ? { ...baseImageStyle, filter: lookPreviewFilter }
+    : baseImageStyle;
 
   if (!currentImagePath) return null;
 
@@ -1172,6 +1197,7 @@ export function ImageCanvas({
           data-image-request-id={
             imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId
           }
+          data-active-viewer-image="true"
           ref={imgRef}
           src={
             !animation.isPlaying && animation.pausedFrameSrc ? animation.pausedFrameSrc : imageSrc
@@ -1217,6 +1243,16 @@ export function ImageCanvas({
       )}
       {!isTiledRendererActive && isCropMode && cropRect && rotation === 0 && imageBounds && (
         <CropOverlay imageBounds={imageBounds} cropRect={cropRect} />
+      )}
+      {hasActiveAnalysisHud && !isTiledRendererActive && !isCropMode && imageSrc && (
+        <Suspense fallback={null}>
+          <ViewerAnalysisHud
+            imgRef={imgRef}
+            containerRef={containerRef}
+            imageBounds={imageBounds}
+            imageKey={`${currentImagePath}::${imageSrc}`}
+          />
+        </Suspense>
       )}
     </div>
   );

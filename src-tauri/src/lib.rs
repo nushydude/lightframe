@@ -169,6 +169,7 @@ pub fn run() {
             authority::commands::get_thumbnail_metrics_batch,
             authority::commands::get_animation_info,
             authority::commands::get_animation_frame,
+            authority::commands::search_folder_captions,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

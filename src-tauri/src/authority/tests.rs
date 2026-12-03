@@ -1141,3 +1141,64 @@ fn undo_delete_select_matching_trash_item_prefers_newest_matching_entry() {
     let matched = select_matching_trash_item(items, &target).expect("expected matching item");
     assert_eq!(matched.id, std::ffi::OsString::from("newest"));
 }
+
+#[test]
+fn search_folder_captions_matches_bounded_sidecars_and_skips_oversized_or_empty() {
+    let root = tempdir().unwrap();
+    let alpha = image(root.path(), "alpha.png");
+    let beta = image(root.path(), "beta.png");
+    let gamma = image(root.path(), "gamma.png");
+
+    fs::write(alpha.with_extension("txt"), "Golden Hour portrait, 85mm lens").unwrap();
+    fs::write(beta.with_extension("txt"), "A".repeat((MAX_CAPTION_FILE_BYTES as usize) + 64))
+        .unwrap();
+    fs::write(gamma.with_extension("txt"), "Night cityscape neon").unwrap();
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    // Empty / whitespace query returns empty without error.
+    assert!(state.search_folder_captions("main", &opened.session_id, "   ").unwrap().is_empty());
+
+    // Case-insensitive substring match hits alpha only.
+    let hits = state.search_folder_captions("main", &opened.session_id, "golden hour").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].ends_with("alpha.png"));
+
+    // Oversized > 16 KiB sidecar is skipped even if query matches its repeated content.
+    let skipped = state.search_folder_captions("main", &opened.session_id, "aaaa").unwrap();
+    assert!(skipped.is_empty());
+
+    // Non-matching query returns empty.
+    assert!(state
+        .search_folder_captions("main", &opened.session_id, "waterfall")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn search_folder_captions_skips_directory_and_symlink_sidecars() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let dir_img = image(root.path(), "dir_sidecar.png");
+    let sym_img = image(root.path(), "sym_sidecar.png");
+
+    // Directory named like a .txt sidecar must be skipped safely.
+    fs::create_dir(dir_img.with_extension("txt")).unwrap();
+
+    // Symlink pointing outside root must be skipped safely when symlink creation is permitted.
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "top_secret_caption_token").unwrap();
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&secret, sym_img.with_extension("txt"));
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&secret, sym_img.with_extension("txt"));
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    let hits = state
+        .search_folder_captions("main", &opened.session_id, "top_secret_caption_token")
+        .unwrap();
+    assert!(hits.is_empty());
+}
