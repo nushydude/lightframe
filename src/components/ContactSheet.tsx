@@ -17,7 +17,11 @@ import {
   getCachedThumbnail,
   preloadThumbnails,
 } from '../services/thumbnailCache';
-import { closeSecondaryWindow, openSecondaryWindow } from '../services/tauriCommands';
+import {
+  closeSecondaryWindow,
+  openSecondaryWindow,
+  searchFolderCaptions,
+} from '../services/tauriCommands';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
 import { useBurstGrouping } from '../hooks/useBurstAnalysis';
 import { useProjectorState } from '../hooks/useProjectorState';
@@ -25,9 +29,11 @@ import { FolderSortMenu } from './FolderSortMenu';
 import { selectRangePaths, toggleSelectionPath } from '../services/contactSheetSelection';
 import {
   buildContactSheetResultIndex,
+  extractCaptionSearchQuery,
   normalizeContactSheetPath,
   normalizeContactSheetQuery,
   createContactSheetSearch,
+  type ContactSheetSearchContext,
   type ContactSheetSearchResult,
 } from '../services/contactSheetSearch';
 import {
@@ -56,6 +62,7 @@ import {
 } from '../services/contactSheetLayout';
 
 const THUMBNAIL_PRELOAD_IDLE_DELAY_MS = 100;
+const CAPTION_SEARCH_DEBOUNCE_MS = 250;
 
 interface ContactSheetProps {
   onExitGridView: () => Promise<boolean>;
@@ -80,6 +87,7 @@ export function ContactSheet({
   onStartSlideshow,
 }: ContactSheetProps) {
   const images = useViewerStore((state) => state.images);
+  const sessionId = useViewerStore((state) => state.sessionId);
   const currentIndex = useViewerStore((state) => state.currentIndex);
   const isFullscreen = useViewerStore((state) => state.isFullscreen);
   const rotation = useViewerStore((state) => state.rotation);
@@ -111,6 +119,10 @@ export function ContactSheet({
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [captionMatchedPaths, setCaptionMatchedPaths] = useState<ReadonlySet<string> | undefined>(
+    undefined
+  );
+  const captionSearchRequestIdRef = useRef(0);
   const [bulkCurationPending, setBulkCurationPending] = useState(false);
   const [markingMode, setMarkingMode] = useState(false);
   const [markedTransferMenuMode, setMarkedTransferMenuMode] = useState<'copy' | 'move' | null>(
@@ -149,10 +161,54 @@ export function ContactSheet({
   } = useBurstGrouping();
 
   const normalizedQuery = useMemo(() => normalizeContactSheetQuery(searchQuery), [searchQuery]);
+  const captionQuery = useMemo(() => extractCaptionSearchQuery(searchQuery), [searchQuery]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const requestId = captionSearchRequestIdRef.current + 1;
+    captionSearchRequestIdRef.current = requestId;
+
+    if (!sessionId || !captionQuery) {
+      setCaptionMatchedPaths(undefined);
+      return () => {
+        cancelled = true;
+        captionSearchRequestIdRef.current += 1;
+      };
+    }
+
+    const timer = window.setTimeout(() => {
+      void searchFolderCaptions(sessionId, captionQuery)
+        .then((paths) => {
+          if (!cancelled && captionSearchRequestIdRef.current === requestId) {
+            setCaptionMatchedPaths(paths.length > 0 ? new Set(paths) : undefined);
+          }
+        })
+        .catch(() => {
+          if (!cancelled && captionSearchRequestIdRef.current === requestId) {
+            setCaptionMatchedPaths(undefined);
+          }
+        });
+    }, CAPTION_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      captionSearchRequestIdRef.current += 1;
+      window.clearTimeout(timer);
+    };
+  }, [captionQuery, sessionId]);
+
+  const searchContext = useMemo<ContactSheetSearchContext | undefined>(() => {
+    if (!normalizedQuery) return undefined;
+    return {
+      curationByPath,
+      captionMatchedPaths,
+    };
+  }, [captionMatchedPaths, curationByPath, normalizedQuery]);
+
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const searchResults = useMemo(
-    () => searchCatalog(normalizedQuery),
-    [searchCatalog, normalizedQuery]
+    () => searchCatalog(normalizedQuery, searchContext),
+    [searchCatalog, normalizedQuery, searchContext]
   );
   const resultIndexByPath = useMemo(
     () => buildContactSheetResultIndex(searchResults),
@@ -1049,7 +1105,7 @@ export function ContactSheet({
               type="search"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Search filenames"
+              placeholder="Search name, EXIF, prompt, caption, rating:4+..."
               aria-label="Search filenames"
             />
             {searchQuery !== '' && (

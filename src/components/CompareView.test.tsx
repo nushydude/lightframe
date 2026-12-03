@@ -240,4 +240,81 @@ describe('CompareView', () => {
     expect(primary.aborted).toBe(true);
     expect(nextCandidate.aborted).toBe(true);
   });
+
+  it('switches to 4-Up mode and renders up to four synced compare panes', async () => {
+    const images = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    fireEvent.click(screen.getByRole('button', { name: '4-Up' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('d.jpg')).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('Primary image pane')).toBeInTheDocument();
+    expect(screen.getByLabelText('Candidate 1 image pane')).toBeInTheDocument();
+    expect(screen.getByLabelText('Candidate 2 image pane')).toBeInTheDocument();
+    expect(screen.getByLabelText('Candidate 3 image pane')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('Candidate 2 image pane'));
+    expect(screen.getByLabelText('Candidate 2 image pane')).toHaveClass('focused');
+  });
+
+  it('supports Split Wipe curtain slider and updates clip-path', async () => {
+    const images = ['a', 'b'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Split Wipe' }));
+
+    await waitFor(() => {
+      expect(document.querySelector('.compare-wipe-primary')).toBeInTheDocument();
+    });
+
+    const slider = screen.getByLabelText('Split wipe position');
+    fireEvent.change(slider, { target: { value: '25' } });
+    const primaryImg = document.querySelector<HTMLImageElement>('.compare-wipe-primary');
+    expect(primaryImg?.style.clipPath).toBe('inset(0 75% 0 0)');
+  });
+
+  it('supports Flicker A/B toggle and Difference blend mode', async () => {
+    const images = ['a', 'b'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Flicker / Diff' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Showing Primary' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Showing Primary' }));
+    expect(screen.getByRole('button', { name: 'Showing Candidate' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Difference' }));
+    const diffImg = document.querySelector<HTMLImageElement>('.compare-diff-layer');
+    expect(diffImg).toBeInTheDocument();
+    expect(diffImg?.style.mixBlendMode).toBe('difference');
+  });
 });

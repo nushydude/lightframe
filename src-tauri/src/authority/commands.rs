@@ -888,3 +888,19 @@ pub async fn get_animation_frame(
     .await
     .map_err(|error| format!("Animation frame worker failed: {error}"))?
 }
+
+#[tauri::command]
+pub async fn search_folder_captions(
+    window: WebviewWindow,
+    state: State<'_, Authority>,
+    session_id: String,
+    query: String,
+) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.search_folder_captions(&label, &session_id, &query)
+    })
+    .await
+    .map_err(|error| format!("Caption search worker failed: {error}"))?
+}

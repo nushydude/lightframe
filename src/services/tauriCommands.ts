@@ -581,6 +581,11 @@ export async function getAnimationFrame(filePath: string, frameIndex: number): P
   return invoke<string>('get_animation_frame', { ...imageReference(filePath), frameIndex });
 }
 
+/** Search bounded .txt sidecar captions alongside images in the active session */
+export async function searchFolderCaptions(sessionId: string, query: string): Promise<string[]> {
+  return invoke<string[]>('search_folder_captions', { sessionId, query });
+}
+
 /** Reveal a file in the OS file manager (Windows Explorer, Finder, etc.) */
 export async function revealInExplorer(filePath: string): Promise<void> {
   return invoke('reveal_image', { ...imageReference(filePath) });
