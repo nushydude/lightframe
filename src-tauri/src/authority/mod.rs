@@ -21,6 +21,7 @@ use std::{
 
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_GRANTS: usize = 64;
+const MAX_DELETED_UNDO_ENTRIES: usize = 16;
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -119,6 +120,18 @@ pub struct Snapshot {
     pub selected_image_id: Option<String>,
     pub needs_refresh: bool,
 }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredImageSnapshot {
+    pub snapshot: Snapshot,
+    pub restored_path: String,
+}
+#[derive(Debug, Clone)]
+struct DeletedUndoEntry {
+    original_path: PathBuf,
+    #[allow(dead_code)]
+    deleted_at_secs: i64,
+}
 struct Session {
     id: String,
     root: PathBuf,
@@ -132,6 +145,7 @@ struct Session {
     refresh_generation: u64,
     refresh_ticket: u64,
     prior_image_ids: Option<HashMap<PathBuf, String>>,
+    deleted_undo_stack: Vec<DeletedUndoEntry>,
 }
 struct ImageRecord {
     path: PathBuf,
@@ -297,6 +311,7 @@ impl Authority {
             refresh_generation: generation,
             refresh_ticket: 0,
             prior_image_ids: None,
+            deleted_undo_stack: Vec::new(),
         };
         let selected_image = if folder { None } else { Some(selected.as_path()) };
         let snapshot = if let Some(mut candidates) = candidates {
@@ -366,6 +381,7 @@ impl Authority {
                     .map(|(id, record)| (path_key(&record.path), id.clone()))
                     .collect(),
             ),
+            deleted_undo_stack: Vec::new(),
         })
     }
     fn commit_refresh(&self, window: &str, candidate: Session) -> Result<(), String> {
@@ -561,6 +577,114 @@ impl Authority {
         let mut registry = self.lock()?;
         Ok(active(&mut registry, window, session_id, true)?.root.clone())
     }
+    pub fn record_deleted_image(
+        &self,
+        window: &str,
+        session_id: &str,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        main_only(window)?;
+        let mut registry = self.lock()?;
+        let session = active_identity(&mut registry, window, session_id, true)?;
+        let deleted_at_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        session.deleted_undo_stack.push(DeletedUndoEntry { original_path: path, deleted_at_secs });
+        if session.deleted_undo_stack.len() > MAX_DELETED_UNDO_ENTRIES {
+            let excess = session.deleted_undo_stack.len() - MAX_DELETED_UNDO_ENTRIES;
+            session.deleted_undo_stack.drain(0..excess);
+        }
+        Ok(())
+    }
+    pub fn restore_last_deleted(
+        &self,
+        window: &str,
+        session_id: &str,
+    ) -> Result<Option<RestoredImageSnapshot>, String> {
+        main_only(window)?;
+        let (entry, root, root_key, open_generation) = {
+            let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, true)?;
+            let Some(entry) = session.deleted_undo_stack.pop() else {
+                return Ok(None);
+            };
+            let root = session.root.clone();
+            let root_key = path_key(&root);
+            (entry, root, root_key, session.open_generation)
+        };
+
+        let raw_target = entry.original_path.to_string_lossy().into_owned();
+        verify_missing_direct_child_key(&root_key, &raw_target)?;
+        if fs::symlink_metadata(&entry.original_path).is_ok() {
+            return Err("A file already exists at the original path".to_string());
+        }
+
+        restore_from_recycle_bin(&entry.original_path)?;
+
+        let restored = canonical(&entry.original_path)?;
+        if !is_direct_child_of_root(&root, &root_key, &restored) {
+            return Err(error("PATH_DENIED"));
+        }
+        let metadata = image_file_from_path(&restored).ok_or_else(|| error("NOT_IMAGE"))?;
+
+        let snap = {
+            let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, true)?;
+            if session.open_generation != open_generation {
+                return Err(error("OPEN_SUPERSEDED"));
+            }
+            let restored_key = path_key(&restored);
+            session.images.retain(|_, record| path_key(&record.path) != restored_key);
+            let fresh_id = id();
+            session.images.insert(
+                fresh_id.clone(),
+                ImageRecord { path: restored.clone(), source_metadata: metadata },
+            );
+            session.selected = Some(fresh_id);
+            session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
+            snapshot(session)?
+        };
+
+        Ok(Some(RestoredImageSnapshot {
+            snapshot: snap,
+            restored_path: restored.to_string_lossy().into_owned(),
+        }))
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn select_matching_trash_item(
+    items: Vec<trash::TrashItem>,
+    target_path: &Path,
+) -> Option<trash::TrashItem> {
+    let target_parent_key = path_key(target_path.parent()?);
+    let target_name_key = path_key(Path::new(target_path.file_name()?));
+    items
+        .into_iter()
+        .filter(|item| {
+            path_key(&item.original_parent) == target_parent_key
+                && path_key(Path::new(&item.name)) == target_name_key
+        })
+        .max_by_key(|item| item.time_deleted)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn restore_from_recycle_bin(target_path: &Path) -> Result<(), String> {
+    let items =
+        trash::os_limited::list().map_err(|e| format!("Failed to inspect Recycle Bin: {e}"))?;
+    let Some(item) = select_matching_trash_item(items, target_path) else {
+        return Err("Deleted file was not found in the Recycle Bin".to_string());
+    };
+    trash::os_limited::restore_all([item])
+        .map_err(|e| format!("Failed to restore file from Recycle Bin: {e}"))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn restore_from_recycle_bin(_target_path: &Path) -> Result<(), String> {
+    Err("Undo delete is not supported on this platform".to_string())
 }
 
 fn validate_image(root: &Path, stored: &Path) -> Result<PathBuf, String> {

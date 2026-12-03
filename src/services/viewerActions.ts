@@ -1,5 +1,10 @@
 import { confirm } from '@tauri-apps/plugin-dialog';
-import { grantDestination, type ResourceGrant } from './folderSession';
+import {
+  grantDestination,
+  restoreLastTrashedImageSession,
+  type ResourceGrant,
+} from './folderSession';
+import { invalidateImageAsset } from './imageAssetCache';
 import {
   copyImageToClipboard,
   getFileName,
@@ -10,6 +15,7 @@ import {
 } from './tauriCommands';
 import { useSettingsStore } from '../state/settingsStore';
 import { useToastStore } from '../state/toastStore';
+import { useViewerStore } from '../state/viewerStore';
 import type { QuickDestination } from '../types/settings';
 
 interface DeleteCurrentImageOptions {
@@ -325,20 +331,28 @@ export async function deleteCurrentImage({
 
   try {
     const fileName = currentImagePath.replace(/\\/g, '/').split('/').pop() ?? currentImagePath;
-    const confirmed = await confirm(
-      `Are you sure you want to move this image to the Recycle Bin?\n\n${fileName}`,
-      {
-        title: 'Delete Image',
-        kind: 'warning',
-      }
-    );
+    const skipConfirmation = useSettingsStore.getState().settings.skipDeleteConfirmation;
+    if (!skipConfirmation) {
+      const confirmed = await confirm(
+        `Are you sure you want to move this image to the Recycle Bin?\n\n${fileName}`,
+        {
+          title: 'Delete Image',
+          kind: 'warning',
+        }
+      );
 
-    if (!confirmed) {
-      return;
+      if (!confirmed) {
+        return;
+      }
     }
 
     await moveToTrash(currentImagePath);
     removeImagesByPaths([currentImagePath]);
+    useToastStore.getState().pushToast({
+      title: 'Image deleted',
+      kind: 'success',
+      message: `Moved ${fileName} to the Recycle Bin. Press Ctrl+Z to undo.`,
+    });
   } catch (err) {
     console.error('Failed to move to trash:', err);
     useToastStore.getState().pushToast({
@@ -410,8 +424,8 @@ function showDeleteResultToast(successes: string[], failures: DeleteFailure[]): 
       kind: 'success',
       message:
         successes.length === 1
-          ? 'Moved image to the Recycle Bin.'
-          : `Moved ${successes.length} images to the Recycle Bin.`,
+          ? 'Moved image to the Recycle Bin. Press Ctrl+Z to undo.'
+          : `Moved ${successes.length} images to the Recycle Bin. Press Ctrl+Z to undo.`,
     });
     return;
   }
@@ -437,9 +451,12 @@ export async function deleteImages({
     return;
   }
 
-  const confirmed = await confirmDeleteImages(normalizedPaths);
-  if (!confirmed) {
-    return;
+  const skipConfirmation = useSettingsStore.getState().settings.skipDeleteConfirmation;
+  if (!skipConfirmation) {
+    const confirmed = await confirmDeleteImages(normalizedPaths);
+    if (!confirmed) {
+      return;
+    }
   }
 
   const { successes, failures } = await moveImagesToTrash(normalizedPaths);
@@ -449,4 +466,56 @@ export async function deleteImages({
   }
 
   showDeleteResultToast(successes, failures);
+}
+
+export async function undoLastDeletedImage(): Promise<boolean> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    return false;
+  }
+
+  try {
+    const restored = await restoreLastTrashedImageSession(sessionId);
+    if (!restored) {
+      useToastStore.getState().pushToast({
+        title: 'Nothing to undo',
+        kind: 'warning',
+        message: 'No recently deleted image to restore in this folder.',
+      });
+      return false;
+    }
+
+    if (useViewerStore.getState().sessionId !== sessionId) {
+      return false;
+    }
+
+    invalidateImageAsset(restored.restoredPath);
+    const store = useViewerStore.getState();
+    store.setSession(restored.snapshot);
+
+    const restoredKey = restored.restoredPath.replace(/\\/g, '/').toLowerCase();
+    const visibleImages = useViewerStore.getState().images;
+    const restoredIndex = visibleImages.findIndex(
+      (image) => image.path.replace(/\\/g, '/').toLowerCase() === restoredKey
+    );
+    if (restoredIndex >= 0) {
+      useViewerStore.getState().setCurrentIndex(restoredIndex);
+    }
+
+    const fileName = getFileName(restored.restoredPath) || restored.restoredPath;
+    useToastStore.getState().pushToast({
+      title: 'Image restored',
+      kind: 'success',
+      message: `Restored ${fileName}`,
+    });
+    return true;
+  } catch (err) {
+    console.error('Failed to restore deleted image:', err);
+    useToastStore.getState().pushToast({
+      title: 'Undo delete failed',
+      kind: 'error',
+      message: `Failed to restore deleted image: ${err}`,
+    });
+    return false;
+  }
 }

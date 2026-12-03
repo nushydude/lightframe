@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { useViewerStore } from '../state/viewerStore';
 import {
   dispatchApplicationShortcut,
   dispatchCropShortcut,
@@ -189,5 +190,63 @@ describe('dispatchViewerShortcut', () => {
 
     expect(toggleSlideshowPause).toHaveBeenCalledTimes(1);
     expect(goNext).not.toHaveBeenCalled();
+  });
+
+  it('dispatches Ctrl+Z to undoLastDelete when no pending edit exists', () => {
+    useViewerStore.getState().reset();
+    const undoLastDelete = vi.fn();
+    const event = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true });
+
+    const handled = dispatchApplicationShortcut(
+      event,
+      applicationContext(handlers({ undoLastDelete }), { currentImagePath: 'C:/images/a.jpg' })
+    );
+
+    expect(handled).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(undoLastDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('prefers undoLastEdit over undoLastDelete when current image has pending edits', () => {
+    useViewerStore.getState().reset();
+    useViewerStore.setState({
+      currentImagePath: 'C:/images/a.jpg',
+      pendingEditsByPath: {
+        'C:/images/a.jpg': {
+          rotationDegrees: 90,
+          cropRect: null,
+          pendingCropPreview: null,
+          updatedAt: Date.now(),
+          history: [{ rotationDegrees: 0, cropRect: null, pendingCropPreview: null }],
+        },
+      },
+    });
+    const undoLastDelete = vi.fn();
+    const event = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true });
+
+    const handled = dispatchApplicationShortcut(
+      event,
+      applicationContext(handlers({ undoLastDelete }), { currentImagePath: 'C:/images/a.jpg' })
+    );
+
+    expect(handled).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(undoLastDelete).not.toHaveBeenCalled();
+    expect(useViewerStore.getState().pendingEditsByPath['C:/images/a.jpg']).toBeUndefined();
+  });
+
+  it('does not dispatch Ctrl+Z while in crop mode', () => {
+    useViewerStore.getState().reset();
+    useViewerStore.setState({ isCropMode: true });
+    const undoLastDelete = vi.fn();
+    const event = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true });
+
+    const handled = dispatchApplicationShortcut(
+      event,
+      applicationContext(handlers({ undoLastDelete }), { currentImagePath: 'C:/images/a.jpg' })
+    );
+
+    expect(handled).toBe(false);
+    expect(undoLastDelete).not.toHaveBeenCalled();
   });
 });

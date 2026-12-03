@@ -17,6 +17,7 @@ mod thumbnails;
 mod update_channels;
 mod windows_jump_list;
 mod windows_shortcuts;
+mod xmp_sidecar;
 
 use tauri::{Manager, State};
 
@@ -152,6 +153,7 @@ pub fn run() {
             authority::commands::write_image_curation_batch,
             authority::commands::clear_image_curation,
             authority::commands::move_to_trash,
+            authority::commands::restore_last_trashed_image,
             authority::commands::transfer_images_to_folder,
             authority::commands::copy_image_to_clipboard,
             authority::commands::open_in_external_application,

@@ -543,7 +543,31 @@ pub async fn move_to_trash(
 ) -> Result<(), String> {
     let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| trash::delete(source(&op)?).map_err(|e| e.to_string()))
+        op.run(|| {
+            let path = source(&op)?;
+            trash::delete(&path).map_err(|e| e.to_string())?;
+            let _ =
+                op.authority.record_deleted_image(&op.window, &op.session_id, PathBuf::from(path));
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn restore_last_trashed_image(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Authority>,
+    session_id: String,
+) -> Result<Option<super::RestoredImageSnapshot>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let restored = state.restore_last_deleted(window.label(), &session_id)?;
+        if let Some(ref result) = restored {
+            persist_snapshot(&app, &result.snapshot);
+        }
+        Ok(restored)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -663,6 +687,37 @@ pub async fn read_curation_metadata_for_paths(
     .await
     .map_err(|error| format!("Curation read worker failed: {error}"))?
 }
+async fn best_effort_sync_xmp_sidecars(
+    app: AppHandle,
+    op: Operation,
+    updates: Vec<(PathBuf, u8, bool)>,
+) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let enabled = legacy::read_settings_sync(&app)
+            .map(|s| s.sync_curation_to_xmp_sidecar)
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let _ = op.run(|| {
+            let root = op.authority.root(&op.window, &op.session_id)?;
+            for (path, rating, favorite) in updates {
+                if let Err(error) =
+                    crate::xmp_sidecar::upsert_xmp_curation_sidecar(&root, &path, rating, favorite)
+                {
+                    eprintln!(
+                        "Warning: failed to sync XMP sidecar for '{}': {}",
+                        path.display(),
+                        error
+                    );
+                }
+            }
+            Ok(())
+        });
+    })
+    .await;
+}
+
 #[tauri::command]
 pub async fn write_image_curation(
     app: AppHandle,
@@ -675,7 +730,18 @@ pub async fn write_image_curation(
 ) -> Result<(), String> {
     let op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
-    super::scope(op, legacy::write_image_curation(app, path, favorite, rating)).await
+    super::scope(
+        op.clone(),
+        legacy::write_image_curation(app.clone(), path.clone(), favorite, rating),
+    )
+    .await?;
+    best_effort_sync_xmp_sidecars(
+        app,
+        op,
+        vec![(PathBuf::from(path), rating.clamp(0, 5) as u8, favorite)],
+    )
+    .await;
+    Ok(())
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -701,6 +767,11 @@ pub async fn write_image_curation_batch(
         false,
     )?;
     let paths = op.paths()?;
+    let xmp_updates: Vec<(PathBuf, u8, bool)> = updates
+        .iter()
+        .zip(&paths)
+        .map(|(update, path)| (path.clone(), update.rating.clamp(0, 5) as u8, update.favorite))
+        .collect();
     let updates = updates
         .into_iter()
         .zip(paths)
@@ -712,7 +783,9 @@ pub async fn write_image_curation_batch(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    super::scope(op, legacy::write_image_curation_batch(app, updates)).await
+    super::scope(op.clone(), legacy::write_image_curation_batch(app.clone(), updates)).await?;
+    best_effort_sync_xmp_sidecars(app, op, xmp_updates).await;
+    Ok(())
 }
 #[tauri::command]
 pub async fn clear_image_curation(

@@ -12,6 +12,10 @@ export interface FolderSessionSnapshot {
   selectedImageId?: string | null;
   needsRefresh?: boolean;
 }
+interface RestoredImageSnapshot {
+  snapshot: FolderSessionSnapshot;
+  restoredPath: string;
+}
 export interface ResourceGrant {
   grantId: string;
   path: string;
@@ -138,6 +142,9 @@ export async function applyFolderDeltaSession(
   changes: FolderDeltaChangeInput[]
 ) {
   return invoke<FolderSessionSnapshot>('apply_folder_delta', { sessionId, changes });
+}
+export async function restoreLastTrashedImageSession(sessionId: string) {
+  return invoke<RestoredImageSnapshot | null>('restore_last_trashed_image', { sessionId });
 }
 export async function closeFolderSession(sessionId: string, options?: { discardOnly: boolean }) {
   if (sessions.has(sessionId)) {

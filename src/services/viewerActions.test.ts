@@ -9,16 +9,18 @@ import {
   revealCurrentImage,
   showTransferResultMessage,
   transferImagesToDestination,
+  undoLastDeletedImage,
 } from './viewerActions';
 import { useSettingsStore } from '../state/settingsStore';
 import { useToastStore } from '../state/toastStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { ImageFile } from '../types/image';
-import { grantDestination } from './folderSession';
+import { grantDestination, restoreLastTrashedImageSession } from './folderSession';
 
 vi.mock(import('./folderSession'), async (original) => ({
   ...(await original()),
   grantDestination: vi.fn(),
+  restoreLastTrashedImageSession: vi.fn(),
 }));
 
 const {
@@ -68,6 +70,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 vi.mock('./tauriCommands', () => ({
   copyImageToClipboard: copyImageToClipboardMock,
+  getFileName: (path: string) => path.replace(/\\/g, '/').split('/').pop() ?? '',
   moveToTrash: moveToTrashMock,
   openInExternalApplication: openInExternalApplicationMock,
   revealInExplorer: revealInExplorerMock,
@@ -112,6 +115,7 @@ describe('viewerActions', () => {
         ...state.settings,
         externalEditorPath: undefined,
         externalEditorLabel: undefined,
+        skipDeleteConfirmation: false,
       },
     }));
   });
@@ -618,5 +622,123 @@ describe('viewerActions', () => {
         message: 'c:/images/test.jpg',
       })
     );
+  });
+
+  it('skips delete confirmation when skipDeleteConfirmation is enabled', async () => {
+    useSettingsStore.setState((state) => ({
+      settings: { ...state.settings, skipDeleteConfirmation: true },
+    }));
+    setViewerImages(['c:/images/a.jpg', 'c:/images/b.jpg'], 0);
+
+    await deleteCurrentImage({
+      currentImagePath: 'c:/images/a.jpg',
+      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+    });
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/a.jpg');
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Image deleted',
+        kind: 'success',
+        message: expect.stringContaining('Ctrl+Z'),
+      })
+    );
+
+    await deleteImages({
+      imagePaths: ['c:/images/b.jpg'],
+      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+    });
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/b.jpg');
+  });
+
+  it('restores the last deleted image and selects it in viewerStore', async () => {
+    useViewerStore.setState({ sessionId: 'session-1', folderPath: 'c:/images' });
+    vi.mocked(restoreLastTrashedImageSession).mockResolvedValue({
+      restoredPath: 'c:/images/restored.jpg',
+      snapshot: {
+        sessionId: 'session-1',
+        folderPath: 'c:/images',
+        images: [
+          { ...createImage('c:/images/a.jpg'), image_id: 'img-a' },
+          { ...createImage('c:/images/restored.jpg'), image_id: 'img-restored' },
+        ],
+        selectedImageId: 'img-restored',
+      },
+    });
+
+    const restored = await undoLastDeletedImage();
+
+    expect(restored).toBe(true);
+    expect(restoreLastTrashedImageSession).toHaveBeenCalledWith('session-1');
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/images/restored.jpg');
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Image restored',
+        kind: 'success',
+        message: 'Restored restored.jpg',
+      })
+    );
+  });
+
+  it('shows a warning toast when there is nothing to undo', async () => {
+    useViewerStore.setState({ sessionId: 'session-1', folderPath: 'c:/images' });
+    vi.mocked(restoreLastTrashedImageSession).mockResolvedValue(null);
+
+    const restored = await undoLastDeletedImage();
+
+    expect(restored).toBe(false);
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Nothing to undo',
+        kind: 'warning',
+      })
+    );
+  });
+
+  it('ignores a stale restore response if the active session changed while pending', async () => {
+    useViewerStore.setState({
+      sessionId: 'session-1',
+      folderPath: 'c:/images-a',
+      currentImagePath: 'c:/images-a/current.jpg',
+    });
+    const pendingRestore = createDeferred<{
+      restoredPath: string;
+      snapshot: {
+        sessionId: string;
+        folderPath: string;
+        images: ImageFile[];
+        selectedImageId?: string | null;
+      };
+    } | null>();
+    vi.mocked(restoreLastTrashedImageSession).mockReturnValue(pendingRestore.promise);
+
+    const undoPromise = undoLastDeletedImage();
+
+    useViewerStore.setState({
+      sessionId: 'session-2',
+      folderPath: 'c:/images-b',
+      currentImagePath: 'c:/images-b/other.jpg',
+    });
+
+    pendingRestore.resolve({
+      restoredPath: 'c:/images-a/restored.jpg',
+      snapshot: {
+        sessionId: 'session-1',
+        folderPath: 'c:/images-a',
+        images: [{ ...createImage('c:/images-a/restored.jpg'), image_id: 'img-restored' }],
+        selectedImageId: 'img-restored',
+      },
+    });
+
+    const restored = await undoPromise;
+
+    expect(restored).toBe(false);
+    expect(useViewerStore.getState().sessionId).toBe('session-2');
+    expect(useViewerStore.getState().folderPath).toBe('c:/images-b');
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/images-b/other.jpg');
+    expect(useToastStore.getState().toasts).toEqual([]);
   });
 });

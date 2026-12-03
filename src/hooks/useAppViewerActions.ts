@@ -17,6 +17,7 @@ import {
   copyCurrentImagePath,
   deleteCurrentImage,
   revealCurrentImage,
+  undoLastDeletedImage,
 } from '../services/viewerActions';
 import { toggleMarkFromUi } from '../services/directCurationActions';
 
@@ -97,6 +98,7 @@ function createCommandPaletteCommands(options: {
         currentImagePath: useViewerStore.getState().currentImagePath,
         removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
       }),
+    undoLastDelete: () => undoLastDeletedImage(),
     enterCropMode: () => {
       const state = useViewerStore.getState();
       if (state.viewMode === 'grid') state.setViewMode('viewer');

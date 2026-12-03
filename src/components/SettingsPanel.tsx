@@ -430,6 +430,42 @@ export function SettingsPanel() {
               Creating a new cropped file is the default. Replacing the original stays available as
               an opt-in behavior.
             </p>
+
+            <div className="setting-row">
+              <span className="setting-label">Skip delete confirmation</span>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  aria-label="Skip delete confirmation"
+                  checked={settings.skipDeleteConfirmation}
+                  onChange={(e) => handleChange('skipDeleteConfirmation', e.target.checked)}
+                  id="setting-skip-delete-confirmation"
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+            <p className="setting-help">
+              Move deleted images straight to the Recycle Bin without a confirmation dialog. Press
+              Ctrl+Z to undo.
+            </p>
+
+            <div className="setting-row">
+              <span className="setting-label">Sync curation to XMP sidecars</span>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  aria-label="Sync curation to XMP sidecars"
+                  checked={settings.syncCurationToXmpSidecar}
+                  onChange={(e) => handleChange('syncCurationToXmpSidecar', e.target.checked)}
+                  id="setting-sync-curation-xmp-sidecar"
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+            <p className="setting-help">
+              Write ratings and favorite labels to same-basename .xmp sidecar files alongside your
+              images.
+            </p>
           </div>
 
           {/* Navigation */}

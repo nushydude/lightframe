@@ -161,6 +161,24 @@ describe('SettingsPanel', () => {
     });
   });
 
+  it('persists skip delete confirmation and XMP sidecar sync settings', async () => {
+    render(<SettingsPanel />);
+
+    const skipToggle = screen.getByLabelText('Skip delete confirmation');
+    expect(skipToggle).not.toBeChecked();
+    fireEvent.click(skipToggle);
+    await waitFor(() => {
+      expect(useSettingsStore.getState().settings.skipDeleteConfirmation).toBe(true);
+    });
+
+    const xmpToggle = screen.getByLabelText('Sync curation to XMP sidecars');
+    expect(xmpToggle).not.toBeChecked();
+    fireEvent.click(xmpToggle);
+    await waitFor(() => {
+      expect(useSettingsStore.getState().settings.syncCurationToXmpSidecar).toBe(true);
+    });
+  });
+
   it('shows saving state and a retryable save error', async () => {
     const retrySaveSettings = vi.fn().mockResolvedValue(true);
     useSettingsStore.setState({
