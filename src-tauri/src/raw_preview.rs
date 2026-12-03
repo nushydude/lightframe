@@ -641,8 +641,8 @@ fn read_cr3_preview_details<R: Read + Seek>(
     }
     let ftyp_body = cr3.read(ftyp_payload, ftyp_len as usize)?;
     let is_crx_major = &ftyp_body[..4] == b"crx ";
-    let is_crx_compat =
-        ftyp_body.len() >= 12 && ftyp_body[8..].chunks_exact(4).any(|brand| brand == b"crx ");
+    let is_crx_compat = ftyp_body.len() >= 12
+        && ftyp_body[8..].as_chunks::<4>().0.iter().any(|brand| brand == b"crx ");
     if !is_crx_major && !is_crx_compat {
         return Err("Invalid CR3 ftyp brand: expected crx".into());
     }
