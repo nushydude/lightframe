@@ -3,6 +3,7 @@ import { ImageCanvas } from './ImageCanvas';
 import { LazySurface } from './LazySurface';
 import { ThumbnailStrip } from './ThumbnailStrip';
 import { ViewerChrome } from './ViewerChrome';
+import { useBurstAnalysisRunner } from '../hooks/useBurstAnalysis';
 import type { CurationFilter } from '../services/curationFilter';
 
 const loadContactSheet = () =>
@@ -33,6 +34,7 @@ interface AppViewerSurfaceProps {
 }
 
 export function AppViewerSurface(props: AppViewerSurfaceProps) {
+  useBurstAnalysisRunner();
   if (!props.currentImagePath) {
     return (
       <EmptyState

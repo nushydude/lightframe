@@ -39,7 +39,9 @@ import {
   shouldRequestFullResolution,
 } from './imagePreviewStrategy';
 import { CropOverlay } from './CropOverlay';
+import { AnimationControls } from './AnimationControls';
 import { TiledImageRenderer } from './TiledImageRenderer';
+import { useAnimationPlayback } from '../hooks/useAnimationPlayback';
 import {
   isTiledRendererCandidate,
   shouldDeferFullResolutionForTiledCandidate,
@@ -126,6 +128,7 @@ export function ImageCanvas({
   });
   const [imageBounds, setImageBounds] = useState<ImageBounds | null>(null);
   const currentImagePath = useViewerStore((state) => state.currentImagePath);
+  const animation = useAnimationPlayback(currentImagePath);
   const zoomMode = useViewerStore((state) => state.zoomMode);
   const currentIndex = useViewerStore((state) => state.currentIndex);
   const rotation = useViewerStore((state) => state.rotation);
@@ -1170,7 +1173,9 @@ export function ImageCanvas({
             imageSrc === fullSrc ? fullAsset?.requestId : previewAsset?.requestId
           }
           ref={imgRef}
-          src={imageSrc}
+          src={
+            !animation.isPlaying && animation.pausedFrameSrc ? animation.pausedFrameSrc : imageSrc
+          }
           alt=""
           className={`${zoomMode} ${isImageLoading ? 'loading' : ''}`}
           style={imageStyle}
@@ -1182,6 +1187,21 @@ export function ImageCanvas({
           draggable={false}
         />
       )}
+      {!isTiledRendererActive &&
+        !isCropMode &&
+        animation.isAnimated &&
+        animation.frameCount > 1 && (
+          <AnimationControls
+            frameCount={animation.frameCount}
+            currentFrame={animation.currentFrame}
+            isPlaying={animation.isPlaying}
+            isLoadingFrame={animation.isLoadingFrame}
+            onTogglePlayPause={animation.togglePlayPause}
+            onStepPrev={animation.stepPrev}
+            onStepNext={animation.stepNext}
+            onSeekFrame={animation.seekFrame}
+          />
+        )}
       {shouldPreloadFullImage && (
         <img
           key={`${fullSrc}::${fullAsset?.requestId}`}

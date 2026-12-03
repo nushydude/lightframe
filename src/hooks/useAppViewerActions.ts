@@ -11,6 +11,9 @@ import {
 } from '../services/performanceTelemetry';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
+import { useBurstAnalysisStore } from '../state/burstAnalysisStore';
+import { useToastStore } from '../state/toastStore';
+import { getNonSharpestBurstPaths, groupBurstImages } from '../services/burstCulling';
 import {
   openCurrentImageInEditor,
   copyCurrentImage,
@@ -112,6 +115,77 @@ function createCommandPaletteCommands(options: {
     toggleMarkedCurrent: () => {
       const path = useViewerStore.getState().currentImagePath;
       if (path) toggleMarkFromUi(path);
+    },
+    toggleBurstAnalysis: () => {
+      const burst = useBurstAnalysisStore.getState();
+      const nextEnabled = !burst.enabled;
+      burst.setEnabled(nextEnabled);
+      useToastStore.getState().pushToast({
+        kind: 'info',
+        title: 'Burst analysis',
+        message: nextEnabled
+          ? 'Burst & sharpness analysis enabled.'
+          : 'Burst & sharpness analysis disabled.',
+      });
+    },
+    jumpToSharpestInBurst: () => {
+      const viewer = useViewerStore.getState();
+      const burst = useBurstAnalysisStore.getState();
+      if (!burst.enabled || !viewer.currentImagePath) {
+        useToastStore.getState().pushToast({
+          kind: 'info',
+          title: 'Burst analysis',
+          message: 'Enable Burst & Sharpness Analysis first.',
+        });
+        return;
+      }
+      const { groupByPath } = groupBurstImages(viewer.images, burst.metricsByPath);
+      const group = groupByPath[viewer.currentImagePath];
+      if (!group) {
+        useToastStore.getState().pushToast({
+          kind: 'info',
+          title: 'Burst analysis',
+          message: 'Current image is not part of a detected burst.',
+        });
+        return;
+      }
+      const targetIndex = viewer.images.findIndex((image) => image.path === group.sharpestPath);
+      if (targetIndex >= 0) {
+        viewer.setCurrentIndex(targetIndex);
+        useToastStore.getState().pushToast({
+          kind: 'success',
+          title: 'Burst analysis',
+          message: 'Jumped to sharpest shot in burst.',
+        });
+      }
+    },
+    markNonSharpestInBurst: () => {
+      const viewer = useViewerStore.getState();
+      const burst = useBurstAnalysisStore.getState();
+      if (!burst.enabled || !viewer.currentImagePath) {
+        useToastStore.getState().pushToast({
+          kind: 'info',
+          title: 'Burst analysis',
+          message: 'Enable Burst & Sharpness Analysis first.',
+        });
+        return;
+      }
+      const { groups } = groupBurstImages(viewer.images, burst.metricsByPath);
+      const toMark = getNonSharpestBurstPaths(groups, viewer.currentImagePath);
+      if (toMark.length === 0) {
+        useToastStore.getState().pushToast({
+          kind: 'info',
+          title: 'Burst analysis',
+          message: 'No non-sharpest shots found in current burst.',
+        });
+        return;
+      }
+      viewer.updateMarkedPaths(toMark, true);
+      useToastStore.getState().pushToast({
+        kind: 'success',
+        title: 'Burst culling',
+        message: `Marked ${toMark.length} non-sharpest ${toMark.length === 1 ? 'shot' : 'shots'} in burst.`,
+      });
     },
   });
 }

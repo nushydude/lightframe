@@ -21,8 +21,9 @@ use tauri::{AppHandle, Manager};
 
 /// Supported image extensions for the viewer
 pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif", "svg",
-    "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif", "jxl",
+    "svg", "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef",
+    "srw",
 ];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -875,6 +876,7 @@ fn format_label_for_extension(extension: &str) -> String {
         "tiff" | "tif" => "TIFF".to_string(),
         "heic" | "heif" => "HEIC".to_string(),
         "avif" => "AVIF".to_string(),
+        "jxl" => "JPEG XL".to_string(),
         "svg" => "SVG".to_string(),
         "dng" => "DNG".to_string(),
         "cr2" | "cr3" => "Canon RAW".to_string(),
@@ -3485,7 +3487,7 @@ mod tests {
     #[test]
     fn test_get_image_metadata_blocking_reports_raw_placeholder_support() {
         let dir = tempdir().unwrap();
-        let image_path = dir.path().join("sample.cr2");
+        let image_path = dir.path().join("sample.pef");
         fs::write(&image_path, b"not-a-decodable-raw").unwrap();
         let expected_size = fs::metadata(&image_path).unwrap().len();
 
@@ -3494,7 +3496,7 @@ mod tests {
 
         assert_eq!(metadata.width, None);
         assert_eq!(metadata.height, None);
-        assert_eq!(metadata.format, "Canon RAW");
+        assert_eq!(metadata.format, "Pentax RAW");
         assert_eq!(metadata.codec_backend, "unsupported");
         assert!(!metadata.native_decode_supported);
         assert_eq!(metadata.detail_backend, "unsupported");

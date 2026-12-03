@@ -79,6 +79,18 @@ export interface GeneratedImageAsset {
   file_size_bytes?: number | null;
 }
 
+export interface ThumbnailMetricsResult {
+  path: string;
+  sharpnessScore: number;
+  dhash: string;
+}
+
+export interface AnimationInfo {
+  isAnimated: boolean;
+  frameCount: number;
+  durationsMs: number[];
+}
+
 interface GeneratedCacheBucket {
   scope: string;
   path: string;
@@ -541,6 +553,32 @@ export async function getThumbnail(
     { ...imageReference(filePath) },
     { priority: 'visible-thumbnail', ...context }
   );
+}
+
+/** Compute sharpness and perceptual dHash metrics for a batch of session images */
+export async function getThumbnailMetricsBatch(
+  filePaths: string[]
+): Promise<ThumbnailMetricsResult[]> {
+  if (!filePaths.length) return [];
+  const refs = filePaths.map(imageReference);
+  const sessionId = refs[0].sessionId;
+  if (refs.some((ref) => ref.sessionId !== sessionId)) {
+    throw new Error('Images must share a session');
+  }
+  return invoke<ThumbnailMetricsResult[]>('get_thumbnail_metrics_batch', {
+    sessionId,
+    imageIds: refs.map((ref) => ref.imageId),
+  });
+}
+
+/** Inspect whether an image is animated (GIF/WebP) and return frame count and durations */
+export async function getAnimationInfo(filePath: string): Promise<AnimationInfo> {
+  return invoke<AnimationInfo>('get_animation_info', { ...imageReference(filePath) });
+}
+
+/** Decode a single composited animation frame as a PNG data URL */
+export async function getAnimationFrame(filePath: string, frameIndex: number): Promise<string> {
+  return invoke<string>('get_animation_frame', { ...imageReference(filePath), frameIndex });
 }
 
 /** Reveal a file in the OS file manager (Windows Explorer, Finder, etc.) */
