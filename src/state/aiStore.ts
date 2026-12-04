@@ -5,12 +5,14 @@ import {
   deleteAiModel,
   downloadAiModel,
   extractTextFromImage,
+  findDuplicateClusters,
   findSimilarImages,
   getAiJobs,
   getAiStatus,
   searchImagesByText,
   type AiJobSnapshot,
   type AiStatus,
+  type DuplicateCluster,
   type SimilarityMatch,
 } from '../services/tauriCommands';
 import { useViewerStore } from './viewerStore';
@@ -23,7 +25,9 @@ interface ImageContextMenuState {
 }
 
 type PendingAiRequest =
-  { kind: 'findSimilar'; targetPath: string } | { kind: 'semanticSearch'; query: string };
+  | { kind: 'findSimilar'; targetPath: string }
+  | { kind: 'semanticSearch'; query: string }
+  | { kind: 'findDuplicates'; minSimilarity: number };
 
 type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
 
@@ -36,8 +40,17 @@ interface SimilarityModeState {
   minScore: number;
 }
 
+interface DuplicateModeState {
+  isActive: boolean;
+  clusters: DuplicateCluster[];
+  minSimilarity: number;
+}
+
 export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
 export const DEFAULT_MIN_SEMANTIC_SCORE = 0.2;
+export const DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD = 0.88;
+const MIN_DUPLICATE_SIMILARITY_THRESHOLD = 0.7;
+const MAX_DUPLICATE_SIMILARITY_THRESHOLD = 0.99;
 const MAX_SUPERSEDED_JOB_IDS = 32;
 
 const EMPTY_SIMILARITY_MODE: SimilarityModeState = {
@@ -49,6 +62,22 @@ const EMPTY_SIMILARITY_MODE: SimilarityModeState = {
   minScore: DEFAULT_MIN_SIMILARITY_SCORE,
 };
 
+const EMPTY_DUPLICATE_MODE: DuplicateModeState = {
+  isActive: false,
+  clusters: [],
+  minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+};
+
+function clampDuplicateThreshold(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
+  }
+  return Math.max(
+    MIN_DUPLICATE_SIMILARITY_THRESHOLD,
+    Math.min(MAX_DUPLICATE_SIMILARITY_THRESHOLD, value)
+  );
+}
+
 function isActiveJobStatus(status: AiJobSnapshot['status']): boolean {
   return status === 'queued' || status === 'running';
 }
@@ -58,7 +87,7 @@ function isTerminalJobStatus(status: AiJobSnapshot['status']): boolean {
 }
 
 function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return kind === 'findSimilar' || kind === 'semanticSearch';
+  return kind === 'findSimilar' || kind === 'semanticSearch' || kind === 'findDuplicates';
 }
 
 function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
@@ -99,6 +128,7 @@ interface AiStoreState {
   pendingSearchRequest: PendingJobRequest | null;
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
+  duplicateMode: DuplicateModeState;
   contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
@@ -106,6 +136,7 @@ interface AiStoreState {
   applyJobUpdate: (snapshot: AiJobSnapshot) => void;
   requestFindSimilar: (targetPath: string) => Promise<void>;
   requestSemanticSearch: (query: string) => Promise<void>;
+  requestFindDuplicates: (minSimilarity?: number) => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
@@ -116,6 +147,7 @@ interface AiStoreState {
   cancelActiveSimilarityJob: () => Promise<void>;
   setSimilarityMinScore: (minScore: number) => void;
   exitSimilarityMode: () => void;
+  exitDuplicateMode: () => void;
   openContextMenu: (x: number, y: number, imagePath: string) => void;
   closeContextMenu: () => void;
 }
@@ -158,6 +190,28 @@ async function startSemanticSearchScan(
   }
 }
 
+async function startFindDuplicatesScan(
+  minSimilarity: number,
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    notifyAiToast('Open a folder before scanning for duplicates.', 'info');
+    return;
+  }
+
+  try {
+    await findDuplicateClusters(sessionId, minSimilarity);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'findDuplicates', minSimilarity });
+      return;
+    }
+    notifyAiToast(`Could not start duplicate scan: ${message}`, 'error');
+  }
+}
+
 async function startExtractTextScan(targetPath: string): Promise<void> {
   try {
     await extractTextFromImage(targetPath);
@@ -175,6 +229,8 @@ async function startPendingRequest(
     await startFindSimilarScan(request.targetPath, onMissingModel);
   } else if (request.kind === 'semanticSearch') {
     await startSemanticSearchScan(request.query, onMissingModel);
+  } else if (request.kind === 'findDuplicates') {
+    await startFindDuplicatesScan(request.minSimilarity, onMissingModel);
   } else {
     await startExtractTextScan(request.targetPath);
   }
@@ -216,6 +272,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   pendingSearchRequest: null,
   supersededJobIds: [],
   similarityMode: EMPTY_SIMILARITY_MODE,
+  duplicateMode: EMPTY_DUPLICATE_MODE,
   contextMenu: null,
 
   refreshStatus: async () => {
@@ -282,6 +339,24 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     );
   },
 
+  requestFindDuplicates: async (minSimilarity) => {
+    set({ contextMenu: null });
+    const threshold = clampDuplicateThreshold(minSimilarity ?? get().duplicateMode.minSimilarity);
+    set((state) => ({
+      duplicateMode: {
+        ...state.duplicateMode,
+        minSimilarity: threshold,
+      },
+    }));
+
+    await queueOrStartSearchRequest(
+      { kind: 'findDuplicates', minSimilarity: threshold },
+      (status) => Boolean(status?.ready),
+      get,
+      set
+    );
+  },
+
   requestExtractText: async (targetPath) => {
     set({ contextMenu: null });
     const existing = get().activeJob;
@@ -326,7 +401,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   removeModel: async () => {
     try {
       const status = await deleteAiModel();
-      set({ status, similarityMode: EMPTY_SIMILARITY_MODE });
+      set({ status, similarityMode: EMPTY_SIMILARITY_MODE, duplicateMode: EMPTY_DUPLICATE_MODE });
       notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -382,6 +457,10 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     set({ similarityMode: EMPTY_SIMILARITY_MODE });
   },
 
+  exitDuplicateMode: () => {
+    set({ duplicateMode: EMPTY_DUPLICATE_MODE });
+  },
+
   openContextMenu: (x, y, imagePath) => {
     set({ contextMenu: { x, y, imagePath } });
   },
@@ -407,8 +486,10 @@ function handleDownloadJobUpdate(
         if (!resumeRequest) return;
         if (resumeRequest.kind === 'findSimilar') {
           void get().requestFindSimilar(resumeRequest.targetPath);
-        } else {
+        } else if (resumeRequest.kind === 'semanticSearch') {
           void get().requestSemanticSearch(resumeRequest.query);
+        } else {
+          void get().requestFindDuplicates(resumeRequest.minSimilarity);
         }
       });
     return;
@@ -441,6 +522,34 @@ function handleExtractTextTerminalUpdate(snapshot: AiJobSnapshot) {
   }
 }
 
+function handleFindDuplicatesTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed') {
+    const clusters = snapshot.duplicateClusters ?? [];
+    set((state) => ({
+      similarityMode: EMPTY_SIMILARITY_MODE,
+      duplicateMode: {
+        isActive: true,
+        clusters,
+        minSimilarity: state.duplicateMode.minSimilarity,
+      },
+    }));
+    useViewerStore.getState().setViewMode('grid');
+    if (clusters.length === 0) {
+      notifyAiToast('No near-duplicates found at this threshold.', 'info');
+    }
+    void get().refreshStatus();
+    return;
+  }
+
+  if (snapshot.status === 'failed' && snapshot.error) {
+    notifyAiToast(`Duplicate scan failed: ${snapshot.error}`, 'error');
+  }
+}
+
 function handleSearchTerminalUpdate(
   snapshot: AiJobSnapshot,
   get: () => AiStoreState,
@@ -466,12 +575,18 @@ function handleSearchTerminalUpdate(
     return;
   }
 
+  if (snapshot.kind === 'findDuplicates') {
+    handleFindDuplicatesTerminalUpdate(snapshot, get, set);
+    return;
+  }
+
   if (snapshot.status === 'completed' && snapshot.results) {
     const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
     const defaultMinScore =
       nextMode === 'semantic' ? DEFAULT_MIN_SEMANTIC_SCORE : DEFAULT_MIN_SIMILARITY_SCORE;
 
     set((state) => ({
+      duplicateMode: EMPTY_DUPLICATE_MODE,
       similarityMode: {
         isActive: true,
         mode: nextMode,

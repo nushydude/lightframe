@@ -186,6 +186,7 @@ pub fn run() {
             ai::commands::find_similar_images,
             ai::commands::search_images_by_text,
             ai::commands::extract_text_from_image,
+            ai::commands::find_duplicate_clusters,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

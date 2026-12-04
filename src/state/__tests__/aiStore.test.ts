@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_MIN_SEMANTIC_SCORE, DEFAULT_MIN_SIMILARITY_SCORE, useAiStore } from '../aiStore';
+import {
+  DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+  DEFAULT_MIN_SEMANTIC_SCORE,
+  DEFAULT_MIN_SIMILARITY_SCORE,
+  useAiStore,
+} from '../aiStore';
 import { useToastStore } from '../toastStore';
 import { useViewerStore } from '../viewerStore';
 import * as tauriCommands from '../../services/tauriCommands';
@@ -15,6 +20,7 @@ vi.mock('../../services/tauriCommands', async () => {
     deleteAiModel: vi.fn(),
     clearAiEmbeddingCache: vi.fn(),
     findSimilarImages: vi.fn(),
+    findDuplicateClusters: vi.fn(),
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
   };
@@ -77,6 +83,11 @@ describe('aiStore', () => {
         query: null,
         results: [],
         minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+      duplicateMode: {
+        isActive: false,
+        clusters: [],
+        minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
       },
       contextMenu: null,
     });
@@ -392,5 +403,154 @@ describe('aiStore', () => {
     await vi.waitFor(() => {
       expect(tauriCommands.extractTextFromImage).toHaveBeenCalledWith('C:\\Photos\\doc.png');
     });
+  });
+
+  it('prompts for download when model is missing for findDuplicates, then resumes after download', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce(MOCK_NOT_READY_STATUS)
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-dup-1' });
+    vi.mocked(tauriCommands.findDuplicateClusters).mockResolvedValue({ jobId: 'dup-1' });
+
+    await useAiStore.getState().requestFindDuplicates(0.91);
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({
+      kind: 'findDuplicates',
+      minSimilarity: 0.91,
+    });
+    expect(tauriCommands.findDuplicateClusters).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-dup-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.findDuplicateClusters).toHaveBeenCalledWith('session-1', 0.91);
+    });
+  });
+
+  it('activates duplicateMode mutually exclusively with similarityMode and toasts when 0 clusters are found', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+
+    useAiStore.setState({
+      similarityMode: {
+        isActive: true,
+        mode: 'similar',
+        targetPath: 'C:\\Photos\\a.jpg',
+        query: null,
+        results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-2',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      duplicateClusters: [
+        {
+          clusterId: 1,
+          bestPath: 'C:\\Photos\\a.jpg',
+          members: [
+            { path: 'C:\\Photos\\a.jpg', sharpnessScore: 300, similarityToBest: 1, isBest: true },
+            {
+              path: 'C:\\Photos\\b.jpg',
+              sharpnessScore: 150,
+              similarityToBest: 0.95,
+              isBest: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    let state = useAiStore.getState();
+    expect(state.duplicateMode.isActive).toBe(true);
+    expect(state.duplicateMode.clusters).toHaveLength(1);
+    expect(state.similarityMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+
+    // Empty clusters triggers info toast
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-3',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      duplicateClusters: [],
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'No near-duplicates found at this threshold.',
+    });
+
+    // Entering similarityMode clears duplicateMode
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sim-clear-dup',
+      kind: 'findSimilar',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      targetPath: 'C:\\Photos\\a.jpg',
+      results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+    });
+    state = useAiStore.getState();
+    expect(state.similarityMode.isActive).toBe(true);
+    expect(state.duplicateMode.isActive).toBe(false);
+  });
+
+  it('cancels active findDuplicates job on folder switch and ignores stale completions', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'dup-stale',
+        kind: 'findDuplicates',
+        status: 'running',
+        phase: 'Indexing photos',
+        completed: 2,
+        total: 10,
+      },
+    });
+
+    await useAiStore.getState().cancelActiveSimilarityJob();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('dup-stale');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-stale',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 10,
+      total: 10,
+      duplicateClusters: [
+        {
+          clusterId: 1,
+          bestPath: 'C:\\Photos\\a.jpg',
+          members: [
+            { path: 'C:\\Photos\\a.jpg', sharpnessScore: 300, similarityToBest: 1, isBest: true },
+            {
+              path: 'C:\\Photos\\b.jpg',
+              sharpnessScore: 150,
+              similarityToBest: 0.95,
+              isBest: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(useAiStore.getState().duplicateMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
 });

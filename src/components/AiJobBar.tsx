@@ -24,7 +24,7 @@ function AiDownloadPrompt({
   onDismiss,
 }: {
   expectedBytes: number;
-  requestKind: 'findSimilar' | 'semanticSearch';
+  requestKind: 'findSimilar' | 'semanticSearch' | 'findDuplicates';
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
@@ -98,6 +98,7 @@ function useAiJobLifecycle() {
   const hydrateJobs = useAiStore((state) => state.hydrateJobs);
   const cancelActiveSimilarityJob = useAiStore((state) => state.cancelActiveSimilarityJob);
   const exitSimilarityMode = useAiStore((state) => state.exitSimilarityMode);
+  const exitDuplicateMode = useAiStore((state) => state.exitDuplicateMode);
   const folderPath = useViewerStore((state) => state.folderPath);
 
   useEffect(() => {
@@ -123,7 +124,8 @@ function useAiJobLifecycle() {
   useEffect(() => {
     void cancelActiveSimilarityJob();
     exitSimilarityMode();
-  }, [cancelActiveSimilarityJob, exitSimilarityMode, folderPath]);
+    exitDuplicateMode();
+  }, [cancelActiveSimilarityJob, exitDuplicateMode, exitSimilarityMode, folderPath]);
 }
 
 export function AiJobBar() {

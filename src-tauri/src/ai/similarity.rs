@@ -195,7 +195,7 @@ impl ClipVisionEncoder {
     }
 }
 
-fn load_bounded_thumbnail(
+pub(crate) fn load_bounded_thumbnail(
     image_path: &Path,
     thumbnail_cache_dir: &Path,
 ) -> Result<DynamicImage, String> {
