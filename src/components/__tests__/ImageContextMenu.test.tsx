@@ -31,11 +31,13 @@ describe('ImageContextMenu', () => {
     });
   });
 
-  it('renders menu actions, triggers Find similar images, and dismisses on Escape', () => {
+  it('renders menu actions, triggers Find similar images and Copy text from image, and dismisses on Escape', () => {
     const requestFindSimilar = vi.fn().mockResolvedValue(undefined);
+    const requestExtractText = vi.fn().mockResolvedValue(undefined);
     useAiStore.setState({
       contextMenu: { x: 100, y: 120, imagePath: 'C:\\Photos\\cat.jpg' },
       requestFindSimilar,
+      requestExtractText,
     });
 
     render(<ImageContextMenu />);
@@ -44,6 +46,17 @@ describe('ImageContextMenu', () => {
 
     fireEvent.click(findBtn);
     expect(requestFindSimilar).toHaveBeenCalledWith('C:\\Photos\\cat.jpg');
+    expect(useAiStore.getState().contextMenu).toBeNull();
+
+    act(() => {
+      useAiStore.setState({
+        contextMenu: { x: 100, y: 120, imagePath: 'C:\\Photos\\cat.jpg' },
+      });
+    });
+    const copyTextBtn = screen.getByRole('menuitem', { name: 'Copy text from image' });
+    expect(copyTextBtn).toBeInTheDocument();
+    fireEvent.click(copyTextBtn);
+    expect(requestExtractText).toHaveBeenCalledWith('C:\\Photos\\cat.jpg');
     expect(useAiStore.getState().contextMenu).toBeNull();
 
     const bubbleKeyDown = vi.fn();

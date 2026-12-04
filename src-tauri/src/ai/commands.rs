@@ -7,6 +7,7 @@ use super::model_manager::{
     delete_ai_models, download_missing_artifacts, get_ai_status as read_ai_status, is_ai_ready,
     is_semantic_search_ready,
 };
+use super::ocr::run_extract_text_job;
 use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
 use super::similarity::run_find_similar_job;
 use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
@@ -255,6 +256,39 @@ pub async fn search_images_by_text(
             );
         })
         .map_err(|e| format!("Failed to spawn AI semantic search thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn extract_text_from_image(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    target_image_id: String,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::ExtractText,
+        "Preparing text extraction",
+        1,
+        Some(target_path.to_string_lossy().into_owned()),
+        None,
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-ocr".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_extract_text_job(target_path, handle);
+        })
+        .map_err(|e| format!("Failed to spawn AI OCR thread: {e}"))?;
 
     Ok(AiJobStartResponse { job_id })
 }

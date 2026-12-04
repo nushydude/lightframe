@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_MIN_SEMANTIC_SCORE, DEFAULT_MIN_SIMILARITY_SCORE, useAiStore } from '../aiStore';
+import { useToastStore } from '../toastStore';
 import { useViewerStore } from '../viewerStore';
 import * as tauriCommands from '../../services/tauriCommands';
 
@@ -15,6 +16,7 @@ vi.mock('../../services/tauriCommands', async () => {
     clearAiEmbeddingCache: vi.fn(),
     findSimilarImages: vi.fn(),
     searchImagesByText: vi.fn(),
+    extractTextFromImage: vi.fn(),
   };
 });
 
@@ -50,6 +52,11 @@ const MOCK_READY_STATUS: tauriCommands.AiStatus = {
   totalDiskUsageBytes: 184_300_000,
 };
 
+function lastToast() {
+  const { toasts } = useToastStore.getState();
+  return toasts[toasts.length - 1];
+}
+
 describe('aiStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -74,6 +81,7 @@ describe('aiStore', () => {
       contextMenu: null,
     });
     useViewerStore.setState({ viewMode: 'viewer', sessionId: 'session-1' });
+    useToastStore.setState({ toasts: [] });
   });
 
   it('prompts for on-demand download when model is not installed, then resumes findSimilar on completion', async () => {
@@ -269,5 +277,120 @@ describe('aiStore', () => {
     expect(useAiStore.getState().similarityMode.minScore).toBe(1);
     useAiStore.getState().setSimilarityMinScore(-0.2);
     expect(useAiStore.getState().similarityMode.minScore).toBe(0);
+  });
+
+  it('starts extractText without requiring CLIP models and surfaces completion/no-text/cancel/error toasts without changing similarityMode', async () => {
+    vi.mocked(tauriCommands.extractTextFromImage).mockResolvedValue({ jobId: 'ocr-1' });
+
+    await useAiStore.getState().requestExtractText('C:\\Photos\\receipt.png');
+    expect(tauriCommands.extractTextFromImage).toHaveBeenCalledWith('C:\\Photos\\receipt.png');
+    expect(useAiStore.getState().downloadPromptRequest).toBeNull();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-1',
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      message: 'Copied 2 lines of text',
+      extractedText: 'Total\n$12.34',
+    });
+
+    expect(useAiStore.getState().similarityMode.isActive).toBe(false);
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Copied 2 lines of text',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-2',
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      extractedText: '',
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'No text found in image.',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-3',
+      kind: 'extractText',
+      status: 'cancelled',
+      phase: 'Cancelled',
+      completed: 0,
+      total: 1,
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Text extraction cancelled.',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-4',
+      kind: 'extractText',
+      status: 'failed',
+      phase: 'Failed',
+      completed: 0,
+      total: 1,
+      error: 'No OCR language pack installed.',
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'error',
+      message: 'No OCR language pack installed.',
+    });
+  });
+
+  it('replaces an active search job with extractText and blocks extractText during model download', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    vi.mocked(tauriCommands.extractTextFromImage).mockResolvedValue({ jobId: 'ocr-next' });
+
+    useAiStore.setState({
+      activeJob: {
+        jobId: 'dl-active',
+        kind: 'downloadModel',
+        status: 'running',
+        phase: 'Downloading',
+        completed: 50,
+        total: 100,
+      },
+    });
+    await useAiStore.getState().requestExtractText('C:\\Photos\\doc.png');
+    expect(tauriCommands.extractTextFromImage).not.toHaveBeenCalled();
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Wait for model download to finish or cancel it first.',
+    });
+
+    useAiStore.setState({
+      activeJob: {
+        jobId: 'sim-active',
+        kind: 'findSimilar',
+        status: 'running',
+        phase: 'Scanning',
+        completed: 2,
+        total: 10,
+      },
+    });
+    await useAiStore.getState().requestExtractText('C:\\Photos\\doc.png');
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sim-active');
+    expect(tauriCommands.extractTextFromImage).not.toHaveBeenCalled();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sim-active',
+      kind: 'findSimilar',
+      status: 'cancelled',
+      phase: 'Cancelled',
+      completed: 2,
+      total: 10,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.extractTextFromImage).toHaveBeenCalledWith('C:\\Photos\\doc.png');
+    });
   });
 });

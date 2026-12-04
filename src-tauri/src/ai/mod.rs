@@ -3,6 +3,7 @@ pub mod commands;
 pub mod embedding_cache;
 pub mod job_manager;
 pub mod model_manager;
+pub mod ocr;
 pub mod semantic_search;
 pub mod similarity;
 
@@ -16,6 +17,7 @@ pub enum AiJobKind {
     DownloadModel,
     FindSimilar,
     SemanticSearch,
+    ExtractText,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct AiJobSnapshot {
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<SimilarityMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extracted_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
