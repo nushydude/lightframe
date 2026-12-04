@@ -1,0 +1,80 @@
+pub mod commands;
+pub mod embedding_cache;
+pub mod job_manager;
+pub mod model_manager;
+pub mod similarity;
+
+use serde::{Deserialize, Serialize};
+
+pub const AI_JOB_UPDATE_EVENT: &str = "ai-job-update";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AiJobKind {
+    DownloadModel,
+    FindSimilar,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AiJobStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarityMatch {
+    pub path: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiJobSnapshot {
+    pub job_id: String,
+    pub kind: AiJobKind,
+    pub status: AiJobStatus,
+    pub phase: String,
+    pub completed: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<SimilarityMatch>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiJobStartResponse {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStatus {
+    pub ready: bool,
+    pub model_installed: bool,
+    pub runtime_installed: bool,
+    pub model_id: String,
+    pub model_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_path: Option<String>,
+    pub model_size_bytes: u64,
+    pub runtime_size_bytes: u64,
+    pub expected_download_bytes: u64,
+    pub embedding_cache_size_bytes: u64,
+    pub embedding_cache_entries: usize,
+    pub total_disk_usage_bytes: u64,
+    pub execution_provider: String,
+    pub platform_supported: bool,
+}

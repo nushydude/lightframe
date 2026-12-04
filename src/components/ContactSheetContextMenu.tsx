@@ -16,6 +16,7 @@ export interface ContactSheetContextMenuProps {
   onClose: () => void;
   onQuickPreview: () => void;
   onOpenInViewer: () => void;
+  onFindSimilar?: () => void | Promise<void>;
   onCopyImage: () => void | Promise<void>;
   onCopyFullPath: () => void | Promise<void>;
   onCopyFilename: () => void | Promise<void>;
@@ -117,6 +118,16 @@ function buildContextMenuSections(props: ContactSheetContextMenuProps): ContextM
           shortcut: 'Enter',
           action: props.onOpenInViewer,
         },
+        ...(props.onFindSimilar
+          ? [
+              {
+                id: 'find-similar',
+                label: 'Find similar images',
+                icon: 'filter' as const,
+                action: props.onFindSimilar,
+              },
+            ]
+          : []),
       ],
     },
     {

@@ -10,6 +10,7 @@ import {
   type WheelEvent,
 } from 'react';
 import { useViewerStore } from '../state/viewerStore';
+import { useAiStore } from '../state/aiStore';
 import { useShallow } from 'zustand/react/shallow';
 import {
   evictThumbnailsExcept,
@@ -378,6 +379,10 @@ export function ThumbnailStrip() {
               className={`thumbnail-item ${isActive ? 'active' : ''}`}
               data-image-path={image.path}
               onClick={() => setCurrentIndex(index)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                useAiStore.getState().openContextMenu(event.clientX, event.clientY, image.path);
+              }}
               onKeyDown={(event) => {
                 const nextIndex =
                   event.key === 'ArrowLeft'

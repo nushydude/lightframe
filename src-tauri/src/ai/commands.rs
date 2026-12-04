@@ -1,0 +1,190 @@
+//! Tauri IPC commands for LightFrame's CPU AI job manager, model manager, and Find Similar Images.
+
+use super::embedding_cache::{clear_embedding_cache, embedding_cache_dir};
+use super::job_manager::{set_current_thread_below_normal, AiJobManager};
+use super::model_manager::{
+    delete_ai_models, download_missing_artifacts, get_ai_status as read_ai_status, is_ai_ready,
+};
+use super::similarity::run_find_similar_job;
+use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
+use crate::authority::{main_only, Authority};
+use crate::commands::read_settings_sync;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager, State, WebviewWindow};
+
+#[tauri::command]
+pub async fn get_ai_status(app: AppHandle, window: WebviewWindow) -> Result<AiStatus, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || read_ai_status(&cache_dir))
+        .await
+        .map_err(|e| format!("AI status worker failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn get_ai_jobs(
+    window: WebviewWindow,
+    ai_jobs: State<'_, AiJobManager>,
+) -> Result<Vec<AiJobSnapshot>, String> {
+    main_only(window.label())?;
+    Ok(ai_jobs.list_jobs())
+}
+
+#[tauri::command]
+pub async fn cancel_ai_job(
+    window: WebviewWindow,
+    ai_jobs: State<'_, AiJobManager>,
+    job_id: String,
+) -> Result<bool, String> {
+    main_only(window.label())?;
+    Ok(ai_jobs.cancel_job(&job_id))
+}
+
+#[tauri::command]
+pub async fn download_ai_model(
+    app: AppHandle,
+    window: WebviewWindow,
+    ai_jobs: State<'_, AiJobManager>,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::DownloadModel,
+        "Preparing download",
+        100,
+        None,
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-download".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            download_missing_artifacts(&cache_dir, handle);
+        })
+        .map_err(|e| format!("Failed to spawn AI download thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn delete_ai_model(
+    app: AppHandle,
+    window: WebviewWindow,
+    ai_jobs: State<'_, AiJobManager>,
+) -> Result<AiStatus, String> {
+    main_only(window.label())?;
+    if ai_jobs.has_active_job() {
+        return Err("Cannot remove AI models while an AI job is running.".to_string());
+    }
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || delete_ai_models(&cache_dir))
+        .await
+        .map_err(|e| format!("AI model delete worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clear_ai_embedding_cache(
+    app: AppHandle,
+    window: WebviewWindow,
+    ai_jobs: State<'_, AiJobManager>,
+) -> Result<AiStatus, String> {
+    main_only(window.label())?;
+    if ai_jobs.has_active_job() {
+        return Err("Cannot clear AI embedding cache while an AI job is running.".to_string());
+    }
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_embedding_cache(&embedding_cache_dir(&cache_dir))?;
+        Ok(read_ai_status(&cache_dir))
+    })
+    .await
+    .map_err(|e| format!("AI cache clear worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn find_similar_images(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    target_image_id: String,
+    candidate_image_ids: Option<Vec<String>>,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+
+    if !is_ai_ready(&cache_dir) {
+        return Err("AI_MODEL_NOT_INSTALLED".to_string());
+    }
+
+    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
+    let candidate_paths: Vec<PathBuf> = match candidate_image_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut resolved = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Ok(path) = authority.image(window.label(), &session_id, &id, false) {
+                    resolved.push(path);
+                }
+            }
+            resolved
+        }
+        _ => {
+            let snapshot = authority.snapshot(window.label(), &session_id, false)?;
+            snapshot
+                .images
+                .into_iter()
+                .filter_map(|entry| {
+                    authority.image(window.label(), &session_id, &entry.image_id, false).ok()
+                })
+                .collect()
+        }
+    };
+
+    let performance_mode = read_settings_sync(&app)
+        .map(|s| s.performance_mode)
+        .unwrap_or_else(|_| "balanced".to_string());
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::FindSimilar,
+        "Preparing similarity scan",
+        candidate_paths.len().max(1),
+        Some(target_path.to_string_lossy().into_owned()),
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-similarity".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_find_similar_job(
+                &cache_dir,
+                target_path,
+                candidate_paths,
+                &performance_mode,
+                handle,
+            );
+        })
+        .map_err(|e| format!("Failed to spawn AI similarity thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
