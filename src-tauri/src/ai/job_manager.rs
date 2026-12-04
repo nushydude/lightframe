@@ -165,6 +165,7 @@ impl AiJobHandle {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn complete_with_text(mut self, message: impl Into<String>, extracted_text: String) {
         self.finished = true;
         self.clear_terminate_hook();

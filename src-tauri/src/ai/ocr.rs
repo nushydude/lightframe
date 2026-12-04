@@ -6,12 +6,14 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use std::path::PathBuf;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MAX_OCR_IMAGE_DIMENSION: u32 = 4096;
 
 /// Prepares an image for `Windows.Media.Ocr`: downscales proportionally with
 /// `FilterType::Triangle` only if width or height exceeds `max_dimension`
 /// (preserving aspect ratio and clamping dimensions to `>= 1`), then converts
 /// RGBA8 pixels into BGRA8 (`[B, G, R, A]`) byte order.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn prepare_ocr_bitmap(image: &DynamicImage, max_dimension: u32) -> (u32, u32, Vec<u8>) {
     let max_dim = max_dimension.max(1);
     let (width, height) = image.dimensions();
@@ -28,7 +30,7 @@ pub fn prepare_ocr_bitmap(image: &DynamicImage, max_dimension: u32) -> (u32, u32
     let out_w = rgba.width();
     let out_h = rgba.height();
     let mut bgra = rgba.into_raw();
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 
@@ -36,6 +38,7 @@ pub fn prepare_ocr_bitmap(image: &DynamicImage, max_dimension: u32) -> (u32, u32
 }
 
 /// Trims each recognized line, drops blank lines, and joins them with `\n`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn format_ocr_lines<S: AsRef<str>>(lines: &[S]) -> String {
     lines
         .iter()
@@ -46,6 +49,7 @@ pub fn format_ocr_lines<S: AsRef<str>>(lines: &[S]) -> String {
 }
 
 /// Formats a concise user-facing summary message for an OCR result.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn summarize_ocr_result(text: &str) -> String {
     if text.is_empty() {
         return "No text found in image".to_string();
