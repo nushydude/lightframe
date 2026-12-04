@@ -241,6 +241,8 @@ export function ContactSheet({
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<MarqueeRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchMode, setSearchMode] = useState<'filename' | 'ai'>('filename');
+  const [aiSearchQuery, setAiSearchQuery] = useState('');
   const [captionMatchedPaths, setCaptionMatchedPaths] = useState<ReadonlySet<string> | undefined>(
     undefined
   );
@@ -350,7 +352,7 @@ export function ContactSheet({
     if (contentRef.current) {
       contentRef.current.scrollTop = 0;
     }
-  }, [similarityMode.isActive, similarityMode.targetPath]);
+  }, [similarityMode.isActive, similarityMode.targetPath, similarityMode.query]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const baseSearchResults = useMemo(
     () => searchCatalog(normalizedQuery, searchContext),
@@ -1656,6 +1658,12 @@ export function ContactSheet({
           handleCloseQuickPreview();
           return;
         }
+        if (searchMode === 'ai' && aiSearchQuery.trim() !== '') {
+          e.preventDefault();
+          setAiSearchQuery('');
+          searchInputRef.current?.focus();
+          return;
+        }
         if (normalizedQuery !== '') {
           e.preventDefault();
           setSearchQuery('');
@@ -1741,6 +1749,7 @@ export function ContactSheet({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    aiSearchQuery,
     columns,
     currentResultIndex,
     currentIndex,
@@ -1753,6 +1762,7 @@ export function ContactSheet({
     handleSelect,
     normalizedQuery,
     onExitGridView,
+    searchMode,
     searchResults,
     selectedPaths.length,
     layout.rowPitch,
@@ -1779,29 +1789,101 @@ export function ContactSheet({
           </span>
         </div>
         <div className="contact-sheet-search">
-          <label htmlFor="contact-sheet-search-input">Search filenames</label>
+          <div className="contact-sheet-search-mode" role="group" aria-label="Search mode">
+            <button
+              type="button"
+              className={`contact-sheet-search-mode-btn ${searchMode === 'filename' ? 'active' : ''}`}
+              aria-pressed={searchMode === 'filename'}
+              onClick={() => {
+                setSearchMode('filename');
+                searchInputRef.current?.focus();
+              }}
+            >
+              Filename
+            </button>
+            <button
+              type="button"
+              className={`contact-sheet-search-mode-btn ${searchMode === 'ai' ? 'active' : ''}`}
+              aria-pressed={searchMode === 'ai'}
+              onClick={() => {
+                setSearchMode('ai');
+                searchInputRef.current?.focus();
+              }}
+            >
+              AI
+            </button>
+          </div>
+          <label htmlFor="contact-sheet-search-input">
+            {searchMode === 'ai' ? 'AI semantic search' : 'Search filenames'}
+          </label>
           <div className="contact-sheet-search-control">
-            <input
-              ref={searchInputRef}
-              id="contact-sheet-search-input"
-              type="search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Search name, EXIF, prompt, caption, rating:4+..."
-              aria-label="Search filenames"
-            />
-            {searchQuery !== '' && (
-              <button
-                type="button"
-                className="contact-sheet-search-clear"
-                aria-label="Clear filename search"
-                onClick={() => {
-                  setSearchQuery('');
-                  searchInputRef.current?.focus();
-                }}
-              >
-                ×
-              </button>
+            {searchMode === 'filename' ? (
+              <>
+                <input
+                  ref={searchInputRef}
+                  id="contact-sheet-search-input"
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="Search name, EXIF, prompt, caption, rating:4+..."
+                  aria-label="Search filenames"
+                />
+                {searchQuery !== '' && (
+                  <button
+                    type="button"
+                    className="contact-sheet-search-clear"
+                    aria-label="Clear filename search"
+                    onClick={() => {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <input
+                  ref={searchInputRef}
+                  id="contact-sheet-search-input"
+                  type="search"
+                  className="contact-sheet-ai-search-input"
+                  value={aiSearchQuery}
+                  onChange={(event) => setAiSearchQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void useAiStore.getState().requestSemanticSearch(aiSearchQuery);
+                    }
+                  }}
+                  placeholder="Describe what you're looking for (Enter to search)..."
+                  aria-label="AI semantic search"
+                />
+                {aiSearchQuery !== '' && (
+                  <button
+                    type="button"
+                    className="contact-sheet-search-clear contact-sheet-search-clear--ai"
+                    aria-label="Clear AI search"
+                    onClick={() => {
+                      setAiSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="contact-sheet-ai-search-submit"
+                  aria-label="Run AI search"
+                  disabled={aiSearchQuery.trim() === ''}
+                  onClick={() => void useAiStore.getState().requestSemanticSearch(aiSearchQuery)}
+                >
+                  Search
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -2228,7 +2310,9 @@ export function ContactSheet({
         {searchResults.length === 0 && (normalizedQuery || similarityMode.isActive) ? (
           <div className="contact-sheet-empty">
             {similarityMode.isActive
-              ? 'No images meet the current similarity threshold.'
+              ? similarityMode.mode === 'semantic'
+                ? 'No images meet the current AI match threshold.'
+                : 'No images meet the current similarity threshold.'
               : `No filenames match “${searchQuery.trim()}”.`}
           </div>
         ) : (

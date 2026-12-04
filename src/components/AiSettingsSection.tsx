@@ -16,7 +16,9 @@ function formatAiBytes(bytes: number): string {
 
 function getAiStatusLabel(status: AiStatus | null, loading: boolean): string {
   if (loading && !status) return 'Checking…';
-  return status?.ready ? 'Ready (CPU)' : 'Not installed';
+  if (status?.semanticSearchReady) return 'Ready (CPU · Vision + Text)';
+  if (status?.ready) return 'Vision ready (Text model not installed)';
+  return 'Not installed';
 }
 
 function formatDiskUsageSummary(status: AiStatus | null): string {
@@ -51,7 +53,7 @@ function AiArtifactActionButton({
       </button>
     );
   }
-  if (status?.ready) {
+  if (status?.semanticSearchReady) {
     return (
       <button
         type="button"
@@ -59,7 +61,7 @@ function AiArtifactActionButton({
         disabled={activeJob !== null}
         onClick={onRemove}
       >
-        Remove model
+        Remove models
       </button>
     );
   }
@@ -70,7 +72,7 @@ function AiArtifactActionButton({
       disabled={activeJob !== null || status?.platformSupported === false}
       onClick={onDownload}
     >
-      Download model
+      {status?.ready ? 'Download text model' : 'Download models'}
     </button>
   );
 }
@@ -96,8 +98,9 @@ export function AiSettingsSection() {
     <div className="settings-group" id="settings-group-ai-cpu">
       <div className="settings-group-title">AI (CPU)</div>
       <p className="setting-help">
-        Local CPU-only visual similarity search (ONNX Runtime + CLIP ViT-B/32 INT8). Models are
-        downloaded on demand with SHA-256 verification and never bundled in the installer.
+        Local CPU-only visual similarity and natural-language AI search (ONNX Runtime + CLIP
+        ViT-B/32 INT8). Models are downloaded on demand with SHA-256 verification and never bundled
+        in the installer.
       </p>
 
       {statusError && (
@@ -116,7 +119,7 @@ export function AiSettingsSection() {
       <div className="setting-row">
         <span className="setting-label">Model</span>
         <span className="setting-value">
-          {status?.modelName ?? 'CLIP ViT-B/32 Vision (INT8 CPU)'}
+          {status?.modelName ?? 'CLIP ViT-B/32 Vision + Text (INT8 CPU)'}
         </span>
       </div>
 

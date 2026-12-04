@@ -184,6 +184,7 @@ pub fn run() {
             ai::commands::delete_ai_model,
             ai::commands::clear_ai_embedding_cache,
             ai::commands::find_similar_images,
+            ai::commands::search_images_by_text,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

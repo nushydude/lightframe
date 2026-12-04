@@ -7,6 +7,7 @@ import {
   findSimilarImages,
   getAiJobs,
   getAiStatus,
+  searchImagesByText,
   type AiJobSnapshot,
   type AiStatus,
   type SimilarityMatch,
@@ -20,19 +21,27 @@ interface ImageContextMenuState {
   imagePath: string;
 }
 
+type PendingAiRequest =
+  { kind: 'findSimilar'; targetPath: string } | { kind: 'semanticSearch'; query: string };
+
 interface SimilarityModeState {
   isActive: boolean;
+  mode: 'similar' | 'semantic';
   targetPath: string | null;
+  query: string | null;
   results: SimilarityMatch[];
   minScore: number;
 }
 
-const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
+export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
+export const DEFAULT_MIN_SEMANTIC_SCORE = 0.2;
 const MAX_SUPERSEDED_JOB_IDS = 32;
 
 const EMPTY_SIMILARITY_MODE: SimilarityModeState = {
   isActive: false,
+  mode: 'similar',
   targetPath: null,
+  query: null,
   results: [],
   minScore: DEFAULT_MIN_SIMILARITY_SCORE,
 };
@@ -43,6 +52,10 @@ function isActiveJobStatus(status: AiJobSnapshot['status']): boolean {
 
 function isTerminalJobStatus(status: AiJobSnapshot['status']): boolean {
   return status === 'completed' || status === 'cancelled' || status === 'failed';
+}
+
+function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
+  return kind === 'findSimilar' || kind === 'semanticSearch';
 }
 
 function recordSupersededJobId(existing: string[], jobId: string): string[] {
@@ -74,9 +87,9 @@ interface AiStoreState {
   statusError: string | null;
   jobs: AiJobSnapshot[];
   activeJob: AiJobSnapshot | null;
-  downloadPromptTargetPath: string | null;
-  resumeSimilarTargetAfterDownload: string | null;
-  pendingFindSimilarTarget: string | null;
+  downloadPromptRequest: PendingAiRequest | null;
+  resumeRequestAfterDownload: PendingAiRequest | null;
+  pendingSearchRequest: PendingAiRequest | null;
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
   contextMenu: ImageContextMenuState | null;
@@ -85,6 +98,7 @@ interface AiStoreState {
   hydrateJobs: () => Promise<void>;
   applyJobUpdate: (snapshot: AiJobSnapshot) => void;
   requestFindSimilar: (targetPath: string) => Promise<void>;
+  requestSemanticSearch: (query: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
   startDownloadModel: () => Promise<void>;
@@ -100,18 +114,76 @@ interface AiStoreState {
 
 async function startFindSimilarScan(
   targetPath: string,
-  onMissingModel: (path: string) => void
+  onMissingModel: (request: PendingAiRequest) => void
 ): Promise<void> {
   try {
     await findSimilarImages(targetPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel(targetPath);
+      onMissingModel({ kind: 'findSimilar', targetPath });
       return;
     }
     notifyAiToast(`Could not start similarity scan: ${message}`, 'error');
   }
+}
+
+async function startSemanticSearchScan(
+  query: string,
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    notifyAiToast('Open a folder before running AI search.', 'info');
+    return;
+  }
+
+  try {
+    await searchImagesByText(sessionId, query);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'semanticSearch', query });
+      return;
+    }
+    notifyAiToast(`Could not start AI search: ${message}`, 'error');
+  }
+}
+
+async function startPendingRequest(
+  request: PendingAiRequest,
+  onMissingModel: (missing: PendingAiRequest) => void
+): Promise<void> {
+  if (request.kind === 'findSimilar') {
+    await startFindSimilarScan(request.targetPath, onMissingModel);
+  } else {
+    await startSemanticSearchScan(request.query, onMissingModel);
+  }
+}
+
+async function queueOrStartSearchRequest(
+  request: PendingAiRequest,
+  isReady: (status: AiStatus | null) => boolean,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+): Promise<void> {
+  const status = get().status ?? (await get().refreshStatus());
+  if (!isReady(status)) {
+    set({ downloadPromptRequest: request });
+    return;
+  }
+
+  const existing = get().activeJob;
+  if (existing && isSearchJobKind(existing.kind)) {
+    set((state) => ({
+      pendingSearchRequest: request,
+      supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
+    }));
+    await get().cancelJob(existing.jobId);
+    return;
+  }
+
+  await startPendingRequest(request, (missing) => set({ downloadPromptRequest: missing }));
 }
 
 export const useAiStore = create<AiStoreState>((set, get) => ({
@@ -120,9 +192,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   statusError: null,
   jobs: [],
   activeJob: null,
-  downloadPromptTargetPath: null,
-  resumeSimilarTargetAfterDownload: null,
-  pendingFindSimilarTarget: null,
+  downloadPromptRequest: null,
+  resumeRequestAfterDownload: null,
+  pendingSearchRequest: null,
   supersededJobIds: [],
   similarityMode: EMPTY_SIMILARITY_MODE,
   contextMenu: null,
@@ -162,43 +234,46 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       return;
     }
 
-    if (snapshot.kind === 'findSimilar' && isTerminalJobStatus(snapshot.status)) {
-      handleFindSimilarTerminalUpdate(snapshot, get, set);
+    if (isSearchJobKind(snapshot.kind) && isTerminalJobStatus(snapshot.status)) {
+      handleSearchTerminalUpdate(snapshot, get, set);
     }
   },
 
   requestFindSimilar: async (targetPath) => {
     set({ contextMenu: null });
-    const status = get().status ?? (await get().refreshStatus());
-    if (!status?.ready) {
-      set({ downloadPromptTargetPath: targetPath });
+    await queueOrStartSearchRequest(
+      { kind: 'findSimilar', targetPath },
+      (status) => Boolean(status?.ready),
+      get,
+      set
+    );
+  },
+
+  requestSemanticSearch: async (rawQuery) => {
+    const query = rawQuery.trim();
+    if (!query) {
       return;
     }
 
-    const existing = get().activeJob;
-    if (existing && existing.kind === 'findSimilar') {
-      set((state) => ({
-        pendingFindSimilarTarget: targetPath,
-        supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
-      }));
-      await get().cancelJob(existing.jobId);
-      return;
-    }
-
-    await startFindSimilarScan(targetPath, (path) => set({ downloadPromptTargetPath: path }));
+    await queueOrStartSearchRequest(
+      { kind: 'semanticSearch', query },
+      (status) => Boolean(status?.semanticSearchReady),
+      get,
+      set
+    );
   },
 
   confirmDownloadAndContinue: async () => {
-    const targetPath = get().downloadPromptTargetPath;
+    const request = get().downloadPromptRequest;
     set({
-      downloadPromptTargetPath: null,
-      resumeSimilarTargetAfterDownload: targetPath,
+      downloadPromptRequest: null,
+      resumeRequestAfterDownload: request,
     });
     await get().startDownloadModel();
   },
 
   dismissDownloadPrompt: () => {
-    set({ downloadPromptTargetPath: null, resumeSimilarTargetAfterDownload: null });
+    set({ downloadPromptRequest: null, resumeRequestAfterDownload: null });
   },
 
   startDownloadModel: async () => {
@@ -206,7 +281,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       await downloadAiModel();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      set({ resumeSimilarTargetAfterDownload: null });
+      set({ resumeRequestAfterDownload: null });
       notifyAiToast(`Could not start AI download: ${message}`, 'error');
     }
   },
@@ -215,7 +290,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     try {
       const status = await deleteAiModel();
       set({ status, similarityMode: EMPTY_SIMILARITY_MODE });
-      notifyAiToast('Removed local CPU AI model and runtime.', 'info');
+      notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       notifyAiToast(`Could not remove AI model: ${message}`, 'error');
@@ -245,13 +320,13 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   cancelActiveSimilarityJob: async () => {
     const active = get().activeJob;
     set((state) => ({
-      pendingFindSimilarTarget: null,
+      pendingSearchRequest: null,
       supersededJobIds:
-        active && active.kind === 'findSimilar'
+        active && isSearchJobKind(active.kind)
           ? recordSupersededJobId(state.supersededJobIds, active.jobId)
           : state.supersededJobIds,
     }));
-    if (active && active.kind === 'findSimilar') {
+    if (active && isSearchJobKind(active.kind)) {
       await get().cancelJob(active.jobId);
     }
   },
@@ -287,20 +362,23 @@ function handleDownloadJobUpdate(
   set: (partial: Partial<AiStoreState>) => void
 ) {
   if (snapshot.status === 'completed') {
-    const resumeTarget = get().resumeSimilarTargetAfterDownload;
-    set({ resumeSimilarTargetAfterDownload: null, downloadPromptTargetPath: null });
+    const resumeRequest = get().resumeRequestAfterDownload;
+    set({ resumeRequestAfterDownload: null, downloadPromptRequest: null });
     void get()
       .refreshStatus()
       .then(() => {
-        if (resumeTarget) {
-          void get().requestFindSimilar(resumeTarget);
+        if (!resumeRequest) return;
+        if (resumeRequest.kind === 'findSimilar') {
+          void get().requestFindSimilar(resumeRequest.targetPath);
+        } else {
+          void get().requestSemanticSearch(resumeRequest.query);
         }
       });
     return;
   }
 
   if (snapshot.status === 'cancelled' || snapshot.status === 'failed') {
-    set({ resumeSimilarTargetAfterDownload: null });
+    set({ resumeRequestAfterDownload: null });
     if (snapshot.status === 'failed' && snapshot.error) {
       notifyAiToast(`AI download failed: ${snapshot.error}`, 'error');
     }
@@ -308,18 +386,18 @@ function handleDownloadJobUpdate(
   }
 }
 
-function handleFindSimilarTerminalUpdate(
+function handleSearchTerminalUpdate(
   snapshot: AiJobSnapshot,
   get: () => AiStoreState,
   set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
 ) {
-  const { supersededJobIds, pendingFindSimilarTarget } = get();
+  const { supersededJobIds, pendingSearchRequest } = get();
   const isSuperseded = supersededJobIds.includes(snapshot.jobId);
 
-  if (pendingFindSimilarTarget) {
-    set({ pendingFindSimilarTarget: null });
-    void startFindSimilarScan(pendingFindSimilarTarget, (path) =>
-      set({ downloadPromptTargetPath: path })
+  if (pendingSearchRequest) {
+    set({ pendingSearchRequest: null });
+    void startPendingRequest(pendingSearchRequest, (missing) =>
+      set({ downloadPromptRequest: missing })
     );
     return;
   }
@@ -329,12 +407,22 @@ function handleFindSimilarTerminalUpdate(
   }
 
   if (snapshot.status === 'completed' && snapshot.results) {
+    const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
+    const defaultMinScore =
+      nextMode === 'semantic' ? DEFAULT_MIN_SEMANTIC_SCORE : DEFAULT_MIN_SIMILARITY_SCORE;
+
     set((state) => ({
       similarityMode: {
         isActive: true,
-        targetPath: snapshot.targetPath ?? state.similarityMode.targetPath,
+        mode: nextMode,
+        targetPath:
+          nextMode === 'similar' ? (snapshot.targetPath ?? state.similarityMode.targetPath) : null,
+        query: nextMode === 'semantic' ? (snapshot.query ?? state.similarityMode.query) : null,
         results: snapshot.results ?? [],
-        minScore: state.similarityMode.minScore,
+        minScore:
+          state.similarityMode.isActive && state.similarityMode.mode === nextMode
+            ? state.similarityMode.minScore
+            : defaultMinScore,
       },
     }));
     useViewerStore.getState().setViewMode('grid');
@@ -343,6 +431,7 @@ function handleFindSimilarTerminalUpdate(
   }
 
   if (snapshot.status === 'failed' && snapshot.error) {
-    notifyAiToast(`Find similar images failed: ${snapshot.error}`, 'error');
+    const label = snapshot.kind === 'semanticSearch' ? 'AI search' : 'Find similar images';
+    notifyAiToast(`${label} failed: ${snapshot.error}`, 'error');
   }
 }

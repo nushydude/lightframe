@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useAiStore } from '../aiStore';
+import { DEFAULT_MIN_SEMANTIC_SCORE, DEFAULT_MIN_SIMILARITY_SCORE, useAiStore } from '../aiStore';
 import { useViewerStore } from '../viewerStore';
 import * as tauriCommands from '../../services/tauriCommands';
 
@@ -14,18 +14,22 @@ vi.mock('../../services/tauriCommands', async () => {
     deleteAiModel: vi.fn(),
     clearAiEmbeddingCache: vi.fn(),
     findSimilarImages: vi.fn(),
+    searchImagesByText: vi.fn(),
   };
 });
 
 const MOCK_NOT_READY_STATUS: tauriCommands.AiStatus = {
   ready: false,
+  semanticSearchReady: false,
   modelInstalled: false,
+  textModelInstalled: false,
+  tokenizerInstalled: false,
   runtimeInstalled: false,
   modelId: 'clip-vit-base-patch32-int8',
-  modelName: 'CLIP ViT-B/32 Vision (INT8 CPU)',
+  modelName: 'CLIP ViT-B/32 Vision + Text (INT8 CPU)',
   modelSizeBytes: 0,
   runtimeSizeBytes: 0,
-  expectedDownloadBytes: 117_000_000,
+  expectedDownloadBytes: 184_000_000,
   embeddingCacheSizeBytes: 0,
   embeddingCacheEntries: 0,
   totalDiskUsageBytes: 0,
@@ -36,11 +40,14 @@ const MOCK_NOT_READY_STATUS: tauriCommands.AiStatus = {
 const MOCK_READY_STATUS: tauriCommands.AiStatus = {
   ...MOCK_NOT_READY_STATUS,
   ready: true,
+  semanticSearchReady: true,
   modelInstalled: true,
+  textModelInstalled: true,
+  tokenizerInstalled: true,
   runtimeInstalled: true,
-  modelSizeBytes: 89_000_000,
-  runtimeSizeBytes: 28_000_000,
-  totalDiskUsageBytes: 117_000_000,
+  modelSizeBytes: 155_800_000,
+  runtimeSizeBytes: 28_500_000,
+  totalDiskUsageBytes: 184_300_000,
 };
 
 describe('aiStore', () => {
@@ -52,17 +59,24 @@ describe('aiStore', () => {
       statusError: null,
       jobs: [],
       activeJob: null,
-      downloadPromptTargetPath: null,
-      resumeSimilarTargetAfterDownload: null,
-      pendingFindSimilarTarget: null,
+      downloadPromptRequest: null,
+      resumeRequestAfterDownload: null,
+      pendingSearchRequest: null,
       supersededJobIds: [],
-      similarityMode: { isActive: false, targetPath: null, results: [], minScore: 0.5 },
+      similarityMode: {
+        isActive: false,
+        mode: 'similar',
+        targetPath: null,
+        query: null,
+        results: [],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
       contextMenu: null,
     });
-    useViewerStore.setState({ viewMode: 'viewer' });
+    useViewerStore.setState({ viewMode: 'viewer', sessionId: 'session-1' });
   });
 
-  it('prompts for on-demand download when model is not installed, then resumes scan on completion', async () => {
+  it('prompts for on-demand download when model is not installed, then resumes findSimilar on completion', async () => {
     vi.mocked(tauriCommands.getAiStatus)
       .mockResolvedValueOnce(MOCK_NOT_READY_STATUS)
       .mockResolvedValueOnce(MOCK_READY_STATUS);
@@ -70,13 +84,19 @@ describe('aiStore', () => {
     vi.mocked(tauriCommands.findSimilarImages).mockResolvedValue({ jobId: 'sim-1' });
 
     await useAiStore.getState().requestFindSimilar('C:\\Photos\\a.jpg');
-    expect(useAiStore.getState().downloadPromptTargetPath).toBe('C:\\Photos\\a.jpg');
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({
+      kind: 'findSimilar',
+      targetPath: 'C:\\Photos\\a.jpg',
+    });
     expect(tauriCommands.findSimilarImages).not.toHaveBeenCalled();
 
     await useAiStore.getState().confirmDownloadAndContinue();
     expect(tauriCommands.downloadAiModel).toHaveBeenCalledTimes(1);
-    expect(useAiStore.getState().downloadPromptTargetPath).toBeNull();
-    expect(useAiStore.getState().resumeSimilarTargetAfterDownload).toBe('C:\\Photos\\a.jpg');
+    expect(useAiStore.getState().downloadPromptRequest).toBeNull();
+    expect(useAiStore.getState().resumeRequestAfterDownload).toEqual({
+      kind: 'findSimilar',
+      targetPath: 'C:\\Photos\\a.jpg',
+    });
 
     useAiStore.getState().applyJobUpdate({
       jobId: 'dl-1',
@@ -92,19 +112,41 @@ describe('aiStore', () => {
     });
   });
 
-  it('activates similarity mode and switches to grid view on findSimilar completion', () => {
-    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+  it('prompts for download when semantic search models are missing, then resumes semanticSearch on completion', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce({
+        ...MOCK_READY_STATUS,
+        semanticSearchReady: false,
+        textModelInstalled: false,
+      })
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-sem-1' });
+    vi.mocked(tauriCommands.searchImagesByText).mockResolvedValue({ jobId: 'sem-1' });
 
-    useAiStore.getState().applyJobUpdate({
-      jobId: 'sim-2',
-      kind: 'findSimilar',
-      status: 'running',
-      phase: 'Scanning folder',
-      completed: 2,
-      total: 5,
-      targetPath: 'C:\\Photos\\a.jpg',
+    await useAiStore.getState().requestSemanticSearch('  dog on beach  ');
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({
+      kind: 'semanticSearch',
+      query: 'dog on beach',
     });
-    expect(useAiStore.getState().activeJob?.jobId).toBe('sim-2');
+    expect(tauriCommands.searchImagesByText).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-sem-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.searchImagesByText).toHaveBeenCalledWith('session-1', 'dog on beach');
+    });
+  });
+
+  it('activates similarity mode with 0.50 default for findSimilar and 0.20 default for semanticSearch', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
 
     useAiStore.getState().applyJobUpdate({
       jobId: 'sim-2',
@@ -120,104 +162,112 @@ describe('aiStore', () => {
       ],
     });
 
-    const state = useAiStore.getState();
-    expect(state.activeJob).toBeNull();
+    let state = useAiStore.getState();
     expect(state.similarityMode.isActive).toBe(true);
-    expect(state.similarityMode.results).toHaveLength(2);
+    expect(state.similarityMode.mode).toBe('similar');
+    expect(state.similarityMode.minScore).toBe(DEFAULT_MIN_SIMILARITY_SCORE);
     expect(useViewerStore.getState().viewMode).toBe('grid');
-  });
-
-  it('cancels active similarity job on folder switch and clamps minScore', async () => {
-    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
-    useAiStore.setState({
-      activeJob: {
-        jobId: 'sim-cancel-1',
-        kind: 'findSimilar',
-        status: 'running',
-        phase: 'Scanning',
-        completed: 1,
-        total: 10,
-      },
-    });
-
-    await useAiStore.getState().cancelActiveSimilarityJob();
-    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sim-cancel-1');
-
-    useAiStore.getState().setSimilarityMinScore(1.5);
-    expect(useAiStore.getState().similarityMode.minScore).toBe(1);
-    useAiStore.getState().setSimilarityMinScore(-0.2);
-    expect(useAiStore.getState().similarityMode.minScore).toBe(0);
-  });
-
-  it('queues replacement findSimilar target until the superseded job reaches a terminal state', async () => {
-    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
-    vi.mocked(tauriCommands.findSimilarImages).mockResolvedValue({ jobId: 'sim-next' });
-
-    useAiStore.setState({
-      status: MOCK_READY_STATUS,
-      activeJob: {
-        jobId: 'sim-old',
-        kind: 'findSimilar',
-        status: 'running',
-        phase: 'Scanning folder',
-        completed: 1,
-        total: 10,
-        targetPath: 'C:\\Photos\\old.jpg',
-      },
-    });
-
-    await useAiStore.getState().requestFindSimilar('C:\\Photos\\new.jpg');
-    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sim-old');
-    expect(tauriCommands.findSimilarImages).not.toHaveBeenCalled();
-    expect(useAiStore.getState().pendingFindSimilarTarget).toBe('C:\\Photos\\new.jpg');
 
     useAiStore.getState().applyJobUpdate({
-      jobId: 'sim-old',
-      kind: 'findSimilar',
-      status: 'cancelled',
-      phase: 'Cancelled',
-      completed: 1,
-      total: 10,
-      targetPath: 'C:\\Photos\\old.jpg',
-    });
-
-    await vi.waitFor(() => {
-      expect(tauriCommands.findSimilarImages).toHaveBeenCalledWith('C:\\Photos\\new.jpg');
-    });
-    expect(useAiStore.getState().pendingFindSimilarTarget).toBeNull();
-  });
-
-  it('ignores late completed updates for a cancelled or superseded similarity job', async () => {
-    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
-
-    useAiStore.setState({
-      status: MOCK_READY_STATUS,
-      activeJob: {
-        jobId: 'sim-stale',
-        kind: 'findSimilar',
-        status: 'running',
-        phase: 'Scanning folder',
-        completed: 4,
-        total: 5,
-        targetPath: 'C:\\Photos\\stale.jpg',
-      },
-    });
-
-    await useAiStore.getState().cancelActiveSimilarityJob();
-    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sim-stale');
-
-    useAiStore.getState().applyJobUpdate({
-      jobId: 'sim-stale',
-      kind: 'findSimilar',
+      jobId: 'sem-2',
+      kind: 'semanticSearch',
       status: 'completed',
       phase: 'Complete',
       completed: 5,
       total: 5,
-      targetPath: 'C:\\Photos\\stale.jpg',
-      results: [{ path: 'C:\\Photos\\stale.jpg', score: 1.0 }],
+      query: 'red car at night',
+      results: [
+        { path: 'C:\\Photos\\car.jpg', score: 0.31 },
+        { path: 'C:\\Photos\\tree.jpg', score: 0.14 },
+      ],
+    });
+
+    state = useAiStore.getState();
+    expect(state.similarityMode.isActive).toBe(true);
+    expect(state.similarityMode.mode).toBe('semantic');
+    expect(state.similarityMode.query).toBe('red car at night');
+    expect(state.similarityMode.targetPath).toBeNull();
+    expect(state.similarityMode.minScore).toBe(DEFAULT_MIN_SEMANTIC_SCORE);
+  });
+
+  it('cancels active semanticSearch job on folder switch and ignores stale completions', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'sem-stale',
+        kind: 'semanticSearch',
+        status: 'running',
+        phase: 'Searching folder',
+        completed: 2,
+        total: 10,
+        query: 'portrait indoors',
+      },
+    });
+
+    await useAiStore.getState().cancelActiveSimilarityJob();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sem-stale');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sem-stale',
+      kind: 'semanticSearch',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 10,
+      total: 10,
+      query: 'portrait indoors',
+      results: [{ path: 'C:\\Photos\\p.jpg', score: 0.29 }],
     });
 
     expect(useAiStore.getState().similarityMode.isActive).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('queues replacement semanticSearch until superseded job finishes', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    vi.mocked(tauriCommands.searchImagesByText).mockResolvedValue({ jobId: 'sem-next' });
+
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'sem-old',
+        kind: 'semanticSearch',
+        status: 'running',
+        phase: 'Searching folder',
+        completed: 1,
+        total: 10,
+        query: 'sunset',
+      },
+    });
+
+    await useAiStore.getState().requestSemanticSearch('mountain lake');
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('sem-old');
+    expect(tauriCommands.searchImagesByText).not.toHaveBeenCalled();
+    expect(useAiStore.getState().pendingSearchRequest).toEqual({
+      kind: 'semanticSearch',
+      query: 'mountain lake',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sem-old',
+      kind: 'semanticSearch',
+      status: 'cancelled',
+      phase: 'Cancelled',
+      completed: 1,
+      total: 10,
+      query: 'sunset',
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.searchImagesByText).toHaveBeenCalledWith('session-1', 'mountain lake');
+    });
+    expect(useAiStore.getState().pendingSearchRequest).toBeNull();
+  });
+
+  it('clamps minScore to [0, 1]', () => {
+    useAiStore.getState().setSimilarityMinScore(1.5);
+    expect(useAiStore.getState().similarityMode.minScore).toBe(1);
+    useAiStore.getState().setSimilarityMinScore(-0.2);
+    expect(useAiStore.getState().similarityMode.minScore).toBe(0);
   });
 });

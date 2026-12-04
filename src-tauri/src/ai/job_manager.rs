@@ -236,6 +236,7 @@ impl AiJobManager {
         initial_phase: impl Into<String>,
         total: usize,
         target_path: Option<String>,
+        query: Option<String>,
         app: Option<AppHandle>,
     ) -> Result<AiJobHandle, String> {
         let job_id = uuid::Uuid::new_v4().to_string();
@@ -252,6 +253,7 @@ impl AiJobManager {
             message: None,
             error: None,
             target_path,
+            query,
             results: None,
         };
 
@@ -381,19 +383,19 @@ mod tests {
     fn enforces_single_active_job_concurrency() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None)
+            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None, None)
             .expect("first job should start");
 
         assert!(manager.has_active_job());
         let second =
-            manager.try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None);
+            manager.try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None, None);
         assert!(second.is_err());
 
         handle.finish_completed("Done", 10, 10, None, None);
         assert!(!manager.has_active_job());
 
         let next = manager
-            .try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None)
+            .try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None, None)
             .expect("second job should start after first completes");
         next.finish_cancelled(None);
         assert!(!manager.has_active_job());
@@ -403,7 +405,7 @@ mod tests {
     fn cancel_triggers_flag_and_terminate_hook() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::FindSimilar, "Embedding", 5, None, None)
+            .try_start_job(AiJobKind::FindSimilar, "Embedding", 5, None, None, None)
             .expect("job should start");
         let job_id = handle.job_id().to_string();
 
@@ -429,7 +431,7 @@ mod tests {
         let manager = AiJobManager::default();
         {
             let _handle = manager
-                .try_start_job(AiJobKind::FindSimilar, "Running", 3, None, None)
+                .try_start_job(AiJobKind::FindSimilar, "Running", 3, None, None, None)
                 .expect("job should start");
             assert!(manager.has_active_job());
         }
