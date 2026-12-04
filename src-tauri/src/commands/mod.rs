@@ -193,65 +193,243 @@ fn parse_uncompressed_itxt(payload: &[u8]) -> Option<(&str, String)> {
     Some((key, text))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonContainer {
+    Object,
+    Array,
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+        index += 1;
+    }
+    index
+}
+
+fn next_utf8_char_len(input: &str, index: usize) -> usize {
+    input.get(index..).and_then(|rest| rest.chars().next()).map_or(0, char::len_utf8)
+}
+
+fn is_next_token_object_key(input: &str, start: usize) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return false;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let escaped_len = next_utf8_char_len(input, i + 1);
+                if escaped_len == 0 {
+                    return false;
+                }
+                i += 1 + escaped_len;
+            }
+            b'"' => {
+                let after_ws = skip_json_whitespace(bytes, i + 1);
+                return bytes.get(after_ws) == Some(&b':');
+            }
+            b'\n' | b'\r' => return false,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn matches_json_keyword(bytes: &[u8], start: usize, keyword: &[u8]) -> bool {
+    if !bytes.get(start..).is_some_and(|rest| rest.starts_with(keyword)) {
+        return false;
+    }
+    matches!(
+        bytes.get(start + keyword.len()),
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+    )
+}
+
+fn is_next_token_json_value(bytes: &[u8], start: usize) -> bool {
+    match bytes.get(start) {
+        Some(b'"' | b'{' | b'[' | b'0'..=b'9') => true,
+        Some(b'-') => bytes.get(start + 1).is_some_and(u8::is_ascii_digit),
+        Some(b't') => matches_json_keyword(bytes, start, b"true"),
+        Some(b'f') => matches_json_keyword(bytes, start, b"false"),
+        Some(b'n') => matches_json_keyword(bytes, start, b"null"),
+        _ => false,
+    }
+}
+
+fn is_closing_string_quote(
+    input: &str,
+    quote_index: usize,
+    in_key: bool,
+    stack: &[JsonContainer],
+) -> bool {
+    let bytes = input.as_bytes();
+    let next = skip_json_whitespace(bytes, quote_index + 1);
+    if in_key {
+        return bytes.get(next) == Some(&b':');
+    }
+
+    match bytes.get(next) {
+        None => stack.is_empty(),
+        Some(b'}') => stack.last() == Some(&JsonContainer::Object),
+        Some(b']') => stack.last() == Some(&JsonContainer::Array),
+        Some(b',') => {
+            let after_comma = skip_json_whitespace(bytes, next + 1);
+            match stack.last() {
+                Some(JsonContainer::Object) => is_next_token_object_key(input, after_comma),
+                Some(JsonContainer::Array) => is_next_token_json_value(bytes, after_comma),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Escapes unescaped double quotes inside JSON string values using structural context.
+fn repair_unescaped_json_quotes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut stack: Vec<JsonContainer> = Vec::new();
+    let mut in_string = false;
+    let mut in_key = false;
+    let mut expecting_key = false;
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_string {
+            match bytes[i] {
+                b'\\' => {
+                    let escaped_len = next_utf8_char_len(input, i + 1);
+                    i += 1 + escaped_len;
+                }
+                b'"' => {
+                    if is_closing_string_quote(input, i, in_key, &stack) {
+                        in_string = false;
+                        in_key = false;
+                        expecting_key = false;
+                    } else {
+                        out.push_str(&input[chunk_start..i]);
+                        out.push_str("\\\"");
+                        chunk_start = i + 1;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            match bytes[i] {
+                b'"' => {
+                    in_string = true;
+                    in_key = expecting_key;
+                    i += 1;
+                }
+                b'{' => {
+                    stack.push(JsonContainer::Object);
+                    expecting_key = true;
+                    i += 1;
+                }
+                b'[' => {
+                    stack.push(JsonContainer::Array);
+                    expecting_key = false;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    stack.pop();
+                    expecting_key = false;
+                    i += 1;
+                }
+                b':' => {
+                    expecting_key = false;
+                    i += 1;
+                }
+                b',' => {
+                    expecting_key = stack.last() == Some(&JsonContainer::Object);
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    out.push_str(&input[chunk_start..]);
+    out
+}
+
+fn extract_comfy_jpeg_metadata_from_value(
+    value: serde_json::Value,
+    raw_valid_json: &str,
+) -> EmbeddedComfyMetadata {
+    let serde_json::Value::Object(map) = value else {
+        return no_comfy_metadata();
+    };
+
+    if let Some(prompt_value) = map.get("prompt") {
+        let prompt_json = match prompt_value {
+            serde_json::Value::Object(_) => serde_json::to_string(prompt_value).ok(),
+            serde_json::Value::String(text) if text.trim_start().starts_with('{') => {
+                Some(text.clone())
+            }
+            _ => None,
+        };
+        let workflow_json = map.get("workflow").and_then(|workflow_value| match workflow_value {
+            serde_json::Value::Object(_) => serde_json::to_string(workflow_value).ok(),
+            serde_json::Value::String(text) => Some(text.clone()),
+            _ => None,
+        });
+        if prompt_json.is_some() {
+            return EmbeddedComfyMetadata {
+                prompt_json,
+                workflow_json,
+                source: COMFY_JPEG_SOURCE.to_string(),
+            };
+        }
+    }
+
+    let is_raw_prompt_graph = map.values().any(|value| {
+        value.as_object().is_some_and(|node| {
+            node.get("class_type").and_then(|v| v.as_str()).is_some()
+                && node.get("inputs").is_some_and(|v| v.is_object())
+        })
+    });
+    if is_raw_prompt_graph {
+        return EmbeddedComfyMetadata {
+            prompt_json: Some(raw_valid_json.to_string()),
+            workflow_json: None,
+            source: COMFY_JPEG_SOURCE.to_string(),
+        };
+    }
+
+    no_comfy_metadata()
+}
+
 fn parse_comfy_jpeg_user_comment(raw: &str) -> EmbeddedComfyMetadata {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') || trimmed.len() > MAX_COMFY_TEXT_CHUNK_BYTES as usize {
         return no_comfy_metadata();
     }
 
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(serde_json::Value::Object(map)) => {
-            if let Some(prompt_value) = map.get("prompt") {
-                let prompt_json = match prompt_value {
-                    serde_json::Value::Object(_) => serde_json::to_string(prompt_value).ok(),
-                    serde_json::Value::String(text) if text.trim_start().starts_with('{') => {
-                        Some(text.clone())
-                    }
-                    _ => None,
-                };
-                let workflow_json =
-                    map.get("workflow").and_then(|workflow_value| match workflow_value {
-                        serde_json::Value::Object(_) => serde_json::to_string(workflow_value).ok(),
-                        serde_json::Value::String(text) => Some(text.clone()),
-                        _ => None,
-                    });
-                if prompt_json.is_some() {
-                    return EmbeddedComfyMetadata {
-                        prompt_json,
-                        workflow_json,
-                        source: COMFY_JPEG_SOURCE.to_string(),
-                    };
-                }
-            }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return extract_comfy_jpeg_metadata_from_value(value, trimmed);
+    }
 
-            let is_raw_prompt_graph = map.values().any(|value| {
-                value.as_object().is_some_and(|node| {
-                    node.get("class_type").and_then(|v| v.as_str()).is_some()
-                        && node.get("inputs").is_some_and(|v| v.is_object())
-                })
-            });
-            if is_raw_prompt_graph {
-                return EmbeddedComfyMetadata {
-                    prompt_json: Some(trimmed.to_string()),
-                    workflow_json: None,
-                    source: COMFY_JPEG_SOURCE.to_string(),
-                };
-            }
+    let repaired = repair_unescaped_json_quotes(trimmed);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&repaired) {
+        return extract_comfy_jpeg_metadata_from_value(value, &repaired);
+    }
 
-            no_comfy_metadata()
+    if trimmed.contains("\"prompt\"") || trimmed.contains("\"class_type\"") {
+        EmbeddedComfyMetadata {
+            prompt_json: Some(trimmed.to_string()),
+            workflow_json: None,
+            source: COMFY_JPEG_SOURCE.to_string(),
         }
-        Ok(_) => no_comfy_metadata(),
-        Err(_) => {
-            if trimmed.contains("\"prompt\"") || trimmed.contains("\"class_type\"") {
-                EmbeddedComfyMetadata {
-                    prompt_json: Some(trimmed.to_string()),
-                    workflow_json: None,
-                    source: COMFY_JPEG_SOURCE.to_string(),
-                }
-            } else {
-                no_comfy_metadata()
-            }
-        }
+    } else {
+        no_comfy_metadata()
     }
 }
 
@@ -3123,6 +3301,77 @@ mod tests {
             get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
         assert_eq!(metadata.prompt_json.as_deref(), Some(malformed));
         assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_repairs_comfy_jpeg_exif_wrapped_prompt_with_unescaped_quotes() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("wrapped-unescaped.jpg");
+        let expected_text = r#"A station sign reads "Way Out to Collins Street" above a billboard showing "SEV...," followed by commuters passing "CHICAGO," with smaller "INTERNATIONAL" lettering."#;
+        let raw_json = format!(
+            r#"{{"prompt":{{"4":{{"class_type":"CLIPTextEncode","inputs":{{"text":"{expected_text}"}}}},"7":{{"class_type":"KSampler","inputs":{{"seed":42,"steps":20}}}}}}}}"#
+        );
+        let mut comment = b"ASCII\0\0\0".to_vec();
+        comment.extend_from_slice(raw_json.as_bytes());
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        let parsed_prompt: serde_json::Value =
+            serde_json::from_str(metadata.prompt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_prompt["4"]["class_type"], "CLIPTextEncode");
+        assert_eq!(parsed_prompt["4"]["inputs"]["text"], expected_text);
+        assert_eq!(parsed_prompt["7"]["inputs"]["seed"], 42);
+        assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_repairs_comfy_jpeg_exif_raw_prompt_graph_with_unescaped_quotes() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("raw-graph-unescaped.jpg");
+        let expected_text = r#"A neon sign reading "OPEN", beside a poster "NIGHT" in the window"#;
+        let raw_json = format!(
+            r#"{{"4":{{"class_type":"CLIPTextEncode","inputs":{{"text":"{expected_text}"}}}},"7":{{"class_type":"KSampler","inputs":{{"seed":7}}}}}}"#
+        );
+        let mut comment = b"ASCII\0\0\0".to_vec();
+        comment.extend_from_slice(raw_json.as_bytes());
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        let prompt_json = metadata.prompt_json.as_deref().unwrap();
+        assert_ne!(prompt_json, raw_json);
+        let parsed_prompt: serde_json::Value = serde_json::from_str(prompt_json).unwrap();
+        assert_eq!(parsed_prompt["4"]["inputs"]["text"], expected_text);
+        assert_eq!(parsed_prompt["7"]["inputs"]["seed"], 7);
+        assert_eq!(metadata.workflow_json, None);
+        assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
+    }
+
+    #[test]
+    fn test_repairs_comfy_jpeg_unescaped_quotes_with_multibyte_utf8() {
+        let dir = tempdir().unwrap();
+        let image_path = dir.path().join("utf8-unescaped.jpeg");
+        let expected_text = r#"café "Special" — photo of "東京""#;
+        let raw_json = format!(
+            r#"{{"prompt":{{"4":{{"class_type":"CLIPTextEncode","inputs":{{"text":"{expected_text}"}}}}}}}}"#
+        );
+        let mut comment = b"UNICODE\0".to_vec();
+        for unit in raw_json.encode_utf16() {
+            comment.extend_from_slice(&unit.to_le_bytes());
+        }
+        let tiff = crate::image_metadata::tests::build_tiff_with_user_comment(&comment, false);
+        crate::image_metadata::tests::write_jpeg_with_exif(&image_path, &tiff);
+
+        let metadata =
+            get_embedded_comfy_metadata_blocking(image_path.to_string_lossy().to_string());
+        let parsed_prompt: serde_json::Value =
+            serde_json::from_str(metadata.prompt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_prompt["4"]["inputs"]["text"], expected_text);
         assert_eq!(metadata.source, COMFY_JPEG_SOURCE);
     }
 
