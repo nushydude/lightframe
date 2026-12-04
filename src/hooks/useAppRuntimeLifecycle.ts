@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useImageNavigation } from './useImageNavigation';
 import { useSlideshow } from './useSlideshow';
 import { useAppKeyboardShortcuts } from './useAppKeyboardShortcuts';
+import { useMouseHistoryNavigation } from './useMouseHistoryNavigation';
 import { useProjectorState } from './useProjectorState';
 import { useProjectorSyncLifecycle } from './useProjectorSyncLifecycle';
 import { useAppLifecycleEffects } from './useAppLifecycleEffects';
@@ -161,9 +162,16 @@ export function useAppRuntimeLifecycle({
     openCommandPalette: () => setShowCommandPalette(true),
     togglePerformanceTelemetry: actions.handleTogglePerformanceTelemetry,
     handleExitGridView: actions.handleExitGridView,
+    navigateHistoryBack: () => actions.handleNavigateViewHistory('back'),
+    navigateHistoryForward: () => actions.handleNavigateViewHistory('forward'),
     toggleFavorite,
     setRating,
   });
+
+  useMouseHistoryNavigation(
+    isMainWindowRef.current && !isSecondary,
+    actions.handleNavigateViewHistory
+  );
   return {
     ...actions,
     handleMouseMove,

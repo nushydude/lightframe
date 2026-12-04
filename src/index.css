@@ -4561,3 +4561,177 @@ body,
   color: var(--text-secondary);
   white-space: nowrap;
 }
+
+/* ===== Contact Sheet Quick Preview & Context Menu ===== */
+.contact-sheet-context-menu {
+  z-index: calc(var(--z-overlay) + 20);
+}
+
+.contact-sheet-quick-preview {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-overlay) + 10);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-overlay);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  animation: fadeIn var(--transition-fast);
+}
+
+.contact-sheet-quick-preview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--bg-control);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+
+.contact-sheet-quick-preview-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.contact-sheet-quick-preview-filename {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 42vw;
+}
+
+.contact-sheet-quick-preview-position {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.contact-sheet-quick-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.contact-sheet-quick-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.contact-sheet-quick-preview-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text-accent);
+}
+
+.contact-sheet-quick-preview-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.contact-sheet-quick-preview-btn--primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #fff;
+}
+
+.contact-sheet-quick-preview-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.contact-sheet-quick-preview-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 20px 64px;
+}
+
+.contact-sheet-quick-preview-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  cursor: zoom-in;
+  transform-origin: center center;
+  will-change: transform;
+  touch-action: none;
+}
+
+.contact-sheet-quick-preview-image.is-zoomed {
+  cursor: grab;
+}
+
+.contact-sheet-quick-preview-image.is-dragging {
+  cursor: grabbing;
+}
+
+.contact-sheet-quick-preview-placeholder {
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 18px 24px;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+}
+
+.contact-sheet-quick-preview-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: var(--nav-arrow-width);
+  height: var(--nav-arrow-width);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-control);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.contact-sheet-quick-preview-nav:hover {
+  background: var(--bg-control-hover);
+  border-color: var(--border-hover);
+}
+
+.contact-sheet-quick-preview-nav--prev {
+  left: var(--nav-arrow-edge-offset);
+}
+
+.contact-sheet-quick-preview-nav--next {
+  right: var(--nav-arrow-edge-offset);
+}

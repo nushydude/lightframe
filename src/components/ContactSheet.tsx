@@ -53,6 +53,7 @@ import {
 import {
   chooseQuickDestinationFolder,
   copyCurrentImage,
+  copyCurrentImageFileName,
   copyCurrentImagePath,
   deleteImages,
   deleteCurrentImage,
@@ -64,6 +65,8 @@ import {
 import { getCurationFilterCountLabel } from '../services/curationFilter';
 import type { QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
+import { ContactSheetContextMenu } from './ContactSheetContextMenu';
+import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
 import { ToolbarIcon } from './ToolbarIcon';
 import { isInteractiveTargetOutsideGrid } from '../services/keyboardTarget';
 import { toggleMarkFromUi } from '../services/directCurationActions';
@@ -120,10 +123,12 @@ export function ContactSheet({
   const pendingCropPreview = useViewerStore((state) => state.pendingCropPreview);
   const curationFilter = useViewerStore((state) => state.curationFilter);
   const markedPaths = useViewerStore((state) => state.markedPaths);
+  const gridPreviewPath = useViewerStore((state) => state.gridPreviewPath);
   const gridThumbnailSize = useViewerStore((state) => state.gridThumbnailSize);
   const setCurrentIndex = useViewerStore((state) => state.setCurrentIndex);
   const setFullscreen = useViewerStore((state) => state.setFullscreen);
   const setViewMode = useViewerStore((state) => state.setViewMode);
+  const setGridPreviewPath = useViewerStore((state) => state.setGridPreviewPath);
   const setCurationFilter = useViewerStore((state) => state.setCurationFilter);
   const setGridThumbnailSize = useViewerStore((state) => state.setGridThumbnailSize);
   const setShowSettings = useViewerStore((state) => state.setShowSettings);
@@ -155,6 +160,12 @@ export function ContactSheet({
   const [markedTransferMenuMode, setMarkedTransferMenuMode] = useState<'copy' | 'move' | null>(
     null
   );
+  const [quickPreviewOpenedAt, setQuickPreviewOpenedAt] = useState<number | null>(null);
+  const [tileContextMenu, setTileContextMenu] = useState<{
+    x: number;
+    y: number;
+    result: ContactSheetSearchResult;
+  } | null>(null);
   const { isProjectorOpen, refreshProjectorState } = useProjectorState();
 
   const thumbnailOwnerRef = useRef(Symbol('contact-sheet'));
@@ -878,6 +889,9 @@ export function ContactSheet({
   }, [normalizedQuery]);
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    if (tileContextMenu) {
+      setTileContextMenu(null);
+    }
     const nextScrollTop = event.currentTarget.scrollTop;
     pendingScrollTopRef.current = nextScrollTop;
     if (scrollRafRef.current !== null) return;
@@ -924,6 +938,19 @@ export function ContactSheet({
     [setCurrentIndex, setViewMode]
   );
 
+  const handleOpenInViewer = useCallback(
+    (result: ContactSheetSearchResult) => {
+      setQuickPreviewOpenedAt(null);
+      setCurrentIndex(result.sourceIndex);
+      if (isProjectorOpen) {
+        void onExitGridView();
+        return;
+      }
+      setViewMode('viewer');
+    },
+    [isProjectorOpen, onExitGridView, setCurrentIndex, setViewMode]
+  );
+
   const handleSelectForProjector = (result: ContactSheetSearchResult) => {
     setCurrentIndex(result.sourceIndex);
   };
@@ -933,12 +960,15 @@ export function ContactSheet({
     resultIndex: number,
     result: ContactSheetSearchResult
   ) => {
+    if (tileContextMenu) {
+      setTileContextMenu(null);
+    }
+
     if (event.shiftKey) {
       if (lastSelectedIndex === null) {
         setSelectedPaths([result.image.path]);
         setLastSelectedIndex(resultIndex);
-        if (isProjectorOpen) handleSelectForProjector(result);
-        else handleSelect(result);
+        setCurrentIndex(result.sourceIndex);
         return;
       }
       setSelectedPaths((current) =>
@@ -963,14 +993,39 @@ export function ContactSheet({
       return;
     }
 
-    setSelectedPaths([result.image.path]);
-    setLastSelectedIndex(resultIndex);
     if (isProjectorOpen) {
       handleSelectForProjector(result);
       return;
     }
 
-    handleSelect(result);
+    setCurrentIndex(result.sourceIndex);
+    setQuickPreviewOpenedAt(Date.now());
+    setGridPreviewPath(result.image.path);
+  };
+
+  const handleGridItemDoubleClick = (
+    event: MouseEvent<HTMLButtonElement>,
+    result: ContactSheetSearchResult
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    handleOpenInViewer(result);
+  };
+
+  const handleGridItemContextMenu = (
+    event: MouseEvent<HTMLButtonElement>,
+    result: ContactSheetSearchResult
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    contactSheetRootRef.current
+      ?.querySelectorAll('details[open]')
+      .forEach((menu) => ((menu as HTMLDetailsElement).open = false));
+    setTileContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      result,
+    });
   };
 
   const removeMovedImages = (paths: string[]) => {
@@ -1109,42 +1164,42 @@ export function ContactSheet({
 
   const renderMarkedTransferSubmenu = (mode: 'copy' | 'move') => {
     const isExpanded = markedTransferMenuMode === mode;
+    const isCopy = mode === 'copy';
+    const summaryLabel = isCopy ? 'Copy to Folder...' : 'Move to Folder...';
+    const summaryAriaLabel = `${isCopy ? 'Copy' : 'Move'} marked images to a destination`;
+    const toggleSubmenu = (event: MouseEvent<HTMLElement>) => {
+      event.preventDefault();
+      setMarkedTransferMenuMode((current) => (current === mode ? null : mode));
+    };
+
     return (
       <details className="top-bar-submenu marked-actions-transfer-submenu" open={isExpanded}>
         <summary
           className="top-bar-menu-item marked-actions-menu-item"
           aria-expanded={isExpanded}
-          aria-label={
-            mode === 'copy'
-              ? 'Copy marked images to a destination'
-              : 'Move marked images to a destination'
-          }
-          onClick={(event) => {
-            event.preventDefault();
-            setMarkedTransferMenuMode((currentMode) => (currentMode === mode ? null : mode));
-          }}
+          aria-label={summaryAriaLabel}
+          onClick={toggleSubmenu}
         >
-          <span>{mode === 'copy' ? 'Copy to Folder...' : 'Move to Folder...'}</span>
+          <span>{summaryLabel}</span>
           <span className="marked-actions-disclosure" aria-hidden="true">
             ▾
           </span>
         </summary>
         <div className="top-bar-submenu-panel">
-          {quickDestinations.length === 0 ? (
+          {quickDestinations.map((destination) => (
+            <button
+              key={`${mode}:${destination.id}`}
+              className="top-bar-menu-item"
+              onClick={() => void handleMarkedTransfer(destination, mode)}
+              type="button"
+            >
+              {destination.label}
+            </button>
+          ))}
+          {quickDestinations.length === 0 && (
             <span className="top-bar-menu-empty">
               No destinations configured yet. Use Choose Folder or add saved folders in Settings.
             </span>
-          ) : (
-            quickDestinations.map((destination) => (
-              <button
-                key={`${mode}:${destination.id}`}
-                className="top-bar-menu-item"
-                onClick={() => void handleMarkedTransfer(destination, mode)}
-                type="button"
-              >
-                {destination.label}
-              </button>
-            ))
           )}
           <button
             className="top-bar-menu-item"
@@ -1325,6 +1380,70 @@ export function ContactSheet({
     return () => document.removeEventListener('pointerdown', handlePointerDown);
   }, []);
 
+  const quickPreviewResolution = useMemo(() => {
+    if (!gridPreviewPath) {
+      return null;
+    }
+    const normalizedPreviewPath = normalizeContactSheetPath(gridPreviewPath);
+    const searchIndex = resultIndexByPath.get(normalizedPreviewPath);
+    if (searchIndex !== undefined && searchResults[searchIndex]) {
+      return {
+        result: searchResults[searchIndex],
+        resultIndex: searchIndex,
+        totalResults: searchResults.length,
+      };
+    }
+    const imageIndex = images.findIndex(
+      (image) => normalizeContactSheetPath(image.path) === normalizedPreviewPath
+    );
+    if (imageIndex >= 0 && images[imageIndex]) {
+      return {
+        result: { image: images[imageIndex], sourceIndex: imageIndex },
+        resultIndex: imageIndex,
+        totalResults: images.length,
+      };
+    }
+    return null;
+  }, [gridPreviewPath, images, resultIndexByPath, searchResults]);
+
+  const focusGridCellByPath = useCallback((path: string | null) => {
+    if (!path) {
+      return;
+    }
+    const targetCell = Array.from(
+      gridRef.current?.querySelectorAll<HTMLButtonElement>('[role="gridcell"]') ?? []
+    ).find((cell) => cell.dataset.imagePath === path);
+    targetCell?.focus({ preventScroll: true });
+  }, []);
+
+  const handleCloseQuickPreview = useCallback(() => {
+    const returnPath = gridPreviewPath ?? currentImagePath;
+    setQuickPreviewOpenedAt(null);
+    setGridPreviewPath(null);
+    focusGridCellByPath(returnPath);
+  }, [currentImagePath, focusGridCellByPath, gridPreviewPath, setGridPreviewPath]);
+
+  const handleStepQuickPreview = useCallback(
+    (direction: -1 | 1) => {
+      if (!quickPreviewResolution) {
+        return;
+      }
+      const nextIndex = quickPreviewResolution.resultIndex + direction;
+      const nextResult = searchResults[nextIndex];
+      if (!nextResult) {
+        return;
+      }
+      setQuickPreviewOpenedAt(null);
+      setCurrentIndex(nextResult.sourceIndex);
+      setGridPreviewPath(nextResult.image.path, { recordHistory: false });
+    },
+    [quickPreviewResolution, searchResults, setCurrentIndex, setGridPreviewPath]
+  );
+
+  const handleCloseTileContextMenu = useCallback(() => {
+    setTileContextMenu(null);
+  }, []);
+
   useEffect(() => {
     // fallow-ignore-next-line complexity -- keyboard grid navigation boundary
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1338,20 +1457,37 @@ export function ContactSheet({
         return;
       }
 
-      if (isSearchInput && e.key !== 'Escape') {
-        return;
-      }
-
-      if (e.key === 'Escape' && normalizedQuery !== '') {
-        e.preventDefault();
-        setSearchQuery('');
-        searchInputRef.current?.focus();
-        return;
-      }
-
       if (e.key === 'Escape') {
+        if (tileContextMenu) {
+          e.preventDefault();
+          setTileContextMenu(null);
+          return;
+        }
+        if (gridPreviewPath) {
+          e.preventDefault();
+          handleCloseQuickPreview();
+          return;
+        }
+        if (normalizedQuery !== '') {
+          e.preventDefault();
+          setSearchQuery('');
+          searchInputRef.current?.focus();
+          return;
+        }
         e.preventDefault();
         void onExitGridView();
+        return;
+      }
+
+      if (tileContextMenu || gridPreviewPath) {
+        return;
+      }
+
+      if (isSearchInput) {
+        return;
+      }
+
+      if (e.altKey) {
         return;
       }
 
@@ -1412,6 +1548,8 @@ export function ContactSheet({
     currentResultIndex,
     currentIndex,
     displayedImages,
+    gridPreviewPath,
+    handleCloseQuickPreview,
     handleDeleteCurrent,
     handlePageScroll,
     handleSelect,
@@ -1421,6 +1559,7 @@ export function ContactSheet({
     layout.rowPitch,
     lastSelectedIndex,
     setCurrentIndex,
+    tileContextMenu,
   ]);
 
   return (
@@ -1923,6 +2062,8 @@ export function ContactSheet({
                   key={image.path}
                   className={`grid-item ${isActive ? 'active' : ''} ${selectedPathSet.has(image.path) ? 'selected' : ''} ${isMarked ? 'marked' : ''}`}
                   onClick={(event) => handleGridItemClick(event, resultIndex, result)}
+                  onDoubleClick={(event) => handleGridItemDoubleClick(event, result)}
+                  onContextMenu={(event) => handleGridItemContextMenu(event, result)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') {
                       event.preventDefault();
@@ -2001,6 +2142,91 @@ export function ContactSheet({
           />
         )}
       </div>
+      {quickPreviewResolution && (
+        <ContactSheetQuickPreview
+          result={quickPreviewResolution.result}
+          resultIndex={quickPreviewResolution.resultIndex}
+          totalResults={quickPreviewResolution.totalResults}
+          isFavorite={Boolean(curationByPath[quickPreviewResolution.result.image.path]?.favorite)}
+          isMarked={markedPathSet.has(
+            normalizeContactSheetPath(quickPreviewResolution.result.image.path)
+          )}
+          openedFromTileAt={quickPreviewOpenedAt}
+          onClose={handleCloseQuickPreview}
+          onOpenInViewer={handleOpenInViewer}
+          onStep={handleStepQuickPreview}
+          onToggleFavorite={(path) => toggleFavorite(path)}
+          onToggleMark={(path) => toggleMarkFromUi(path)}
+          onCopyImage={(path) => copyCurrentImage(path)}
+          onCopyPath={(path) => copyCurrentImagePath(path)}
+        />
+      )}
+      {tileContextMenu &&
+        (() => {
+          const targetResult = tileContextMenu.result;
+          const targetPath = targetResult.image.path;
+          const isTargetMarked = markedPathSet.has(normalizeContactSheetPath(targetPath));
+          const isTargetFavorite = Boolean(curationByPath[targetPath]?.favorite);
+          const isBulkTarget = selectedPaths.length > 1 && selectedPathSet.has(targetPath);
+          const bulkTargetPaths = isBulkTarget ? [...selectedPaths] : [targetPath];
+
+          return (
+            <ContactSheetContextMenu
+              x={tileContextMenu.x}
+              y={tileContextMenu.y}
+              fileName={targetResult.image.file_name}
+              isMarked={isTargetMarked}
+              isFavorite={isTargetFavorite}
+              bulkTargetCount={bulkTargetPaths.length}
+              externalEditorLabel={externalEditorLabel}
+              onClose={handleCloseTileContextMenu}
+              onQuickPreview={() => {
+                setCurrentIndex(targetResult.sourceIndex);
+                setQuickPreviewOpenedAt(null);
+                setGridPreviewPath(targetPath);
+              }}
+              onOpenInViewer={() => handleOpenInViewer(targetResult)}
+              onCopyImage={() => copyCurrentImage(targetPath)}
+              onCopyFullPath={() => copyCurrentImagePath(targetPath)}
+              onCopyFilename={() => copyCurrentImageFileName(targetPath)}
+              onToggleMark={() => {
+                if (isBulkTarget) {
+                  useViewerStore.getState().updateMarkedPaths(bulkTargetPaths, !isTargetMarked);
+                  return;
+                }
+                toggleMarkFromUi(targetPath);
+              }}
+              onToggleFavorite={async () => {
+                if (isBulkTarget) {
+                  await setFavoriteForPaths(bulkTargetPaths, !isTargetFavorite);
+                  return;
+                }
+                await toggleFavorite(targetPath);
+              }}
+              onRevealInExplorer={() => revealCurrentImage(targetPath)}
+              onOpenInEditor={() =>
+                openCurrentImageInEditor(targetPath, externalEditorPath, externalEditorLabel)
+              }
+              onDelete={async () => {
+                if (isBulkTarget) {
+                  await deleteImages({
+                    imagePaths: bulkTargetPaths,
+                    removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+                  });
+                } else {
+                  await deleteCurrentImage({
+                    currentImagePath: targetPath,
+                    removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+                  });
+                }
+                const remainingPaths = new Set(
+                  useViewerStore.getState().images.map((image) => image.path)
+                );
+                setSelectedPaths((current) => current.filter((path) => remainingPaths.has(path)));
+              }}
+            />
+          );
+        })()}
     </div>
   );
 }

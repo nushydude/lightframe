@@ -249,4 +249,41 @@ describe('dispatchViewerShortcut', () => {
     expect(handled).toBe(false);
     expect(undoLastDelete).not.toHaveBeenCalled();
   });
+
+  it('dispatches Alt+ArrowLeft and Alt+ArrowRight to view history navigation', () => {
+    const navigateHistoryBack = vi.fn();
+    const navigateHistoryForward = vi.fn();
+    const context = applicationContext(handlers({ navigateHistoryBack, navigateHistoryForward }));
+
+    const backEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      altKey: true,
+      cancelable: true,
+    });
+    expect(dispatchApplicationShortcut(backEvent, context)).toBe(true);
+    expect(backEvent.defaultPrevented).toBe(true);
+    expect(navigateHistoryBack).toHaveBeenCalledTimes(1);
+
+    const forwardEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      altKey: true,
+      cancelable: true,
+    });
+    expect(dispatchApplicationShortcut(forwardEvent, context)).toBe(true);
+    expect(forwardEvent.defaultPrevented).toBe(true);
+    expect(navigateHistoryForward).toHaveBeenCalledTimes(1);
+
+    const plainArrow = new KeyboardEvent('keydown', { key: 'ArrowLeft', cancelable: true });
+    expect(dispatchApplicationShortcut(plainArrow, context)).toBe(false);
+    expect(navigateHistoryBack).toHaveBeenCalledTimes(1);
+
+    const ctrlAltArrow = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      altKey: true,
+      ctrlKey: true,
+      cancelable: true,
+    });
+    expect(dispatchApplicationShortcut(ctrlAltArrow, context)).toBe(false);
+    expect(navigateHistoryBack).toHaveBeenCalledTimes(1);
+  });
 });
