@@ -23,6 +23,7 @@ import {
   closeSecondaryWindow,
   openSecondaryWindow,
   searchFolderCaptions,
+  type DuplicateCluster,
 } from '../services/tauriCommands';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
 import { useBurstGrouping } from '../hooks/useBurstAnalysis';
@@ -69,8 +70,14 @@ import type { QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
 import { ContactSheetContextMenu } from './ContactSheetContextMenu';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
+import { DuplicateModeBar } from './DuplicateModeBar';
 import { SimilarityModeBar } from './SimilarityModeBar';
 import { ToolbarIcon } from './ToolbarIcon';
+import {
+  applyDuplicateClusterFilter,
+  formatDuplicateBadgeLabel,
+  type DuplicateClusterTileInfo,
+} from '../services/duplicateFilter';
 import { applySimilarityFilter, formatSimilarityPercent } from '../services/similarityFilter';
 import { isInteractiveTargetOutsideGrid } from '../services/keyboardTarget';
 import { toggleMarkFromUi } from '../services/directCurationActions';
@@ -190,6 +197,34 @@ function dispatchContactSheetMultiSelectShortcut(
   }
 
   return false;
+}
+
+function mapDuplicateResults(
+  baseResults: ContactSheetSearchResult[],
+  clusters: DuplicateCluster[]
+): {
+  results: ContactSheetSearchResult[];
+  clusterByPath: Record<string, DuplicateClusterTileInfo>;
+  duplicatePaths: string[];
+  clusterCount: number;
+} {
+  const filtered = applyDuplicateClusterFilter(
+    baseResults.map((entry) => entry.image),
+    clusters
+  );
+  const resultByPath = new Map<string, ContactSheetSearchResult>();
+  for (const entry of baseResults) {
+    resultByPath.set(entry.image.path, entry);
+  }
+  const results = filtered.images
+    .map((image) => resultByPath.get(image.path))
+    .filter((entry): entry is ContactSheetSearchResult => entry !== undefined);
+  return {
+    results,
+    clusterByPath: filtered.clusterByPath,
+    duplicatePaths: filtered.duplicatePaths,
+    clusterCount: filtered.clusterCount,
+  };
 }
 
 /**
@@ -345,6 +380,8 @@ export function ContactSheet({
   }, [captionMatchedPaths, curationByPath, normalizedQuery]);
 
   const similarityMode = useAiStore((state) => state.similarityMode);
+  const duplicateMode = useAiStore((state) => state.duplicateMode);
+  const requestFindDuplicates = useAiStore((state) => state.requestFindDuplicates);
   useEffect(() => {
     if (!similarityMode.isActive) return;
     pendingScrollTopRef.current = 0;
@@ -353,12 +390,34 @@ export function ContactSheet({
       contentRef.current.scrollTop = 0;
     }
   }, [similarityMode.isActive, similarityMode.targetPath, similarityMode.query]);
+  useEffect(() => {
+    if (!duplicateMode.isActive) return;
+    pendingScrollTopRef.current = 0;
+    setScrollTop(0);
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [duplicateMode.isActive, duplicateMode.clusters]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const baseSearchResults = useMemo(
     () => searchCatalog(normalizedQuery, searchContext),
     [searchCatalog, normalizedQuery, searchContext]
   );
+  const duplicateFilterResult = useMemo(() => {
+    if (!duplicateMode.isActive) {
+      return {
+        results: baseSearchResults,
+        clusterByPath: {} as Record<string, DuplicateClusterTileInfo>,
+        duplicatePaths: [] as string[],
+        clusterCount: 0,
+      };
+    }
+    return mapDuplicateResults(baseSearchResults, duplicateMode.clusters);
+  }, [baseSearchResults, duplicateMode.clusters, duplicateMode.isActive]);
   const { results: searchResults, scoreByPath: similarityScoreByPath } = useMemo(() => {
+    if (duplicateMode.isActive) {
+      return { results: duplicateFilterResult.results, scoreByPath: new Map<string, number>() };
+    }
     if (!similarityMode.isActive) {
       return { results: baseSearchResults, scoreByPath: new Map<string, number>() };
     }
@@ -367,16 +426,20 @@ export function ContactSheet({
       similarityMode.results,
       similarityMode.minScore
     );
-  }, [baseSearchResults, similarityMode]);
+  }, [baseSearchResults, duplicateFilterResult.results, duplicateMode.isActive, similarityMode]);
   const resultIndexByPath = useMemo(
     () => buildContactSheetResultIndex(searchResults),
     [searchResults]
   );
+  const isAiFiltered = similarityMode.isActive || duplicateMode.isActive;
   const displayedImages = useMemo(
-    () =>
-      normalizedQuery || similarityMode.isActive ? searchResults.map(({ image }) => image) : images,
-    [images, normalizedQuery, searchResults, similarityMode.isActive]
+    () => (normalizedQuery || isAiFiltered ? searchResults.map(({ image }) => image) : images),
+    [images, isAiFiltered, normalizedQuery, searchResults]
   );
+  const handleSelectDuplicates = useCallback((paths: string[]) => {
+    setSelectedPaths(paths);
+    setLastSelectedIndex(paths.length > 0 ? 0 : null);
+  }, []);
   const currentResultIndex =
     resultIndexByPath.get(normalizeContactSheetPath(images[currentIndex]?.path ?? '')) ?? -1;
   const layout = useMemo(
@@ -1777,7 +1840,7 @@ export function ContactSheet({
         <div className="header-left">
           <h2>Contact Sheet</h2>
           <span className="image-count">
-            {normalizedQuery || similarityMode.isActive
+            {normalizedQuery || isAiFiltered
               ? `${searchResults.length} of ${images.length} images`
               : `${images.length} ${getCurationFilterCountLabel(curationFilter)}`}
           </span>
@@ -1896,6 +1959,16 @@ export function ContactSheet({
               onClick={() => setMarkingMode((enabled) => !enabled)}
             >
               Mark images
+            </button>
+            <button
+              className={`contact-sheet-mode-toggle ${duplicateMode.isActive ? 'active' : ''}`}
+              type="button"
+              aria-pressed={duplicateMode.isActive}
+              disabled={images.length < 2}
+              title="Find near-duplicate photo clusters"
+              onClick={() => void requestFindDuplicates()}
+            >
+              Duplicates
             </button>
             {markingMode && (
               <span className="contact-sheet-mark-help">
@@ -2300,6 +2373,14 @@ export function ContactSheet({
         </div>
       )}
       {similarityMode.isActive && <SimilarityModeBar matchCount={searchResults.length} />}
+      {duplicateMode.isActive && (
+        <DuplicateModeBar
+          clusterCount={duplicateFilterResult.clusterCount}
+          duplicatePaths={duplicateFilterResult.duplicatePaths}
+          totalClusteredCount={duplicateFilterResult.results.length}
+          onSelectDuplicates={handleSelectDuplicates}
+        />
+      )}
       <div
         className={`contact-sheet-content ${marqueeRect ? 'is-marquee-dragging' : ''}`}
         ref={contentRef}
@@ -2307,13 +2388,15 @@ export function ContactSheet({
         onPointerDown={handleContentPointerDown}
         style={{ overflowAnchor: 'none' }}
       >
-        {searchResults.length === 0 && (normalizedQuery || similarityMode.isActive) ? (
+        {searchResults.length === 0 && (normalizedQuery || isAiFiltered) ? (
           <div className="contact-sheet-empty">
-            {similarityMode.isActive
-              ? similarityMode.mode === 'semantic'
-                ? 'No images meet the current AI match threshold.'
-                : 'No images meet the current similarity threshold.'
-              : `No filenames match “${searchQuery.trim()}”.`}
+            {duplicateMode.isActive
+              ? 'No near-duplicate clusters found at the current threshold.'
+              : similarityMode.isActive
+                ? similarityMode.mode === 'semantic'
+                  ? 'No images meet the current AI match threshold.'
+                  : 'No images meet the current similarity threshold.'
+                : `No filenames match “${searchQuery.trim()}”.`}
           </div>
         ) : (
           <div
@@ -2409,6 +2492,18 @@ export function ContactSheet({
                         title={`Similarity: ${formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}`}
                       >
                         {formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}
+                      </span>
+                    )}
+                    {duplicateMode.isActive && duplicateFilterResult.clusterByPath[image.path] && (
+                      <span
+                        className={`grid-similarity-badge ${duplicateFilterResult.clusterByPath[image.path].isBest ? 'grid-duplicate-badge--best' : ''}`}
+                        title={
+                          duplicateFilterResult.clusterByPath[image.path].isBest
+                            ? `Cluster #${duplicateFilterResult.clusterByPath[image.path].clusterId} sharpest photo`
+                            : `Cluster #${duplicateFilterResult.clusterByPath[image.path].clusterId} near-duplicate`
+                        }
+                      >
+                        {formatDuplicateBadgeLabel(duplicateFilterResult.clusterByPath[image.path])}
                       </span>
                     )}
                     {url ? (

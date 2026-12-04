@@ -5021,3 +5021,15 @@ body,
   pointer-events: none;
   backdrop-filter: blur(6px);
 }
+
+.duplicate-bar-controls,
+.duplicate-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.grid-duplicate-badge--best {
+  background: rgba(21, 128, 61, 0.9);
+  border-color: rgba(134, 239, 172, 0.65);
+}

@@ -1,5 +1,6 @@
 pub mod clip_tokenizer;
 pub mod commands;
+pub mod duplicates;
 pub mod embedding_cache;
 pub mod job_manager;
 pub mod model_manager;
@@ -18,6 +19,7 @@ pub enum AiJobKind {
     FindSimilar,
     SemanticSearch,
     ExtractText,
+    FindDuplicates,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +37,23 @@ pub enum AiJobStatus {
 pub struct SimilarityMatch {
     pub path: String,
     pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateClusterMember {
+    pub path: String,
+    pub sharpness_score: f32,
+    pub similarity_to_best: f32,
+    pub is_best: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateCluster {
+    pub cluster_id: usize,
+    pub best_path: String,
+    pub members: Vec<DuplicateClusterMember>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,6 +77,8 @@ pub struct AiJobSnapshot {
     pub results: Option<Vec<SimilarityMatch>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extracted_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_clusters: Option<Vec<DuplicateCluster>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

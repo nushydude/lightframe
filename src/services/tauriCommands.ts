@@ -773,12 +773,26 @@ export function getFileName(filePath: string): string {
   return lastSlash === -1 ? filePath : filePath.substring(lastSlash + 1);
 }
 
-export type AiJobKind = 'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText';
+export type AiJobKind =
+  'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText' | 'findDuplicates';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
   path: string;
   score: number;
+}
+
+export interface DuplicateClusterMember {
+  path: string;
+  sharpnessScore: number;
+  similarityToBest: number;
+  isBest: boolean;
+}
+
+export interface DuplicateCluster {
+  clusterId: number;
+  bestPath: string;
+  members: DuplicateClusterMember[];
 }
 
 export interface AiJobSnapshot {
@@ -794,6 +808,7 @@ export interface AiJobSnapshot {
   query?: string | null;
   results?: SimilarityMatch[] | null;
   extractedText?: string | null;
+  duplicateClusters?: DuplicateCluster[] | null;
 }
 
 export interface AiJobStartResponse {
@@ -847,24 +862,31 @@ export async function clearAiEmbeddingCache(): Promise<AiStatus> {
   return invoke<AiStatus>('clear_ai_embedding_cache');
 }
 
+function resolveSessionCandidateImageIds(
+  sessionId: string,
+  candidatePaths?: string[]
+): string[] | undefined {
+  if (!candidatePaths || candidatePaths.length === 0) {
+    return undefined;
+  }
+  return candidatePaths
+    .map((path) => {
+      try {
+        const ref = imageReference(path);
+        return ref.sessionId === sessionId ? ref.imageId : null;
+      } catch {
+        return null;
+      }
+    })
+    .filter((id): id is string => id !== null);
+}
+
 export async function findSimilarImages(
   targetPath: string,
   candidatePaths?: string[]
 ): Promise<AiJobStartResponse> {
   const targetRef = imageReference(targetPath);
-  const candidateImageIds =
-    candidatePaths && candidatePaths.length > 0
-      ? candidatePaths
-          .map((path) => {
-            try {
-              const ref = imageReference(path);
-              return ref.sessionId === targetRef.sessionId ? ref.imageId : null;
-            } catch {
-              return null;
-            }
-          })
-          .filter((id): id is string => id !== null)
-      : undefined;
+  const candidateImageIds = resolveSessionCandidateImageIds(targetRef.sessionId, candidatePaths);
 
   return invoke<AiJobStartResponse>('find_similar_images', {
     sessionId: targetRef.sessionId,
@@ -878,19 +900,7 @@ export async function searchImagesByText(
   query: string,
   candidatePaths?: string[]
 ): Promise<AiJobStartResponse> {
-  const candidateImageIds =
-    candidatePaths && candidatePaths.length > 0
-      ? candidatePaths
-          .map((path) => {
-            try {
-              const ref = imageReference(path);
-              return ref.sessionId === sessionId ? ref.imageId : null;
-            } catch {
-              return null;
-            }
-          })
-          .filter((id): id is string => id !== null)
-      : undefined;
+  const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
 
   return invoke<AiJobStartResponse>('search_images_by_text', {
     sessionId,
@@ -904,6 +914,20 @@ export async function extractTextFromImage(targetPath: string): Promise<AiJobSta
   return invoke<AiJobStartResponse>('extract_text_from_image', {
     sessionId: targetRef.sessionId,
     targetImageId: targetRef.imageId,
+  });
+}
+
+export async function findDuplicateClusters(
+  sessionId: string,
+  minSimilarity?: number,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
+
+  return invoke<AiJobStartResponse>('find_duplicate_clusters', {
+    sessionId,
+    candidateImageIds,
+    minSimilarity,
   });
 }
 
