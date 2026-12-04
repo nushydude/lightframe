@@ -268,7 +268,9 @@ pub fn extract_zip_member_atomically(
     for i in 0..archive.len() {
         let entry =
             archive.by_index(i).map_err(|e| format!("Failed to inspect zip entry {i}: {e}"))?;
-        let normalized = entry.name().replace('\\', "/").to_ascii_lowercase();
+        let entry_name =
+            entry.name().map_err(|e| format!("Failed to read zip entry name {i}: {e}"))?;
+        let normalized = entry_name.replace('\\', "/").to_ascii_lowercase();
         if normalized.ends_with(&suffix_lower) {
             target_index = Some(i);
             break;

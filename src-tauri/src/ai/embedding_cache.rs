@@ -75,8 +75,12 @@ pub fn get_cached_embedding(cache_dir: &Path, key: &EmbeddingKey<'_>) -> Option<
     }
 
     let mut values = Vec::with_capacity(dim);
-    for chunk in payload.chunks_exact(4) {
-        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, remainder) = payload.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for chunk in chunks {
+        let val = f32::from_le_bytes(*chunk);
         if !val.is_finite() {
             return None;
         }
