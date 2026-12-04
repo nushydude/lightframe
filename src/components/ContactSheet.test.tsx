@@ -18,6 +18,7 @@ const {
   copyCurrentImageMock,
   copyCurrentImageFileNameMock,
   copyCurrentImagePathMock,
+  copyImagePathsMock,
   deleteImagesMock,
   deleteCurrentImageMock,
   openCurrentImageInEditorMock,
@@ -37,6 +38,7 @@ const {
   copyCurrentImageMock: vi.fn(async () => undefined),
   copyCurrentImageFileNameMock: vi.fn(async () => undefined),
   copyCurrentImagePathMock: vi.fn(async () => undefined),
+  copyImagePathsMock: vi.fn(async () => undefined),
   deleteImagesMock: vi.fn(async () => undefined),
   deleteCurrentImageMock: vi.fn(async () => undefined),
   openCurrentImageInEditorMock: vi.fn(async () => undefined),
@@ -101,6 +103,7 @@ vi.mock('../services/viewerActions', () => ({
   copyCurrentImage: copyCurrentImageMock,
   copyCurrentImageFileName: copyCurrentImageFileNameMock,
   copyCurrentImagePath: copyCurrentImagePathMock,
+  copyImagePaths: copyImagePathsMock,
   deleteImages: deleteImagesMock,
   deleteCurrentImage: deleteCurrentImageMock,
   openCurrentImageInEditor: openCurrentImageInEditorMock,
@@ -528,9 +531,9 @@ describe('ContactSheet', () => {
     expect(useViewerStore.getState().viewMode).toBe('grid');
 
     fireEvent.keyDown(firstCell, { key: 'm' });
-    expect(useViewerStore.getState().markedPaths).toEqual([images[0]?.path]);
+    expect(useViewerStore.getState().markedPaths).toEqual([images[0]?.path, images[1]?.path]);
     fireEvent.keyDown(screen.getByRole('searchbox', { name: 'Search filenames' }), { key: 'm' });
-    expect(useViewerStore.getState().markedPaths).toEqual([images[0]?.path]);
+    expect(useViewerStore.getState().markedPaths).toEqual([images[0]?.path, images[1]?.path]);
 
     fireEvent.keyDown(firstCell, { key: 'Enter' });
     expect(useViewerStore.getState().viewMode).toBe('viewer');
@@ -2412,5 +2415,289 @@ describe('ContactSheet', () => {
     fireEvent.click(closeButton);
     expect(screen.queryByRole('dialog', { name: 'Quick preview: 2.jpg' })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(targetCell);
+  });
+
+  it('handles Delete and Shift+Delete for selected tiles and falls back to current image when none selected', async () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    // No selection: Delete -> current image with confirmation, Shift+Delete -> skipConfirmation
+    fireEvent.keyDown(window, { key: 'Delete' });
+    expect(deleteCurrentImageMock).toHaveBeenLastCalledWith({
+      currentImagePath: 'C:/images/0.jpg',
+      removeImagesByPaths: expect.any(Function),
+      skipConfirmation: false,
+    });
+
+    fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
+    expect(deleteCurrentImageMock).toHaveBeenLastCalledWith({
+      currentImagePath: 'C:/images/0.jpg',
+      removeImagesByPaths: expect.any(Function),
+      skipConfirmation: true,
+    });
+
+    // Multi-selection: Delete -> deleteImages, Shift+Delete -> deleteImages with skipConfirmation
+    fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+    fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+
+    fireEvent.keyDown(window, { key: 'Delete' });
+    await waitFor(() => {
+      expect(deleteImagesMock).toHaveBeenLastCalledWith({
+        imagePaths: ['C:/images/0.jpg', 'C:/images/1.jpg'],
+        removeImagesByPaths: expect.any(Function),
+        skipConfirmation: false,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
+    await waitFor(() => {
+      expect(deleteImagesMock).toHaveBeenLastCalledWith({
+        imagePaths: ['C:/images/0.jpg', 'C:/images/1.jpg'],
+        removeImagesByPaths: expect.any(Function),
+        skipConfirmation: true,
+      });
+    });
+
+    // Header More (...) menu reflects and deletes multi-selection
+    const moreDeleteButton = screen.getByRole('button', { name: 'Delete (2 selected)' });
+    fireEvent.click(moreDeleteButton);
+    await waitFor(() => {
+      expect(deleteImagesMock).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('handles multi-select F, M, Alt+rating, and Ctrl+Shift+C without double-firing app shortcuts', async () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    const appToggleFavorite = vi.fn(async () => undefined);
+    const appSetRating = vi.fn(async () => undefined);
+
+    const { unmount } = renderHook(() =>
+      useAppKeyboardShortcuts({
+        openFilePicker: vi.fn(),
+        goNext: vi.fn(() => true),
+        goPrev: vi.fn(() => true),
+        goFirst: vi.fn(),
+        goLast: vi.fn(),
+        refreshFolder: vi.fn(),
+        startSlideshow: vi.fn(),
+        stopSlideshow: vi.fn(),
+        toggleSlideshowPause: vi.fn(),
+        openCommandPalette: vi.fn(),
+        togglePerformanceTelemetry: vi.fn(),
+        handleExitGridView: vi.fn(async () => true),
+        toggleFavorite: appToggleFavorite,
+        setRating: appSetRating,
+      })
+    );
+
+    try {
+      render(
+        <ContactSheet
+          onExitGridView={vi.fn(async () => true)}
+          onGoHome={() => undefined}
+          onOpenFile={() => undefined}
+          onOpenFolder={() => undefined}
+          onRefreshFolder={() => undefined}
+          onStartSlideshow={() => undefined}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+      fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+
+      // F -> favorites all selected (not all favorited yet)
+      const bulkToolbar = screen.getByRole('toolbar', { name: 'Selected image actions' });
+      fireEvent.keyDown(window, { key: 'f' });
+      await waitFor(() => {
+        expect(writeImageCurationBatchMock).toHaveBeenLastCalledWith([
+          { filePath: 'C:/images/0.jpg', favorite: true, rating: 0 },
+          { filePath: 'C:/images/1.jpg', favorite: true, rating: 0 },
+        ]);
+        expect(bulkToolbar).toHaveAttribute('aria-busy', 'false');
+      });
+      expect(appToggleFavorite).not.toHaveBeenCalled();
+
+      // F again -> unfavorites all selected (all are now favorited)
+      fireEvent.keyDown(window, { key: 'F' });
+      await waitFor(() => {
+        expect(writeImageCurationBatchMock).toHaveBeenLastCalledWith([
+          { filePath: 'C:/images/0.jpg', favorite: false, rating: 0 },
+          { filePath: 'C:/images/1.jpg', favorite: false, rating: 0 },
+        ]);
+        expect(bulkToolbar).toHaveAttribute('aria-busy', 'false');
+      });
+
+      // M -> marks all selected, M again -> unmarks all selected
+      fireEvent.keyDown(window, { key: 'm' });
+      expect(useViewerStore.getState().markedPaths).toEqual(['C:/images/0.jpg', 'C:/images/1.jpg']);
+      fireEvent.keyDown(window, { key: 'M' });
+      expect(useViewerStore.getState().markedPaths).toEqual([]);
+
+      // Alt+4 -> rates all selected 4 (which also promotes favorite in curationStore) without calling app single-image setRating
+      fireEvent.keyDown(window, { key: '4', altKey: true });
+      await waitFor(() => {
+        expect(writeImageCurationBatchMock).toHaveBeenLastCalledWith([
+          { filePath: 'C:/images/0.jpg', favorite: true, rating: 4 },
+          { filePath: 'C:/images/1.jpg', favorite: true, rating: 4 },
+        ]);
+      });
+      expect(appSetRating).not.toHaveBeenCalled();
+
+      // Ctrl+Shift+C -> copies all selected paths without calling copyCurrentImagePath
+      fireEvent.keyDown(window, { key: 'C', ctrlKey: true, shiftKey: true });
+      expect(copyImagePathsMock).toHaveBeenCalledWith(['C:/images/0.jpg', 'C:/images/1.jpg']);
+      expect(copyCurrentImagePathMock).not.toHaveBeenCalled();
+
+      // Ignored in search input
+      const searchBox = screen.getByRole('searchbox', { name: 'Search filenames' });
+      fireEvent.keyDown(searchBox, { key: 'm' });
+      expect(useViewerStore.getState().markedPaths).toEqual([]);
+    } finally {
+      unmount();
+    }
+  });
+
+  it('supports Copy N Paths and Copy/Move To from the tile context menu for multi-selection and single tiles', async () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+    transferImagesToDestinationMock.mockResolvedValue({
+      successes: [
+        { sourcePath: 'C:/images/0.jpg', targetPath: 'D:/Favorites/0.jpg' },
+        { sourcePath: 'C:/images/1.jpg', targetPath: 'D:/Favorites/1.jpg' },
+      ],
+      failures: [],
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+    fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+
+    // Right-click inside multi-selection -> Copy 2 Paths
+    fireEvent.contextMenu(screen.getByRole('gridcell', { name: '0.jpg' }), {
+      clientX: 120,
+      clientY: 140,
+    });
+    const menu = screen.getByRole('menu', { name: 'Actions for 0.jpg' });
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Copy 2 Paths/ }));
+    expect(copyImagePathsMock).toHaveBeenCalledWith(['C:/images/0.jpg', 'C:/images/1.jpg']);
+
+    // Right-click unselected tile while 0.jpg and 1.jpg are selected -> Copy To targets only 2.jpg
+    transferImagesToDestinationMock.mockResolvedValueOnce({
+      successes: [{ sourcePath: 'C:/images/2.jpg', targetPath: 'D:/Favorites/2.jpg' }],
+      failures: [],
+    });
+    fireEvent.contextMenu(screen.getByRole('gridcell', { name: '2.jpg' }), {
+      clientX: 120,
+      clientY: 140,
+    });
+    const singleTileMenu = screen.getByRole('menu', { name: 'Actions for 2.jpg' });
+    fireEvent.click(within(singleTileMenu).getByText('Copy To'));
+    fireEvent.click(within(singleTileMenu).getAllByRole('menuitem', { name: 'Favorites' })[0]);
+
+    await waitFor(() => {
+      expect(transferImagesToDestinationMock).toHaveBeenLastCalledWith(
+        ['C:/images/2.jpg'],
+        { id: 'fav', label: 'Favorites', path: 'D:/Favorites' },
+        'copy'
+      );
+    });
+
+    // Right-click inside multi-selection -> Move 2 Selected To -> Favorites
+    fireEvent.contextMenu(screen.getByRole('gridcell', { name: '0.jpg' }), {
+      clientX: 120,
+      clientY: 140,
+    });
+    const moveMenu = screen.getByRole('menu', { name: 'Actions for 0.jpg' });
+    fireEvent.click(within(moveMenu).getByText('Move 2 Selected To'));
+    fireEvent.click(within(moveMenu).getAllByRole('menuitem', { name: 'Favorites' })[1]);
+
+    await waitFor(() => {
+      expect(transferImagesToDestinationMock).toHaveBeenLastCalledWith(
+        ['C:/images/0.jpg', 'C:/images/1.jpg'],
+        { id: 'fav', label: 'Favorites', path: 'D:/Favorites' },
+        'move'
+      );
+      expect(useViewerStore.getState().images.map((image) => image.path)).toEqual([
+        'C:/images/2.jpg',
+      ]);
+    });
+  });
+
+  it('ignores Delete, Shift+Delete, and multi-select shortcuts when Settings or Command Palette is open', () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+    fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+
+    for (const overlayState of [
+      { showSettings: true, showCommandPalette: false },
+      { showSettings: false, showCommandPalette: true },
+    ]) {
+      act(() => useViewerStore.setState(overlayState));
+
+      fireEvent.keyDown(window, { key: 'Delete' });
+      fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
+      fireEvent.keyDown(window, { key: 'f' });
+      fireEvent.keyDown(window, { key: 'm' });
+      fireEvent.keyDown(window, { key: '4', altKey: true });
+      fireEvent.keyDown(window, { key: 'C', ctrlKey: true, shiftKey: true });
+
+      expect(deleteImagesMock).not.toHaveBeenCalled();
+      expect(deleteCurrentImageMock).not.toHaveBeenCalled();
+      expect(writeImageCurationBatchMock).not.toHaveBeenCalled();
+      expect(useViewerStore.getState().markedPaths).toEqual([]);
+      expect(copyImagePathsMock).not.toHaveBeenCalled();
+    }
   });
 });

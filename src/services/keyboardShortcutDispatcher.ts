@@ -17,7 +17,7 @@ export interface KeyboardHandlers {
   goFirst: () => void;
   goLast: () => void;
   refreshFolder: () => void;
-  deleteCurrentImage: () => void | Promise<void>;
+  deleteCurrentImage: (options?: { skipConfirmation?: boolean }) => void | Promise<void>;
   undoLastDelete?: () => void | Promise<boolean | void>;
   startSlideshow: () => void;
   stopSlideshow: () => void | Promise<void>;
@@ -405,9 +405,11 @@ export interface ViewerShortcutContext {
 }
 
 function dispatchDeleteShortcut(event: KeyboardEvent, context: ViewerShortcutContext): boolean {
-  if (event.key !== 'Delete') return false;
+  if (event.key !== 'Delete' || event.ctrlKey || event.metaKey || event.altKey) return false;
   event.preventDefault();
-  if (context.currentImagePath) void context.handlers.deleteCurrentImage();
+  if (context.currentImagePath) {
+    void context.handlers.deleteCurrentImage({ skipConfirmation: event.shiftKey });
+  }
   return true;
 }
 

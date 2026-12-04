@@ -56,6 +56,7 @@ import {
   copyCurrentImage,
   copyCurrentImageFileName,
   copyCurrentImagePath,
+  copyImagePaths,
   deleteImages,
   deleteCurrentImage,
   openCurrentImageInEditor,
@@ -103,6 +104,92 @@ interface ContactSheetProps {
   onOpenFolder: () => void;
   onRefreshFolder: () => void;
   onStartSlideshow: () => void | Promise<void>;
+}
+
+interface MultiSelectShortcutContext {
+  selectedPaths: string[];
+  curationByPath: Record<string, { favorite?: boolean } | undefined>;
+  markedPathSet: ReadonlySet<string>;
+  onBulkFavorite: (favorite: boolean) => void | Promise<void>;
+  onBulkMark: (mark: boolean) => void;
+  onBulkRating: (rating: number) => void | Promise<void>;
+  onCopyPaths: (paths: string[]) => void | Promise<void>;
+}
+
+function isEditableKeyboardTarget(target: HTMLElement | null): boolean {
+  if (!target) return false;
+  return (
+    target.tagName === 'INPUT' ||
+    target.tagName === 'TEXTAREA' ||
+    target.tagName === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
+function stopShortcutEvent(event: KeyboardEvent): void {
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+}
+
+function isUnmodifiedKey(event: KeyboardEvent, lowerKey: string): boolean {
+  return !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === lowerKey;
+}
+
+function isAltRatingKey(event: KeyboardEvent): boolean {
+  return (
+    !event.ctrlKey && !event.metaKey && event.altKey && !event.shiftKey && /^[0-5]$/.test(event.key)
+  );
+}
+
+function isCopyPathsKey(event: KeyboardEvent): boolean {
+  return (
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.metaKey &&
+    event.key.toLowerCase() === 'c'
+  );
+}
+
+function dispatchContactSheetMultiSelectShortcut(
+  event: KeyboardEvent,
+  context: MultiSelectShortcutContext
+): boolean {
+  const { selectedPaths } = context;
+  if (selectedPaths.length <= 1) return false;
+
+  if (isUnmodifiedKey(event, 'f')) {
+    const allFavorited = selectedPaths.every((path) =>
+      Boolean(context.curationByPath[path]?.favorite)
+    );
+    stopShortcutEvent(event);
+    void context.onBulkFavorite(!allFavorited);
+    return true;
+  }
+
+  if (isUnmodifiedKey(event, 'm')) {
+    const allMarked = selectedPaths.every((path) =>
+      context.markedPathSet.has(normalizeContactSheetPath(path))
+    );
+    stopShortcutEvent(event);
+    context.onBulkMark(!allMarked);
+    return true;
+  }
+
+  if (isAltRatingKey(event)) {
+    stopShortcutEvent(event);
+    void context.onBulkRating(Number(event.key));
+    return true;
+  }
+
+  if (isCopyPathsKey(event)) {
+    stopShortcutEvent(event);
+    void context.onCopyPaths(selectedPaths);
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -1055,13 +1142,11 @@ export function ContactSheet({
     useViewerStore.getState().removeImagesByPaths(paths);
   };
 
-  const handleBulkTransfer = async (destination: QuickDestination, mode: 'copy' | 'move') => {
-    const targetPaths =
-      selectedPaths.length > 0
-        ? selectedPaths
-        : currentIndex >= 0
-          ? [images[currentIndex].path]
-          : [];
+  const handleTransferPaths = async (
+    targetPaths: string[],
+    destination: QuickDestination,
+    mode: 'copy' | 'move'
+  ) => {
     if (targetPaths.length === 0) {
       return;
     }
@@ -1069,10 +1154,34 @@ export function ContactSheet({
     const result = await transferImagesToDestination(targetPaths, destination, mode);
     if (mode === 'move') {
       const movedPaths = new Set(result.successes.map((success) => success.sourcePath));
-      removeMovedImages([...movedPaths]);
-      setSelectedPaths((current) => current.filter((path) => !movedPaths.has(path)));
+      if (movedPaths.size > 0) {
+        removeMovedImages([...movedPaths]);
+        setSelectedPaths((current) => current.filter((path) => !movedPaths.has(path)));
+      }
     }
     showTransferResultMessage(result, destination, mode);
+  };
+
+  const handleBulkTransfer = async (destination: QuickDestination, mode: 'copy' | 'move') => {
+    const targetPaths =
+      selectedPaths.length > 0
+        ? selectedPaths
+        : currentIndex >= 0
+          ? [images[currentIndex].path]
+          : [];
+    await handleTransferPaths(targetPaths, destination, mode);
+  };
+
+  const handleChooseTransferFolderForPaths = async (
+    targetPaths: string[],
+    mode: 'copy' | 'move'
+  ) => {
+    const destination = await chooseQuickDestinationFolder();
+    if (!destination) {
+      return;
+    }
+
+    await handleTransferPaths(targetPaths, destination, mode);
   };
 
   const handleChooseTransferFolder = async (mode: 'copy' | 'move') => {
@@ -1094,33 +1203,45 @@ export function ContactSheet({
     setLastSelectedIndex(null);
   };
 
-  const runBulkCurationAction = async (action: () => Promise<void>) => {
-    if (!hasSelection || bulkCurationPendingRef.current) {
-      return;
-    }
+  const runBulkCurationAction = useCallback(
+    async (action: () => Promise<void>) => {
+      if (!hasSelection || bulkCurationPendingRef.current) {
+        return;
+      }
 
-    bulkCurationPendingRef.current = true;
-    setBulkCurationPending(true);
-    try {
-      await action();
-    } finally {
-      bulkCurationPendingRef.current = false;
-      setBulkCurationPending(false);
-    }
-  };
+      bulkCurationPendingRef.current = true;
+      setBulkCurationPending(true);
+      try {
+        await action();
+      } finally {
+        bulkCurationPendingRef.current = false;
+        setBulkCurationPending(false);
+      }
+    },
+    [hasSelection]
+  );
 
-  const handleBulkFavorite = async (favorite: boolean) => {
-    await runBulkCurationAction(() => setFavoriteForPaths([...selectedPaths], favorite));
-  };
+  const handleBulkFavorite = useCallback(
+    async (favorite: boolean) => {
+      await runBulkCurationAction(() => setFavoriteForPaths([...selectedPaths], favorite));
+    },
+    [runBulkCurationAction, selectedPaths, setFavoriteForPaths]
+  );
 
-  const handleBulkRating = async (rating: number) => {
-    await runBulkCurationAction(() => setRatingForPaths([...selectedPaths], rating));
-  };
+  const handleBulkRating = useCallback(
+    async (rating: number) => {
+      await runBulkCurationAction(() => setRatingForPaths([...selectedPaths], rating));
+    },
+    [runBulkCurationAction, selectedPaths, setRatingForPaths]
+  );
 
-  const handleBulkMark = (mark: boolean) => {
-    const selectedSnapshot = [...selectedPaths];
-    useViewerStore.getState().updateMarkedPaths(selectedSnapshot, mark);
-  };
+  const handleBulkMark = useCallback(
+    (mark: boolean) => {
+      const selectedSnapshot = [...selectedPaths];
+      useViewerStore.getState().updateMarkedPaths(selectedSnapshot, mark);
+    },
+    [selectedPaths]
+  );
 
   const closeMarkedActionsMenu = () => {
     if (markedActionsMenuRef.current) markedActionsMenuRef.current.open = false;
@@ -1249,25 +1370,33 @@ export function ContactSheet({
     await copyCurrentImagePath(currentImagePath);
   };
 
-  const handleDeleteCurrent = useCallback(async () => {
-    await deleteCurrentImage({
-      currentImagePath,
-      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
-    });
-  }, [currentImagePath]);
+  const handleDeleteCurrent = useCallback(
+    async (options?: { skipConfirmation?: boolean }) => {
+      await deleteCurrentImage({
+        currentImagePath,
+        removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+        skipConfirmation: options?.skipConfirmation,
+      });
+    },
+    [currentImagePath]
+  );
 
-  const handleDeleteSelected = async () => {
-    if (!hasSelection) {
-      return;
-    }
+  const handleDeleteSelected = useCallback(
+    async (options?: { skipConfirmation?: boolean }) => {
+      if (selectedPaths.length === 0) {
+        return;
+      }
 
-    await deleteImages({
-      imagePaths: selectedPaths,
-      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
-    });
-    const remainingPaths = new Set(useViewerStore.getState().images.map((image) => image.path));
-    setSelectedPaths((current) => current.filter((path) => remainingPaths.has(path)));
-  };
+      await deleteImages({
+        imagePaths: selectedPaths,
+        removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+        skipConfirmation: options?.skipConfirmation,
+      });
+      const remainingPaths = new Set(useViewerStore.getState().images.map((image) => image.path));
+      setSelectedPaths((current) => current.filter((path) => remainingPaths.has(path)));
+    },
+    [selectedPaths]
+  );
 
   const handleOpenInEditor = async () => {
     await openCurrentImageInEditor(currentImagePath, externalEditorPath, externalEditorLabel);
@@ -1468,6 +1597,42 @@ export function ContactSheet({
   }, []);
 
   useEffect(() => {
+    if (selectedPaths.length <= 1) return;
+
+    const handleMultiSelectKeyDown = (event: KeyboardEvent) => {
+      if (tileContextMenu || gridPreviewPath) return;
+      const { showSettings, showCommandPalette } = useViewerStore.getState();
+      if (showSettings || showCommandPalette) return;
+
+      const target = event.target as HTMLElement | null;
+      if (target === searchInputRef.current || isEditableKeyboardTarget(target)) return;
+      if (isInteractiveTargetOutsideGrid(event.target, gridRef.current)) return;
+
+      dispatchContactSheetMultiSelectShortcut(event, {
+        selectedPaths,
+        curationByPath,
+        markedPathSet,
+        onBulkFavorite: handleBulkFavorite,
+        onBulkMark: handleBulkMark,
+        onBulkRating: handleBulkRating,
+        onCopyPaths: copyImagePaths,
+      });
+    };
+
+    window.addEventListener('keydown', handleMultiSelectKeyDown, true);
+    return () => window.removeEventListener('keydown', handleMultiSelectKeyDown, true);
+  }, [
+    curationByPath,
+    gridPreviewPath,
+    handleBulkFavorite,
+    handleBulkMark,
+    handleBulkRating,
+    markedPathSet,
+    selectedPaths,
+    tileContextMenu,
+  ]);
+
+  useEffect(() => {
     // fallow-ignore-next-line complexity -- keyboard grid navigation boundary
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1503,6 +1668,11 @@ export function ContactSheet({
       }
 
       if (tileContextMenu || gridPreviewPath) {
+        return;
+      }
+
+      const { showSettings, showCommandPalette } = useViewerStore.getState();
+      if (showSettings || showCommandPalette) {
         return;
       }
 
@@ -1558,9 +1728,13 @@ export function ContactSheet({
         if (result) setCurrentIndex(result.sourceIndex);
       } else if (e.key === 'PageUp' || e.key === 'PageDown') {
         handlePageScroll(e);
-      } else if (e.key === 'Delete') {
+      } else if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        void handleDeleteCurrent();
+        if (selectedPaths.length > 0) {
+          void handleDeleteSelected({ skipConfirmation: e.shiftKey });
+        } else {
+          void handleDeleteCurrent({ skipConfirmation: e.shiftKey });
+        }
       }
     };
 
@@ -1574,11 +1748,13 @@ export function ContactSheet({
     gridPreviewPath,
     handleCloseQuickPreview,
     handleDeleteCurrent,
+    handleDeleteSelected,
     handlePageScroll,
     handleSelect,
     normalizedQuery,
     onExitGridView,
     searchResults,
+    selectedPaths.length,
     layout.rowPitch,
     lastSelectedIndex,
     setCurrentIndex,
@@ -1947,11 +2123,15 @@ export function ContactSheet({
                 </button>
                 <button
                   className="top-bar-menu-item"
-                  onClick={() => void handleDeleteCurrent()}
+                  onClick={() =>
+                    void (selectedPaths.length > 1 ? handleDeleteSelected() : handleDeleteCurrent())
+                  }
                   type="button"
-                  disabled={!currentImagePath}
+                  disabled={selectedPaths.length <= 1 && !currentImagePath}
                 >
-                  Delete
+                  {selectedPaths.length > 1
+                    ? `Delete (${selectedPaths.length} selected)`
+                    : 'Delete'}
                 </button>
                 <button
                   className="top-bar-menu-item"
@@ -2215,6 +2395,7 @@ export function ContactSheet({
               isFavorite={isTargetFavorite}
               bulkTargetCount={bulkTargetPaths.length}
               externalEditorLabel={externalEditorLabel}
+              quickDestinations={quickDestinations}
               onClose={handleCloseTileContextMenu}
               onQuickPreview={() => {
                 setCurrentIndex(targetResult.sourceIndex);
@@ -2225,6 +2406,7 @@ export function ContactSheet({
               onFindSimilar={() => useAiStore.getState().requestFindSimilar(targetPath)}
               onCopyImage={() => copyCurrentImage(targetPath)}
               onCopyFullPath={() => copyCurrentImagePath(targetPath)}
+              onCopySelectedPaths={() => copyImagePaths(bulkTargetPaths)}
               onCopyFilename={() => copyCurrentImageFileName(targetPath)}
               onToggleMark={() => {
                 if (isBulkTarget) {
@@ -2243,6 +2425,12 @@ export function ContactSheet({
               onRevealInExplorer={() => revealCurrentImage(targetPath)}
               onOpenInEditor={() =>
                 openCurrentImageInEditor(targetPath, externalEditorPath, externalEditorLabel)
+              }
+              onTransferToDestination={(destination, mode) =>
+                handleTransferPaths(bulkTargetPaths, destination, mode)
+              }
+              onChooseTransferFolder={(mode) =>
+                handleChooseTransferFolderForPaths(bulkTargetPaths, mode)
               }
               onDelete={async () => {
                 if (isBulkTarget) {

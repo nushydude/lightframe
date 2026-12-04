@@ -21,11 +21,13 @@ import type { QuickDestination } from '../types/settings';
 interface DeleteCurrentImageOptions {
   currentImagePath: string | null;
   removeImagesByPaths: (paths: string[]) => void;
+  skipConfirmation?: boolean;
 }
 
 interface DeleteImagesOptions {
   imagePaths: string[];
   removeImagesByPaths: (paths: string[]) => void;
+  skipConfirmation?: boolean;
 }
 
 interface DeleteFailure {
@@ -232,6 +234,35 @@ export async function copyCurrentImagePath(currentImagePath: string | null): Pro
   }
 }
 
+export async function copyImagePaths(imagePaths: string[]): Promise<void> {
+  const normalizedPaths = normalizeImagePaths(imagePaths);
+  if (normalizedPaths.length === 0) {
+    return;
+  }
+
+  if (normalizedPaths.length === 1) {
+    await copyCurrentImagePath(normalizedPaths[0]);
+    return;
+  }
+
+  try {
+    await copyTextToClipboard(normalizedPaths.join('\n'));
+
+    useToastStore.getState().pushToast({
+      title: 'Image paths copied',
+      kind: 'success',
+      message: `Copied ${normalizedPaths.length} image paths.`,
+    });
+  } catch (err) {
+    console.error('Failed to copy image paths:', err);
+    useToastStore.getState().pushToast({
+      title: 'Path copy failed',
+      kind: 'error',
+      message: `Failed to copy image paths: ${err}`,
+    });
+  }
+}
+
 export async function copyCurrentImageFileName(currentImagePath: string | null): Promise<void> {
   if (!currentImagePath) {
     return;
@@ -324,6 +355,7 @@ export async function openCurrentImageInEditor(
 export async function deleteCurrentImage({
   currentImagePath,
   removeImagesByPaths,
+  skipConfirmation,
 }: DeleteCurrentImageOptions): Promise<void> {
   if (!currentImagePath) {
     return;
@@ -331,8 +363,9 @@ export async function deleteCurrentImage({
 
   try {
     const fileName = currentImagePath.replace(/\\/g, '/').split('/').pop() ?? currentImagePath;
-    const skipConfirmation = useSettingsStore.getState().settings.skipDeleteConfirmation;
-    if (!skipConfirmation) {
+    const shouldSkipConfirmation =
+      Boolean(skipConfirmation) || useSettingsStore.getState().settings.skipDeleteConfirmation;
+    if (!shouldSkipConfirmation) {
       const confirmed = await confirm(
         `Are you sure you want to move this image to the Recycle Bin?\n\n${fileName}`,
         {
@@ -363,7 +396,7 @@ export async function deleteCurrentImage({
   }
 }
 
-function normalizeDeletePaths(imagePaths: string[]): string[] {
+function normalizeImagePaths(imagePaths: string[]): string[] {
   return Array.from(new Set(imagePaths.map((path) => path.trim()).filter(Boolean)));
 }
 
@@ -445,14 +478,16 @@ function showDeleteResultToast(successes: string[], failures: DeleteFailure[]): 
 export async function deleteImages({
   imagePaths,
   removeImagesByPaths,
+  skipConfirmation,
 }: DeleteImagesOptions): Promise<void> {
-  const normalizedPaths = normalizeDeletePaths(imagePaths);
+  const normalizedPaths = normalizeImagePaths(imagePaths);
   if (normalizedPaths.length === 0) {
     return;
   }
 
-  const skipConfirmation = useSettingsStore.getState().settings.skipDeleteConfirmation;
-  if (!skipConfirmation) {
+  const shouldSkipConfirmation =
+    Boolean(skipConfirmation) || useSettingsStore.getState().settings.skipDeleteConfirmation;
+  if (!shouldSkipConfirmation) {
     const confirmed = await confirmDeleteImages(normalizedPaths);
     if (!confirmed) {
       return;

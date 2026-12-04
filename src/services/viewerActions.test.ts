@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   copyCurrentImagePath,
+  copyImagePaths,
   chooseQuickDestinationFolder,
   copyCurrentImage,
   deleteImages,
@@ -652,6 +653,93 @@ describe('viewerActions', () => {
 
     expect(confirmMock).not.toHaveBeenCalled();
     expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/b.jpg');
+  });
+
+  it('skips delete confirmation when skipConfirmation option is passed even if setting is false', async () => {
+    setViewerImages(['c:/images/a.jpg', 'c:/images/b.jpg', 'c:/images/c.jpg'], 0);
+
+    await deleteCurrentImage({
+      currentImagePath: 'c:/images/a.jpg',
+      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+      skipConfirmation: true,
+    });
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/a.jpg');
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Image deleted',
+        kind: 'success',
+        message: expect.stringContaining('Ctrl+Z'),
+      })
+    );
+
+    await deleteImages({
+      imagePaths: ['c:/images/b.jpg', 'c:/images/c.jpg'],
+      removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+      skipConfirmation: true,
+    });
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/b.jpg');
+    expect(moveToTrashMock).toHaveBeenCalledWith('c:/images/c.jpg');
+  });
+
+  it('copies multiple deduplicated image paths separated by newlines and handles single/empty inputs', async () => {
+    const clipboardWriteText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: clipboardWriteText,
+      },
+    });
+
+    await copyImagePaths(['  ', '']);
+    expect(clipboardWriteText).not.toHaveBeenCalled();
+
+    await copyImagePaths(['c:/images/one.jpg', ' c:/images/one.jpg ']);
+    expect(clipboardWriteText).toHaveBeenCalledWith('c:/images/one.jpg');
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Image path copied',
+        kind: 'success',
+        message: 'c:/images/one.jpg',
+      })
+    );
+
+    useToastStore.getState().clearToasts();
+    await copyImagePaths(['c:/images/one.jpg', 'c:/images/two.jpg', 'c:/images/one.jpg']);
+    expect(clipboardWriteText).toHaveBeenLastCalledWith('c:/images/one.jpg\nc:/images/two.jpg');
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Image paths copied',
+        kind: 'success',
+        message: 'Copied 2 image paths.',
+      })
+    );
+  });
+
+  it('shows an error toast when copying multiple image paths fails', async () => {
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new Error('denied')),
+      },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: vi.fn().mockReturnValue(false),
+    });
+
+    await copyImagePaths(['c:/images/one.jpg', 'c:/images/two.jpg']);
+
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Path copy failed',
+        kind: 'error',
+        message: expect.stringContaining('Failed to copy image paths:'),
+      })
+    );
   });
 
   it('restores the last deleted image and selects it in viewerStore', async () => {
