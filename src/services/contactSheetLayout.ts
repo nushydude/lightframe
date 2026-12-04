@@ -3,15 +3,15 @@ export const GRID_THUMBNAIL_MAX_SIZE = 300;
 export const GRID_THUMBNAIL_STEP = 20;
 export const GRID_THUMBNAIL_DEFAULT_SIZE = 140;
 
-const CONTACT_SHEET_COLUMN_GAP = 20;
+export const CONTACT_SHEET_COLUMN_GAP = 20;
 const CONTACT_SHEET_ROW_GAP = 20;
 const CONTACT_SHEET_TILE_GAP = 8;
 const CONTACT_SHEET_LABEL_HEIGHT = 20;
 const CONTACT_SHEET_MAX_WIDTH = 1400;
-const CONTACT_SHEET_HORIZONTAL_PADDING = 48;
+export const CONTACT_SHEET_HORIZONTAL_PADDING = 48;
 const CONTACT_SHEET_VERTICAL_PADDING = 48;
 export const CONTACT_SHEET_TOP_PADDING = CONTACT_SHEET_VERTICAL_PADDING / 2;
-export const CONTACT_SHEET_OVERSCAN_ROWS = 3;
+const CONTACT_SHEET_OVERSCAN_ROWS = 3;
 
 export interface ContactSheetLayout {
   columns: number;
@@ -19,6 +19,7 @@ export interface ContactSheetLayout {
   itemHeight: number;
   rowPitch: number;
   totalRows: number;
+  totalContentHeight: number;
   maxScrollTop: number;
   firstVisibleRow: number;
   fractionalRowOffset: number;
@@ -84,6 +85,7 @@ export function calculateContactSheetLayout({
     itemHeight,
     rowPitch,
     totalRows,
+    totalContentHeight,
     maxScrollTop: Math.max(0, totalContentHeight - Math.max(0, viewportHeight)),
     firstVisibleRow,
     fractionalRowOffset,

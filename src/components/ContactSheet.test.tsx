@@ -1858,4 +1858,395 @@ describe('ContactSheet', () => {
     fireEvent.change(input, { target: { value: 'f' } });
     expect(screen.getByRole('gridcell', { name: 'forest.jpg' })).toBeInTheDocument();
   });
+
+  describe('marquee drag selection', () => {
+    function dispatchPointer(
+      target: Window | Document | Node | Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+      init: MouseEventInit & { pointerId?: number; isPrimary?: boolean } = {}
+    ) {
+      const event = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        ...init,
+      });
+      Object.defineProperties(event, {
+        pointerId: { configurable: true, value: init.pointerId ?? 1 },
+        isPrimary: { configurable: true, value: init.isPrimary ?? true },
+      });
+      fireEvent(target, event);
+    }
+
+    function setupMeasuredContactSheet(
+      count: number,
+      {
+        width = 1_200,
+        height = 500,
+        onExitGridView = vi.fn(async () => true),
+      }: {
+        width?: number;
+        height?: number;
+        onExitGridView?: () => Promise<boolean>;
+      } = {}
+    ) {
+      const images = createContactSheetImages(count);
+      useViewerStore.setState({ currentIndex: 0, viewMode: 'grid', images, markedPaths: [] });
+      const originalResizeObserver = globalThis.ResizeObserver;
+      let triggerResize: (() => void) | null = null;
+      vi.stubGlobal(
+        'ResizeObserver',
+        class ResizeObserverMock {
+          constructor(callback: ResizeObserverCallback) {
+            triggerResize = () => callback([], this);
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        }
+      );
+
+      const renderResult = render(
+        <ContactSheet
+          onExitGridView={onExitGridView}
+          onGoHome={() => undefined}
+          onOpenFile={() => undefined}
+          onOpenFolder={() => undefined}
+          onRefreshFolder={() => undefined}
+          onStartSlideshow={() => undefined}
+        />
+      );
+      const content = renderResult.container.querySelector(
+        '.contact-sheet-content'
+      ) as HTMLDivElement;
+      Object.defineProperties(content, {
+        clientWidth: { configurable: true, value: width },
+        clientHeight: { configurable: true, value: height },
+        scrollWidth: { configurable: true, value: width },
+        scrollHeight: {
+          configurable: true,
+          value: Math.max(height, Math.ceil(count / 7) * 188 + 48),
+        },
+      });
+      content.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          right: width,
+          bottom: height,
+          width,
+          height,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      act(() => triggerResize?.());
+
+      return {
+        ...renderResult,
+        content,
+        images,
+        onExitGridView,
+        restore: () => {
+          vi.stubGlobal('ResizeObserver', originalResizeObserver);
+        },
+      };
+    }
+
+    it('selects intersecting tiles via marquee drag from empty space or a tile and suppresses post-drag click', () => {
+      const sheet = setupMeasuredContactSheet(14);
+      try {
+        // 1200px width -> 7 columns of 140px (gap 20px), gridOriginX = 50, topPadding = 24, rowPitch = 188.
+        // Col 0: [50..190], Col 1: [210..350]. Row 0: [24..192], Row 1: [212..380].
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 10, clientY: 10 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+
+        // Movement <= 5px does not activate marquee
+        dispatchPointer(window, 'pointermove', { clientX: 14, clientY: 10 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+
+        // Drag across cols 0..1, rows 0..1 -> indices 0, 1, 7, 8
+        dispatchPointer(window, 'pointermove', { clientX: 260, clientY: 250 });
+        const marquee = screen.getByTestId('contact-sheet-marquee');
+        expect(marquee).toBeInTheDocument();
+        expect(sheet.content).toHaveClass('is-marquee-dragging');
+        expect(screen.getAllByText('4 selected')[0]).toBeInTheDocument();
+        expect(screen.getByRole('gridcell', { name: '0.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '1.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '7.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '8.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '2.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'false'
+        );
+
+        dispatchPointer(window, 'pointerup', { clientX: 260, clientY: 250 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+        expect(sheet.content).not.toHaveClass('is-marquee-dragging');
+
+        // Start drag directly on a tile and verify the browser click immediately after pointerUp is suppressed
+        const firstTile = screen.getByRole('gridcell', { name: '0.jpg' });
+        dispatchPointer(firstTile, 'pointerdown', { button: 0, clientX: 80, clientY: 80 });
+        dispatchPointer(window, 'pointermove', { clientX: 240, clientY: 120 });
+        dispatchPointer(window, 'pointerup', { clientX: 240, clientY: 120 });
+        fireEvent.click(firstTile);
+
+        expect(useViewerStore.getState().viewMode).toBe('grid');
+        expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('preserves ordinary clicks when movement stays within the drag threshold', () => {
+      const sheet = setupMeasuredContactSheet(6);
+      try {
+        const tile = screen.getByRole('gridcell', { name: '1.jpg' });
+        dispatchPointer(tile, 'pointerdown', { button: 0, clientX: 250, clientY: 80 });
+        dispatchPointer(window, 'pointermove', { clientX: 253, clientY: 83 });
+        dispatchPointer(window, 'pointerup', { clientX: 253, clientY: 83 });
+        fireEvent.click(tile);
+
+        expect(useViewerStore.getState().viewMode).toBe('viewer');
+        expect(useViewerStore.getState().currentIndex).toBe(1);
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('supports Shift-drag union and Ctrl/Cmd-drag toggle against pre-drag selection', () => {
+      const sheet = setupMeasuredContactSheet(14);
+      try {
+        // Pre-select 0.jpg and 1.jpg
+        fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+        fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+        expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+
+        // Shift + drag over col 2, row 0 (index 2: x in [370..510], y in [24..192]) -> adds 2.jpg
+        dispatchPointer(sheet.content, 'pointerdown', {
+          button: 0,
+          clientX: 380,
+          clientY: 40,
+          shiftKey: true,
+        });
+        dispatchPointer(window, 'pointermove', { clientX: 440, clientY: 120 });
+        dispatchPointer(window, 'pointerup', { clientX: 440, clientY: 120 });
+
+        expect(screen.getAllByText('3 selected')[0]).toBeInTheDocument();
+        expect(screen.getByRole('gridcell', { name: '0.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '1.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '2.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+
+        // Ctrl + drag over cols 1..3, row 0 (indices 1, 2, 3) -> toggles 1 & 2 off, 3 on (leaving 0 and 3)
+        dispatchPointer(sheet.content, 'pointerdown', {
+          button: 0,
+          clientX: 220,
+          clientY: 40,
+          ctrlKey: true,
+        });
+        dispatchPointer(window, 'pointermove', { clientX: 600, clientY: 120 });
+        dispatchPointer(window, 'pointerup', { clientX: 600, clientY: 120 });
+
+        expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+        expect(screen.getByRole('gridcell', { name: '0.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '1.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'false'
+        );
+        expect(screen.getByRole('gridcell', { name: '2.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'false'
+        );
+        expect(screen.getByRole('gridcell', { name: '3.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('cancels an active marquee drag on Escape without exiting grid view and restores pre-drag selection', () => {
+      const onExitGridView = vi.fn(async () => true);
+      const sheet = setupMeasuredContactSheet(14, { onExitGridView });
+      try {
+        fireEvent.click(screen.getByRole('gridcell', { name: '2.jpg' }), { ctrlKey: true });
+        expect(screen.getAllByText('1 selected')[0]).toBeInTheDocument();
+
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 10, clientY: 10 });
+        dispatchPointer(window, 'pointermove', { clientX: 260, clientY: 250 });
+        expect(screen.getByTestId('contact-sheet-marquee')).toBeInTheDocument();
+        expect(screen.getAllByText('4 selected')[0]).toBeInTheDocument();
+
+        fireEvent.keyDown(window, { key: 'Escape' });
+
+        expect(onExitGridView).not.toHaveBeenCalled();
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+        expect(screen.getAllByText('1 selected')[0]).toBeInTheDocument();
+        expect(screen.getByRole('gridcell', { name: '2.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '0.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'false'
+        );
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('ignores non-primary button presses and scrollbar-gutter pointerdown events', () => {
+      const sheet = setupMeasuredContactSheet(14, { width: 1_200, height: 500 });
+      try {
+        // Right click
+        dispatchPointer(sheet.content, 'pointerdown', { button: 2, clientX: 80, clientY: 80 });
+        dispatchPointer(window, 'pointermove', { clientX: 260, clientY: 250 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+        dispatchPointer(window, 'pointerup', { clientX: 260, clientY: 250 });
+
+        // Scrollbar gutter (clientX > clientWidth)
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 1_210, clientY: 80 });
+        dispatchPointer(window, 'pointermove', { clientX: 260, clientY: 250 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+        dispatchPointer(window, 'pointerup', { clientX: 260, clientY: 250 });
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('auto-scrolls near the bottom edge in a virtualized folder and selects offscreen rows', () => {
+      const animationFrames = mockAnimationFrames();
+      const sheet = setupMeasuredContactSheet(500, { width: 1_200, height: 500 });
+      try {
+        // Start in col 0, row 0 and drag into the bottom auto-scroll zone (clientY = 495, within 48px of 500)
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 80, clientY: 40 });
+        dispatchPointer(window, 'pointermove', { clientX: 120, clientY: 495 });
+
+        expect(screen.getByTestId('contact-sheet-marquee')).toBeInTheDocument();
+        const initialScrollTop = sheet.content.scrollTop;
+
+        // Flush several auto-scroll animation frames to scroll far down into virtualized rows
+        for (let frame = 0; frame < 40; frame += 1) {
+          act(() => animationFrames.flushNextFrame());
+        }
+
+        expect(sheet.content.scrollTop).toBeGreaterThan(initialScrollTop + 500);
+        // Should have selected col 0 across many rows (including rows that scrolled out of view)
+        const expectedRows = Math.floor((sheet.content.scrollTop + 495 - 24) / 188) + 1;
+        expect(screen.getAllByText(`${expectedRows} selected`)[0]).toBeInTheDocument();
+
+        dispatchPointer(window, 'pointerup', { clientX: 120, clientY: 495 });
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+      } finally {
+        animationFrames.restore();
+        sheet.restore();
+      }
+    });
+
+    it('cleans up active drag listeners and auto-scroll rAF on unmount', () => {
+      const animationFrames = mockAnimationFrames();
+      const sheet = setupMeasuredContactSheet(500, { width: 1_200, height: 500 });
+      try {
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 80, clientY: 40 });
+        dispatchPointer(window, 'pointermove', { clientX: 120, clientY: 495 });
+        expect(screen.getByTestId('contact-sheet-marquee')).toBeInTheDocument();
+
+        sheet.unmount();
+        expect(window.cancelAnimationFrame).toHaveBeenCalled();
+
+        // Subsequent window events should not throw after unmount
+        expect(() => {
+          dispatchPointer(window, 'pointermove', { clientX: 200, clientY: 200 });
+          dispatchPointer(window, 'pointerup', { clientX: 200, clientY: 200 });
+        }).not.toThrow();
+      } finally {
+        animationFrames.restore();
+        sheet.restore();
+      }
+    });
+
+    it('suppresses tile click on pointer release after Escape cancels a tile-initiated marquee drag', () => {
+      const onExitGridView = vi.fn(async () => true);
+      const sheet = setupMeasuredContactSheet(14, { onExitGridView });
+      try {
+        fireEvent.click(screen.getByRole('gridcell', { name: '2.jpg' }), { ctrlKey: true });
+        expect(screen.getAllByText('1 selected')[0]).toBeInTheDocument();
+
+        const firstTile = screen.getByRole('gridcell', { name: '0.jpg' });
+        dispatchPointer(firstTile, 'pointerdown', { button: 0, clientX: 80, clientY: 80 });
+        dispatchPointer(window, 'pointermove', { clientX: 240, clientY: 120 });
+        expect(screen.getByTestId('contact-sheet-marquee')).toBeInTheDocument();
+
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(onExitGridView).not.toHaveBeenCalled();
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+
+        // Releasing the held pointer on the tile triggers a browser click that must be suppressed
+        dispatchPointer(window, 'pointerup', { clientX: 80, clientY: 80 });
+        fireEvent.click(firstTile);
+
+        expect(useViewerStore.getState().viewMode).toBe('grid');
+        expect(screen.getAllByText('1 selected')[0]).toBeInTheDocument();
+        expect(screen.getByRole('gridcell', { name: '2.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+        expect(screen.getByRole('gridcell', { name: '0.jpg' })).toHaveAttribute(
+          'aria-selected',
+          'false'
+        );
+      } finally {
+        sheet.restore();
+      }
+    });
+
+    it('stops edge auto-scroll without rescheduling when scrollTop reaches or clamps to the DOM maximum', () => {
+      const animationFrames = mockAnimationFrames();
+      const sheet = setupMeasuredContactSheet(500, { width: 1_200, height: 500 });
+      try {
+        // Simulate DOM scrollHeight smaller than gridLayout.maxScrollTop, already at DOM max (100px)
+        Object.defineProperty(sheet.content, 'scrollHeight', { configurable: true, value: 600 });
+        sheet.content.scrollTop = 100;
+
+        dispatchPointer(sheet.content, 'pointerdown', { button: 0, clientX: 80, clientY: 40 });
+        dispatchPointer(window, 'pointermove', { clientX: 120, clientY: 495 });
+        expect(animationFrames.pendingFrames).toHaveLength(1);
+
+        // Flushing the scheduled frame sees scrollTop === domMaxScrollTop (100) and stops without rescheduling
+        act(() => animationFrames.flushNextFrame());
+        expect(sheet.content.scrollTop).toBe(100);
+        expect(animationFrames.pendingFrames).toHaveLength(0);
+
+        dispatchPointer(window, 'pointerup', { clientX: 120, clientY: 495 });
+      } finally {
+        animationFrames.restore();
+        sheet.restore();
+      }
+    });
+  });
 });

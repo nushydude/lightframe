@@ -666,10 +666,26 @@ body,
 }
 
 .contact-sheet-content {
+  position: relative;
   flex: 1;
   overflow-y: auto;
   padding: 24px;
   scrollbar-gutter: stable;
+}
+
+.contact-sheet-content.is-marquee-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.contact-sheet-marquee {
+  position: absolute;
+  pointer-events: none;
+  z-index: 10;
+  border: 1px solid var(--accent);
+  background: var(--accent-dim);
+  border-radius: 2px;
+  box-sizing: border-box;
 }
 
 .contact-sheet-grid {
