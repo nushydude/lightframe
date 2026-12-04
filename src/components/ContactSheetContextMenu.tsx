@@ -20,6 +20,7 @@ export interface ContactSheetContextMenuProps {
   onOpenInViewer: () => void;
   onFindSimilar?: () => void | Promise<void>;
   onCopyImage: () => void | Promise<void>;
+  onCopyText?: () => void | Promise<void>;
   onCopyFullPath: () => void | Promise<void>;
   onCopySelectedPaths?: () => void | Promise<void>;
   onCopyFilename: () => void | Promise<void>;
@@ -109,14 +110,24 @@ function buildCopySectionItems(props: ContactSheetContextMenuProps): ContextMenu
   const isMultiSelectionTarget = props.bulkTargetCount > 1;
   const items: ContextMenuItemSpec[] = [
     { id: 'copy-image', label: 'Copy Image', icon: 'copy', action: props.onCopyImage },
-    {
-      id: 'copy-path',
-      label: 'Copy Full Path',
-      icon: 'copy',
-      shortcut: isMultiSelectionTarget ? undefined : 'Ctrl+Shift+C',
-      action: props.onCopyFullPath,
-    },
   ];
+
+  if (props.onCopyText) {
+    items.push({
+      id: 'copy-text',
+      label: 'Copy Text from Image',
+      icon: 'file',
+      action: props.onCopyText,
+    });
+  }
+
+  items.push({
+    id: 'copy-path',
+    label: 'Copy Full Path',
+    icon: 'copy',
+    shortcut: isMultiSelectionTarget ? undefined : 'Ctrl+Shift+C',
+    action: props.onCopyFullPath,
+  });
 
   if (isMultiSelectionTarget && props.onCopySelectedPaths) {
     items.push({

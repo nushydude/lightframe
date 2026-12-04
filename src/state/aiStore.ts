@@ -4,6 +4,7 @@ import {
   clearAiEmbeddingCache,
   deleteAiModel,
   downloadAiModel,
+  extractTextFromImage,
   findSimilarImages,
   getAiJobs,
   getAiStatus,
@@ -23,6 +24,8 @@ interface ImageContextMenuState {
 
 type PendingAiRequest =
   { kind: 'findSimilar'; targetPath: string } | { kind: 'semanticSearch'; query: string };
+
+type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
 
 interface SimilarityModeState {
   isActive: boolean;
@@ -58,6 +61,10 @@ function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
   return kind === 'findSimilar' || kind === 'semanticSearch';
 }
 
+function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
+  return isSearchJobKind(kind) || kind === 'extractText';
+}
+
 function recordSupersededJobId(existing: string[], jobId: string): string[] {
   if (existing.includes(jobId)) return existing;
   return [jobId, ...existing].slice(0, MAX_SUPERSEDED_JOB_IDS);
@@ -89,7 +96,7 @@ interface AiStoreState {
   activeJob: AiJobSnapshot | null;
   downloadPromptRequest: PendingAiRequest | null;
   resumeRequestAfterDownload: PendingAiRequest | null;
-  pendingSearchRequest: PendingAiRequest | null;
+  pendingSearchRequest: PendingJobRequest | null;
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
   contextMenu: ImageContextMenuState | null;
@@ -99,6 +106,7 @@ interface AiStoreState {
   applyJobUpdate: (snapshot: AiJobSnapshot) => void;
   requestFindSimilar: (targetPath: string) => Promise<void>;
   requestSemanticSearch: (query: string) => Promise<void>;
+  requestExtractText: (targetPath: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
   startDownloadModel: () => Promise<void>;
@@ -150,14 +158,25 @@ async function startSemanticSearchScan(
   }
 }
 
+async function startExtractTextScan(targetPath: string): Promise<void> {
+  try {
+    await extractTextFromImage(targetPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    notifyAiToast(`Could not extract text: ${message}`, 'error');
+  }
+}
+
 async function startPendingRequest(
-  request: PendingAiRequest,
+  request: PendingJobRequest,
   onMissingModel: (missing: PendingAiRequest) => void
 ): Promise<void> {
   if (request.kind === 'findSimilar') {
     await startFindSimilarScan(request.targetPath, onMissingModel);
-  } else {
+  } else if (request.kind === 'semanticSearch') {
     await startSemanticSearchScan(request.query, onMissingModel);
+  } else {
+    await startExtractTextScan(request.targetPath);
   }
 }
 
@@ -174,7 +193,7 @@ async function queueOrStartSearchRequest(
   }
 
   const existing = get().activeJob;
-  if (existing && isSearchJobKind(existing.kind)) {
+  if (existing && isReplaceableJobKind(existing.kind)) {
     set((state) => ({
       pendingSearchRequest: request,
       supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
@@ -234,7 +253,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       return;
     }
 
-    if (isSearchJobKind(snapshot.kind) && isTerminalJobStatus(snapshot.status)) {
+    if (isReplaceableJobKind(snapshot.kind) && isTerminalJobStatus(snapshot.status)) {
       handleSearchTerminalUpdate(snapshot, get, set);
     }
   },
@@ -261,6 +280,24 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       get,
       set
     );
+  },
+
+  requestExtractText: async (targetPath) => {
+    set({ contextMenu: null });
+    const existing = get().activeJob;
+    if (existing && existing.kind === 'downloadModel') {
+      notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
+      return;
+    }
+    if (existing && isReplaceableJobKind(existing.kind)) {
+      set((state) => ({
+        pendingSearchRequest: { kind: 'extractText', targetPath },
+        supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
+      }));
+      await get().cancelJob(existing.jobId);
+      return;
+    }
+    await startExtractTextScan(targetPath);
   },
 
   confirmDownloadAndContinue: async () => {
@@ -386,6 +423,24 @@ function handleDownloadJobUpdate(
   }
 }
 
+function handleExtractTextTerminalUpdate(snapshot: AiJobSnapshot) {
+  if (snapshot.status === 'completed') {
+    notifyAiToast(
+      snapshot.message ||
+        (snapshot.extractedText ? 'Copied text to clipboard.' : 'No text found in image.'),
+      'info'
+    );
+    return;
+  }
+  if (snapshot.status === 'cancelled') {
+    notifyAiToast('Text extraction cancelled.', 'info');
+    return;
+  }
+  if (snapshot.status === 'failed') {
+    notifyAiToast(snapshot.error || 'Failed to extract text from image.', 'error');
+  }
+}
+
 function handleSearchTerminalUpdate(
   snapshot: AiJobSnapshot,
   get: () => AiStoreState,
@@ -403,6 +458,11 @@ function handleSearchTerminalUpdate(
   }
 
   if (isSuperseded) {
+    return;
+  }
+
+  if (snapshot.kind === 'extractText') {
+    handleExtractTextTerminalUpdate(snapshot);
     return;
   }
 

@@ -773,7 +773,7 @@ export function getFileName(filePath: string): string {
   return lastSlash === -1 ? filePath : filePath.substring(lastSlash + 1);
 }
 
-export type AiJobKind = 'downloadModel' | 'findSimilar' | 'semanticSearch';
+export type AiJobKind = 'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -793,6 +793,7 @@ export interface AiJobSnapshot {
   targetPath?: string | null;
   query?: string | null;
   results?: SimilarityMatch[] | null;
+  extractedText?: string | null;
 }
 
 export interface AiJobStartResponse {
@@ -895,6 +896,14 @@ export async function searchImagesByText(
     sessionId,
     query,
     candidateImageIds,
+  });
+}
+
+export async function extractTextFromImage(targetPath: string): Promise<AiJobStartResponse> {
+  const targetRef = imageReference(targetPath);
+  return invoke<AiJobStartResponse>('extract_text_from_image', {
+    sessionId: targetRef.sessionId,
+    targetImageId: targetRef.imageId,
   });
 }
 

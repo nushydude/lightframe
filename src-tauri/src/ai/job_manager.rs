@@ -165,6 +165,24 @@ impl AiJobHandle {
         }
     }
 
+    pub fn complete_with_text(mut self, message: impl Into<String>, extracted_text: String) {
+        self.finished = true;
+        self.clear_terminate_hook();
+        let message_text = message.into();
+        let snapshot = self.manager.finish_job(&self.job_id, |job| {
+            job.status = AiJobStatus::Completed;
+            job.phase = "Complete".to_string();
+            job.completed = job.total.max(1);
+            job.total = job.total.max(1);
+            job.message = Some(message_text);
+            job.error = None;
+            job.extracted_text = Some(extracted_text);
+        });
+        if let Some(snapshot) = snapshot {
+            self.emit(&snapshot);
+        }
+    }
+
     pub fn finish_cancelled(mut self, message: Option<String>) {
         self.finished = true;
         self.clear_terminate_hook();
@@ -255,6 +273,7 @@ impl AiJobManager {
             target_path,
             query,
             results: None,
+            extracted_text: None,
         };
 
         {

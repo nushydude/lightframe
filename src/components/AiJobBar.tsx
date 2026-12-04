@@ -9,7 +9,7 @@ function formatDownloadMb(bytes: number): string {
 }
 
 function formatProgressLabel(job: AiJobSnapshot): string {
-  if (job.total <= 0) return '';
+  if (job.total <= 0 || job.kind === 'extractText') return '';
   if (job.kind === 'downloadModel') {
     const percent = Math.max(0, Math.min(100, Math.round((job.completed / job.total) * 100)));
     return `${percent}%`;
