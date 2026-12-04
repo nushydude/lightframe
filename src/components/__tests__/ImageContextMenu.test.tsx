@@ -1,0 +1,86 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { ImageContextMenu } from '../ImageContextMenu';
+import { AiJobBar } from '../AiJobBar';
+import { clampMenuPosition } from '../../services/contextMenuPosition';
+import { useAiStore } from '../../state/aiStore';
+import type * as tauriCommands from '../../services/tauriCommands';
+
+vi.mock('../../services/tauriCommands', async () => {
+  const actual = await vi.importActual<typeof tauriCommands>('../../services/tauriCommands');
+  return {
+    ...actual,
+    getAiJobs: vi.fn().mockResolvedValue([]),
+    listenToAiJobUpdates: vi.fn().mockResolvedValue(() => {}),
+  };
+});
+
+describe('ImageContextMenu', () => {
+  beforeEach(() => {
+    useAiStore.setState({ contextMenu: null });
+  });
+
+  it('clamps menu coordinates inside viewport bounds', () => {
+    expect(clampMenuPosition(950, 750, 220, 140, 1000, 800)).toEqual({
+      left: 772,
+      top: 652,
+    });
+    expect(clampMenuPosition(-20, -10, 220, 140, 1000, 800)).toEqual({
+      left: 8,
+      top: 8,
+    });
+  });
+
+  it('renders menu actions, triggers Find similar images, and dismisses on Escape', () => {
+    const requestFindSimilar = vi.fn().mockResolvedValue(undefined);
+    useAiStore.setState({
+      contextMenu: { x: 100, y: 120, imagePath: 'C:\\Photos\\cat.jpg' },
+      requestFindSimilar,
+    });
+
+    render(<ImageContextMenu />);
+    const findBtn = screen.getByRole('menuitem', { name: 'Find similar images' });
+    expect(findBtn).toBeInTheDocument();
+
+    fireEvent.click(findBtn);
+    expect(requestFindSimilar).toHaveBeenCalledWith('C:\\Photos\\cat.jpg');
+    expect(useAiStore.getState().contextMenu).toBeNull();
+
+    const bubbleKeyDown = vi.fn();
+    window.addEventListener('keydown', bubbleKeyDown);
+    try {
+      act(() => {
+        useAiStore.setState({
+          contextMenu: { x: 100, y: 120, imagePath: 'C:\\Photos\\cat.jpg' },
+        });
+      });
+      expect(screen.getByRole('menu', { name: 'Image actions' })).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(useAiStore.getState().contextMenu).toBeNull();
+      expect(bubbleKeyDown).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', bubbleKeyDown);
+    }
+  });
+
+  it('dismisses AiDownloadPrompt on Escape without propagating to bubble-phase listeners', () => {
+    const bubbleKeyDown = vi.fn();
+    window.addEventListener('keydown', bubbleKeyDown);
+    useAiStore.setState({
+      downloadPromptTargetPath: 'C:\\Photos\\cat.jpg',
+      activeJob: null,
+    });
+
+    try {
+      render(<AiJobBar />);
+      expect(
+        screen.getByRole('dialog', { name: 'Download local CPU AI model' })
+      ).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(useAiStore.getState().downloadPromptTargetPath).toBeNull();
+      expect(bubbleKeyDown).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', bubbleKeyDown);
+    }
+  });
+});

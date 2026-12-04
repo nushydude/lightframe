@@ -1,4 +1,6 @@
+import { AiJobBar } from './AiJobBar';
 import { CurationPersistenceAlert } from './CurationPersistenceAlert';
+import { ImageContextMenu } from './ImageContextMenu';
 import { LazySurface } from './LazySurface';
 import { ToastViewport } from './ToastViewport';
 import { UpdateNotification } from './UpdateNotification';
@@ -59,6 +61,8 @@ export function AppOverlays({
         onResetPerformanceTelemetry={onResetPerformanceTelemetry}
       />
       <UpdateNotification />
+      <AiJobBar />
+      <ImageContextMenu />
       <ToastViewport />
       {curationError && !curationErrorDismissed && (
         <CurationPersistenceAlert

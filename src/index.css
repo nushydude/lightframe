@@ -4735,3 +4735,230 @@ body,
 .contact-sheet-quick-preview-nav--next {
   right: var(--nav-arrow-edge-offset);
 }
+
+/* ===== Image Context Menu ===== */
+.image-context-menu {
+  position: fixed;
+  z-index: 1350;
+  min-width: 200px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(18, 22, 30, 0.96);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.image-context-menu-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.image-context-menu-item:hover,
+.image-context-menu-item:focus-visible {
+  background: var(--accent-dim);
+  outline: none;
+}
+
+.image-context-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* ===== CPU AI Job Bar & On-Demand Download Prompt ===== */
+.ai-job-bar {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 1250;
+  width: min(320px, calc(100vw - 32px));
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(16, 20, 28, 0.95);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-primary);
+}
+
+.ai-job-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ai-job-bar-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.ai-job-bar-message {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ai-job-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.ai-job-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 120ms ease-out;
+}
+
+.ai-job-bar-cancel {
+  align-self: flex-end;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ai-job-bar-cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ai-download-prompt-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1360;
+  background: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ai-download-prompt {
+  width: min(440px, 100%);
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface, #161a22);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.ai-download-prompt h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.ai-download-prompt p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.ai-download-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ai-primary-button {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  border-radius: var(--radius-sm);
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ===== Contact Sheet Similarity Mode ===== */
+.contact-sheet-similarity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+}
+
+.similarity-bar-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.similarity-bar-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.similarity-bar-target {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.similarity-bar-count {
+  color: var(--text-secondary);
+}
+
+.similarity-bar-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.similarity-bar-slider-label input[type='range'] {
+  width: 140px;
+  accent-color: var(--accent);
+}
+
+.grid-similarity-badge {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(15, 23, 42, 0.88);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}

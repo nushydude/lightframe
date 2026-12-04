@@ -24,6 +24,7 @@ import {
   type GeneratedCacheCommandScope,
 } from '../services/tauriCommands';
 import { PERFORMANCE_MODE_LABELS } from '../services/performanceMode';
+import { AiSettingsSection } from './AiSettingsSection';
 
 interface RecentFoldersSettingsProps {
   settings: AppSettings;
@@ -578,6 +579,8 @@ export function SettingsPanel() {
           </div>
 
           <SavedViewPresetsSettings settings={settings} updateSettings={updateSettings} />
+
+          <AiSettingsSection />
 
           <RecentFoldersSettings settings={settings} updateSettings={updateSettings} />
 

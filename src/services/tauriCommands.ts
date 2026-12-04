@@ -772,3 +772,104 @@ export function getFileName(filePath: string): string {
   const lastSlash = normalized.lastIndexOf('/');
   return lastSlash === -1 ? filePath : filePath.substring(lastSlash + 1);
 }
+
+export type AiJobKind = 'downloadModel' | 'findSimilar';
+export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+
+export interface SimilarityMatch {
+  path: string;
+  score: number;
+}
+
+export interface AiJobSnapshot {
+  jobId: string;
+  kind: AiJobKind;
+  status: AiJobStatus;
+  phase: string;
+  completed: number;
+  total: number;
+  message?: string | null;
+  error?: string | null;
+  targetPath?: string | null;
+  results?: SimilarityMatch[] | null;
+}
+
+export interface AiJobStartResponse {
+  jobId: string;
+}
+
+export interface AiStatus {
+  ready: boolean;
+  modelInstalled: boolean;
+  runtimeInstalled: boolean;
+  modelId: string;
+  modelName: string;
+  modelPath?: string | null;
+  runtimePath?: string | null;
+  modelSizeBytes: number;
+  runtimeSizeBytes: number;
+  expectedDownloadBytes: number;
+  embeddingCacheSizeBytes: number;
+  embeddingCacheEntries: number;
+  totalDiskUsageBytes: number;
+  executionProvider: string;
+  platformSupported: boolean;
+}
+
+const AI_JOB_UPDATE_EVENT = 'ai-job-update';
+
+export async function getAiStatus(): Promise<AiStatus> {
+  return invoke<AiStatus>('get_ai_status');
+}
+
+export async function getAiJobs(): Promise<AiJobSnapshot[]> {
+  return invoke<AiJobSnapshot[]>('get_ai_jobs');
+}
+
+export async function cancelAiJob(jobId: string): Promise<boolean> {
+  return invoke<boolean>('cancel_ai_job', { jobId });
+}
+
+export async function downloadAiModel(): Promise<AiJobStartResponse> {
+  return invoke<AiJobStartResponse>('download_ai_model');
+}
+
+export async function deleteAiModel(): Promise<AiStatus> {
+  return invoke<AiStatus>('delete_ai_model');
+}
+
+export async function clearAiEmbeddingCache(): Promise<AiStatus> {
+  return invoke<AiStatus>('clear_ai_embedding_cache');
+}
+
+export async function findSimilarImages(
+  targetPath: string,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const targetRef = imageReference(targetPath);
+  const candidateImageIds =
+    candidatePaths && candidatePaths.length > 0
+      ? candidatePaths
+          .map((path) => {
+            try {
+              const ref = imageReference(path);
+              return ref.sessionId === targetRef.sessionId ? ref.imageId : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((id): id is string => id !== null)
+      : undefined;
+
+  return invoke<AiJobStartResponse>('find_similar_images', {
+    sessionId: targetRef.sessionId,
+    targetImageId: targetRef.imageId,
+    candidateImageIds,
+  });
+}
+
+export async function listenToAiJobUpdates(
+  onUpdate: (snapshot: AiJobSnapshot) => void
+): Promise<UnlistenFn> {
+  return listen<AiJobSnapshot>(AI_JOB_UPDATE_EVENT, (event) => onUpdate(event.payload));
+}

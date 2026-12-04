@@ -1,3 +1,4 @@
+mod ai;
 mod animation;
 mod atomic_file;
 mod authority;
@@ -80,6 +81,7 @@ pub fn run() {
         .manage(executor)
         .manage(authority::Authority::default())
         .manage(display_inhibition::DisplayInhibition::default())
+        .manage(ai::job_manager::AiJobManager::default())
         .setup(|app| {
             let settings = commands::read_settings_sync(app.handle()).unwrap_or_default();
             if let Some(main_window) = app.get_webview_window("main") {
@@ -108,6 +110,11 @@ pub fn run() {
 
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 window.app_handle().state::<authority::Authority>().revoke_window("main");
+                if let Some(ai_jobs) =
+                    window.app_handle().try_state::<ai::job_manager::AiJobManager>()
+                {
+                    ai_jobs.cancel_all_jobs();
+                }
                 if let Some(inhibition) =
                     window.app_handle().try_state::<display_inhibition::DisplayInhibition>()
                 {
@@ -170,6 +177,13 @@ pub fn run() {
             authority::commands::get_animation_info,
             authority::commands::get_animation_frame,
             authority::commands::search_folder_captions,
+            ai::commands::get_ai_status,
+            ai::commands::get_ai_jobs,
+            ai::commands::cancel_ai_job,
+            ai::commands::download_ai_model,
+            ai::commands::delete_ai_model,
+            ai::commands::clear_ai_embedding_cache,
+            ai::commands::find_similar_images,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

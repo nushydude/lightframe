@@ -12,6 +12,7 @@ describe('ContactSheetContextMenu', () => {
     const onClose = vi.fn();
     const onQuickPreview = vi.fn();
     const onOpenInViewer = vi.fn();
+    const onFindSimilar = vi.fn();
     const onCopyImage = vi.fn();
     const onCopyFullPath = vi.fn();
     const onCopyFilename = vi.fn();
@@ -33,6 +34,7 @@ describe('ContactSheetContextMenu', () => {
         onClose={onClose}
         onQuickPreview={onQuickPreview}
         onOpenInViewer={onOpenInViewer}
+        onFindSimilar={onFindSimilar}
         onCopyImage={onCopyImage}
         onCopyFullPath={onCopyFullPath}
         onCopyFilename={onCopyFilename}
@@ -54,6 +56,9 @@ describe('ContactSheetContextMenu', () => {
 
     fireEvent.click(screen.getByRole('menuitem', { name: /Open in Viewer/ }));
     expect(onOpenInViewer).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Find similar images/ }));
+    expect(onFindSimilar).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('menuitem', { name: /Copy Image/ }));
     expect(onCopyImage).toHaveBeenCalledTimes(1);

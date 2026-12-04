@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useViewerStore } from '../state/viewerStore';
+import { useAiStore } from '../state/aiStore';
 import { useCurationStore } from '../state/curationStore';
 import { useSettingsStore } from '../state/settingsStore';
 import {
@@ -67,7 +68,9 @@ import type { QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
 import { ContactSheetContextMenu } from './ContactSheetContextMenu';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
+import { SimilarityModeBar } from './SimilarityModeBar';
 import { ToolbarIcon } from './ToolbarIcon';
+import { applySimilarityFilter, formatSimilarityPercent } from '../services/similarityFilter';
 import { isInteractiveTargetOutsideGrid } from '../services/keyboardTarget';
 import { toggleMarkFromUi } from '../services/directCurationActions';
 import {
@@ -252,18 +255,38 @@ export function ContactSheet({
     };
   }, [captionMatchedPaths, curationByPath, normalizedQuery]);
 
+  const similarityMode = useAiStore((state) => state.similarityMode);
+  useEffect(() => {
+    if (!similarityMode.isActive) return;
+    pendingScrollTopRef.current = 0;
+    setScrollTop(0);
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [similarityMode.isActive, similarityMode.targetPath]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
-  const searchResults = useMemo(
+  const baseSearchResults = useMemo(
     () => searchCatalog(normalizedQuery, searchContext),
     [searchCatalog, normalizedQuery, searchContext]
   );
+  const { results: searchResults, scoreByPath: similarityScoreByPath } = useMemo(() => {
+    if (!similarityMode.isActive) {
+      return { results: baseSearchResults, scoreByPath: new Map<string, number>() };
+    }
+    return applySimilarityFilter(
+      baseSearchResults,
+      similarityMode.results,
+      similarityMode.minScore
+    );
+  }, [baseSearchResults, similarityMode]);
   const resultIndexByPath = useMemo(
     () => buildContactSheetResultIndex(searchResults),
     [searchResults]
   );
   const displayedImages = useMemo(
-    () => (normalizedQuery ? searchResults.map(({ image }) => image) : images),
-    [images, normalizedQuery, searchResults]
+    () =>
+      normalizedQuery || similarityMode.isActive ? searchResults.map(({ image }) => image) : images,
+    [images, normalizedQuery, searchResults, similarityMode.isActive]
   );
   const currentResultIndex =
     resultIndexByPath.get(normalizeContactSheetPath(images[currentIndex]?.path ?? '')) ?? -1;
@@ -1568,7 +1591,7 @@ export function ContactSheet({
         <div className="header-left">
           <h2>Contact Sheet</h2>
           <span className="image-count">
-            {normalizedQuery
+            {normalizedQuery || similarityMode.isActive
               ? `${searchResults.length} of ${images.length} images`
               : `${images.length} ${getCurationFilterCountLabel(curationFilter)}`}
           </span>
@@ -2014,6 +2037,7 @@ export function ContactSheet({
           </button>
         </div>
       )}
+      {similarityMode.isActive && <SimilarityModeBar matchCount={searchResults.length} />}
       <div
         className={`contact-sheet-content ${marqueeRect ? 'is-marquee-dragging' : ''}`}
         ref={contentRef}
@@ -2021,8 +2045,12 @@ export function ContactSheet({
         onPointerDown={handleContentPointerDown}
         style={{ overflowAnchor: 'none' }}
       >
-        {searchResults.length === 0 && normalizedQuery ? (
-          <div className="contact-sheet-empty">No filenames match “{searchQuery.trim()}”.</div>
+        {searchResults.length === 0 && (normalizedQuery || similarityMode.isActive) ? (
+          <div className="contact-sheet-empty">
+            {similarityMode.isActive
+              ? 'No images meet the current similarity threshold.'
+              : `No filenames match “${searchQuery.trim()}”.`}
+          </div>
         ) : (
           <div
             className="contact-sheet-grid"
@@ -2111,6 +2139,14 @@ export function ContactSheet({
                         {burstSharpestPaths.has(image.path) ? 'Sharpest' : 'Burst'}
                       </span>
                     )}
+                    {similarityMode.isActive && similarityScoreByPath.has(image.path) && (
+                      <span
+                        className="grid-similarity-badge"
+                        title={`Similarity: ${formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}`}
+                      >
+                        {formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}
+                      </span>
+                    )}
                     {url ? (
                       <img src={url} alt="" draggable={false} />
                     ) : (
@@ -2186,6 +2222,7 @@ export function ContactSheet({
                 setGridPreviewPath(targetPath);
               }}
               onOpenInViewer={() => handleOpenInViewer(targetResult)}
+              onFindSimilar={() => useAiStore.getState().requestFindSimilar(targetPath)}
               onCopyImage={() => copyCurrentImage(targetPath)}
               onCopyFullPath={() => copyCurrentImagePath(targetPath)}
               onCopyFilename={() => copyCurrentImageFileName(targetPath)}
