@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type UIEvent,
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -26,7 +27,20 @@ import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
 import { useBurstGrouping } from '../hooks/useBurstAnalysis';
 import { useProjectorState } from '../hooks/useProjectorState';
 import { FolderSortMenu } from './FolderSortMenu';
-import { selectRangePaths, toggleSelectionPath } from '../services/contactSheetSelection';
+import {
+  applyMarqueeSelection,
+  calculateAutoScrollVelocity,
+  clampMarqueePoint,
+  getIntersectingIndicesInLayout,
+  hasExceededDragThreshold,
+  normalizeMarqueeRect,
+  resolveMarqueeSelectionMode,
+  selectRangePaths,
+  toggleSelectionPath,
+  type MarqueePoint,
+  type MarqueeRect,
+  type MarqueeSelectionMode,
+} from '../services/contactSheetSelection';
 import {
   buildContactSheetResultIndex,
   extractCaptionSearchQuery,
@@ -55,6 +69,7 @@ import { isInteractiveTargetOutsideGrid } from '../services/keyboardTarget';
 import { toggleMarkFromUi } from '../services/directCurationActions';
 import {
   calculateContactSheetLayout,
+  CONTACT_SHEET_HORIZONTAL_PADDING,
   CONTACT_SHEET_TOP_PADDING,
   GRID_THUMBNAIL_MAX_SIZE,
   GRID_THUMBNAIL_MIN_SIZE,
@@ -63,6 +78,17 @@ import {
 
 const THUMBNAIL_PRELOAD_IDLE_DELAY_MS = 100;
 const CAPTION_SEARCH_DEBOUNCE_MS = 250;
+
+interface MarqueeDragSession {
+  pointerId: number | undefined;
+  startClient: MarqueePoint;
+  lastClient: MarqueePoint;
+  startContent: MarqueePoint;
+  baseSelectedPaths: string[];
+  baseLastSelectedIndex: number | null;
+  mode: MarqueeSelectionMode;
+  active: boolean;
+}
 
 interface ContactSheetProps {
   onExitGridView: () => Promise<boolean>;
@@ -118,6 +144,7 @@ export function ContactSheet({
   const [contentWidth, setContentWidth] = useState(0);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<MarqueeRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [captionMatchedPaths, setCaptionMatchedPaths] = useState<ReadonlySet<string> | undefined>(
     undefined
@@ -151,8 +178,17 @@ export function ContactSheet({
     resultCount: 0,
   });
   const searchResultsRef = useRef<ContactSheetSearchResult[]>([]);
+  const selectedPathsRef = useRef<string[]>([]);
+  const lastSelectedIndexRef = useRef<number | null>(null);
+  const marqueeSessionRef = useRef<MarqueeDragSession | null>(null);
+  const marqueeAutoScrollRafRef = useRef<number | null>(null);
+  const marqueeCleanupListenersRef = useRef<(() => void) | null>(null);
+  const suppressClickCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickReleaseCleanupRef = useRef<(() => void) | null>(null);
   const lastRevealedCurrentPathRef = useRef<string | null>(null);
   const initialRevealPendingRef = useRef(true);
+  selectedPathsRef.current = selectedPaths;
+  lastSelectedIndexRef.current = lastSelectedIndex;
   const { handleThumbnailLoaded, isThumbnailConsumerActive } = useThumbnailRefreshSignal();
   const {
     enabled: burstEnabled,
@@ -509,6 +545,312 @@ export function ContactSheet({
     visibleRange.startIndex,
   ]);
 
+  const stopMarqueeAutoScroll = useCallback(() => {
+    if (marqueeAutoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(marqueeAutoScrollRafRef.current);
+      marqueeAutoScrollRafRef.current = null;
+    }
+  }, []);
+
+  const clearSuppressedClick = useCallback(() => {
+    suppressClickCleanupRef.current?.();
+    suppressClickCleanupRef.current = null;
+    suppressClickReleaseCleanupRef.current?.();
+    suppressClickReleaseCleanupRef.current = null;
+  }, []);
+
+  const armSuppressNextClick = useCallback(() => {
+    clearSuppressedClick();
+    const handleClickCapture = (event: globalThis.MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearSuppressedClick();
+    };
+    const timer = window.setTimeout(() => {
+      clearSuppressedClick();
+    }, 0);
+    window.addEventListener('click', handleClickCapture, true);
+    suppressClickCleanupRef.current = () => {
+      window.removeEventListener('click', handleClickCapture, true);
+      window.clearTimeout(timer);
+    };
+  }, [clearSuppressedClick]);
+
+  const armSuppressClickOnRelease = useCallback(
+    (pointerId: number | undefined) => {
+      clearSuppressedClick();
+      const handleRelease = (releaseEvent: PointerEvent) => {
+        if (releaseEvent.pointerId !== pointerId) {
+          return;
+        }
+        armSuppressNextClick();
+      };
+      const handleCancel = (cancelEvent: PointerEvent) => {
+        if (cancelEvent.pointerId !== pointerId) {
+          return;
+        }
+        clearSuppressedClick();
+      };
+      const handleBlur = () => {
+        clearSuppressedClick();
+      };
+      window.addEventListener('pointerup', handleRelease);
+      window.addEventListener('pointercancel', handleCancel);
+      window.addEventListener('blur', handleBlur);
+      suppressClickReleaseCleanupRef.current = () => {
+        window.removeEventListener('pointerup', handleRelease);
+        window.removeEventListener('pointercancel', handleCancel);
+        window.removeEventListener('blur', handleBlur);
+      };
+    },
+    [armSuppressNextClick, clearSuppressedClick]
+  );
+
+  const endMarqueeSession = useCallback(
+    (
+      options: {
+        restoreSelection?: boolean;
+        suppressClick?: boolean;
+        suppressClickOnRelease?: boolean;
+        skipStateUpdate?: boolean;
+      } = {}
+    ) => {
+      const session = marqueeSessionRef.current;
+      marqueeSessionRef.current = null;
+      stopMarqueeAutoScroll();
+      marqueeCleanupListenersRef.current?.();
+      marqueeCleanupListenersRef.current = null;
+
+      if (!options.skipStateUpdate) {
+        setMarqueeRect(null);
+        if (options.restoreSelection && session) {
+          setSelectedPaths(session.baseSelectedPaths);
+          setLastSelectedIndex(session.baseLastSelectedIndex);
+        }
+      }
+      if (options.suppressClick && session?.active) {
+        armSuppressNextClick();
+      } else if (options.suppressClickOnRelease && session?.active) {
+        armSuppressClickOnRelease(session.pointerId);
+      }
+    },
+    [armSuppressClickOnRelease, armSuppressNextClick, stopMarqueeAutoScroll]
+  );
+
+  const updateMarqueeSelection = useCallback((session: MarqueeDragSession) => {
+    const content = contentRef.current;
+    const currentLayout = gridLayoutRef.current;
+    if (!content || !currentLayout) {
+      return;
+    }
+
+    const rect = content.getBoundingClientRect();
+    const measuredWidth = content.clientWidth || gridLayoutInputRef.current.contentWidth;
+    const maxWidth = Math.max(
+      content.scrollWidth,
+      measuredWidth,
+      currentLayout.itemSize + CONTACT_SHEET_HORIZONTAL_PADDING
+    );
+    const maxHeight = Math.max(
+      content.scrollHeight,
+      content.clientHeight,
+      currentLayout.totalContentHeight
+    );
+    const currentContent = clampMarqueePoint(
+      {
+        x: session.lastClient.x - rect.left + content.scrollLeft,
+        y: session.lastClient.y - rect.top + content.scrollTop,
+      },
+      maxWidth,
+      maxHeight
+    );
+    const nextRect = normalizeMarqueeRect(session.startContent, currentContent);
+    setMarqueeRect(nextRect);
+
+    const results = searchResultsRef.current;
+    const intersectingIndices = getIntersectingIndicesInLayout(
+      nextRect,
+      currentLayout,
+      measuredWidth,
+      results.length
+    );
+    const intersectingPaths = intersectingIndices.map((index) => results[index].image.path);
+    setSelectedPaths(
+      applyMarqueeSelection(session.baseSelectedPaths, intersectingPaths, session.mode)
+    );
+    if (intersectingIndices.length > 0) {
+      setLastSelectedIndex(intersectingIndices[intersectingIndices.length - 1]);
+    } else if (session.mode === 'replace') {
+      setLastSelectedIndex(null);
+    }
+  }, []);
+
+  const startMarqueeAutoScrollIfNeeded = useCallback(() => {
+    if (marqueeAutoScrollRafRef.current !== null) {
+      return;
+    }
+
+    const step = () => {
+      marqueeAutoScrollRafRef.current = null;
+      const session = marqueeSessionRef.current;
+      const content = contentRef.current;
+      if (!session?.active || !content) {
+        return;
+      }
+
+      const rect = content.getBoundingClientRect();
+      const velocity = calculateAutoScrollVelocity(session.lastClient.y, rect.top, rect.bottom);
+      if (velocity === 0) {
+        return;
+      }
+
+      const domMaxScrollTop = content.scrollHeight - content.clientHeight;
+      const maxScrollTop =
+        content.scrollHeight > 0
+          ? Math.max(0, domMaxScrollTop)
+          : (gridLayoutRef.current?.maxScrollTop ?? 0);
+      const previousScrollTop = content.scrollTop;
+      const nextScrollTop = Math.max(0, Math.min(maxScrollTop, previousScrollTop + velocity));
+      if (nextScrollTop === previousScrollTop) {
+        return;
+      }
+
+      content.scrollTop = nextScrollTop;
+      const appliedScrollTop = content.scrollTop;
+      if (appliedScrollTop === previousScrollTop) {
+        return;
+      }
+
+      pendingScrollTopRef.current = appliedScrollTop;
+      setScrollTop(appliedScrollTop);
+      updateMarqueeSelection(session);
+      marqueeAutoScrollRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    const session = marqueeSessionRef.current;
+    const content = contentRef.current;
+    if (!session?.active || !content) {
+      return;
+    }
+    const rect = content.getBoundingClientRect();
+    if (calculateAutoScrollVelocity(session.lastClient.y, rect.top, rect.bottom) !== 0) {
+      marqueeAutoScrollRafRef.current = window.requestAnimationFrame(step);
+    }
+  }, [updateMarqueeSelection]);
+
+  const handleContentPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    clearSuppressedClick();
+    if (event.button !== 0 || event.isPrimary === false) {
+      return;
+    }
+
+    const content = contentRef.current;
+    const currentLayout = gridLayoutRef.current;
+    if (!content || !currentLayout || searchResultsRef.current.length === 0) {
+      return;
+    }
+
+    const rect = content.getBoundingClientRect();
+    const localX = event.clientX - rect.left;
+    const localY = event.clientY - rect.top;
+    if (
+      (content.clientWidth > 0 && localX > content.clientWidth) ||
+      (content.clientHeight > 0 && localY > content.clientHeight)
+    ) {
+      return;
+    }
+
+    endMarqueeSession();
+
+    const measuredWidth = content.clientWidth || gridLayoutInputRef.current.contentWidth;
+    const maxWidth = Math.max(
+      content.scrollWidth,
+      measuredWidth,
+      currentLayout.itemSize + CONTACT_SHEET_HORIZONTAL_PADDING
+    );
+    const maxHeight = Math.max(
+      content.scrollHeight,
+      content.clientHeight,
+      currentLayout.totalContentHeight
+    );
+    const startClient: MarqueePoint = { x: event.clientX, y: event.clientY };
+    const startContent = clampMarqueePoint(
+      {
+        x: localX + content.scrollLeft,
+        y: localY + content.scrollTop,
+      },
+      maxWidth,
+      maxHeight
+    );
+    const session: MarqueeDragSession = {
+      pointerId: event.pointerId,
+      startClient,
+      lastClient: startClient,
+      startContent,
+      baseSelectedPaths: [...selectedPathsRef.current],
+      baseLastSelectedIndex: lastSelectedIndexRef.current,
+      mode: resolveMarqueeSelectionMode(event),
+      active: false,
+    };
+    marqueeSessionRef.current = session;
+
+    const handlePointerMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      session.lastClient = { x: moveEvent.clientX, y: moveEvent.clientY };
+      if (!session.active) {
+        if (!hasExceededDragThreshold(session.startClient, session.lastClient)) {
+          return;
+        }
+        session.active = true;
+        window.getSelection?.()?.removeAllRanges?.();
+      }
+      updateMarqueeSelection(session);
+      startMarqueeAutoScrollIfNeeded();
+    };
+
+    const handlePointerUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      endMarqueeSession({ suppressClick: session.active });
+    };
+
+    const handlePointerCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      endMarqueeSession({ restoreSelection: session.active });
+    };
+
+    const handleWindowBlur = () => {
+      endMarqueeSession();
+    };
+
+    const handleEscapeKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === 'Escape' && session.active) {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        keyEvent.stopImmediatePropagation();
+        endMarqueeSession({ restoreSelection: true, suppressClickOnRelease: true });
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('keydown', handleEscapeKeyDown, true);
+    marqueeCleanupListenersRef.current = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('keydown', handleEscapeKeyDown, true);
+    };
+  };
+
   useEffect(() => {
     const owner = thumbnailOwnerRef.current;
     return () => {
@@ -516,8 +858,10 @@ export function ContactSheet({
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
       }
+      endMarqueeSession({ skipStateUpdate: true });
+      clearSuppressedClick();
     };
-  }, []);
+  }, [clearSuppressedClick, endMarqueeSession]);
 
   useEffect(() => {
     const visiblePaths = new Set(searchResults.map(({ image }) => image.path));
@@ -1532,9 +1876,10 @@ export function ContactSheet({
         </div>
       )}
       <div
-        className="contact-sheet-content"
+        className={`contact-sheet-content ${marqueeRect ? 'is-marquee-dragging' : ''}`}
         ref={contentRef}
         onScroll={handleScroll}
+        onPointerDown={handleContentPointerDown}
         style={{ overflowAnchor: 'none' }}
       >
         {searchResults.length === 0 && normalizedQuery ? (
@@ -1641,6 +1986,19 @@ export function ContactSheet({
               <div className="grid-spacer" style={{ height: visibleRange.bottomHeight }} />
             )}
           </div>
+        )}
+        {marqueeRect && (
+          <div
+            className="contact-sheet-marquee"
+            data-testid="contact-sheet-marquee"
+            aria-hidden="true"
+            style={{
+              left: `${marqueeRect.left}px`,
+              top: `${marqueeRect.top}px`,
+              width: `${marqueeRect.width}px`,
+              height: `${marqueeRect.height}px`,
+            }}
+          />
         )}
       </div>
     </div>
