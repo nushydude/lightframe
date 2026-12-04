@@ -28,6 +28,8 @@ export interface KeyboardHandlers {
   toggleFavoriteCurrent: () => void;
   toggleMarkedCurrent: () => void;
   setRatingCurrent: (rating: number) => void;
+  navigateHistoryBack?: () => boolean | void | Promise<boolean | void>;
+  navigateHistoryForward?: () => boolean | void | Promise<boolean | void>;
 }
 
 export interface ApplicationShortcutContext {
@@ -267,11 +269,35 @@ function dispatchRatingShortcut(
   return false;
 }
 
+function dispatchViewHistoryShortcut(
+  event: KeyboardEvent,
+  context: ApplicationShortcutContext
+): boolean {
+  if (!event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) {
+    return false;
+  }
+  if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    void context.handlers.navigateHistoryBack?.();
+    return true;
+  }
+  if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    void context.handlers.navigateHistoryForward?.();
+    return true;
+  }
+  return false;
+}
+
 function dispatchDirectApplicationShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
 ): boolean {
-  return dispatchCurationActionShortcut(event, context) || dispatchRatingShortcut(event, context);
+  return (
+    dispatchViewHistoryShortcut(event, context) ||
+    dispatchCurationActionShortcut(event, context) ||
+    dispatchRatingShortcut(event, context)
+  );
 }
 
 /** Handles shortcuts owned by the application shell rather than the viewer. */

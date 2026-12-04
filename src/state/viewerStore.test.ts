@@ -1078,4 +1078,101 @@ describe('viewerStore', () => {
     expect(state.markedPaths).toEqual([]);
     expect(state.pendingEditsByPath).toEqual({});
   });
+
+  it('records view history across viewer, grid, quick preview, and compare modes and navigates back/forward', () => {
+    const images = [
+      {
+        image_id: 'a',
+        path: 'c:/hist/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1',
+      },
+      {
+        image_id: 'b',
+        path: 'c:/hist/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '2',
+      },
+    ];
+    useViewerStore.getState().setImages(images);
+    useViewerStore.getState().setCurrentIndex(0);
+
+    // viewer(a) -> grid(a) -> quick preview(b) -> viewer(b) -> compare(b)
+    useViewerStore.getState().setViewMode('grid');
+    useViewerStore.getState().setCurrentIndex(1);
+    useViewerStore.getState().setGridPreviewPath('c:/hist/b.jpg');
+    useViewerStore.getState().setViewMode('viewer');
+    expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+    expect(useViewerStore.getState().enterCompareMode()).toBe(true);
+
+    // Back -> viewer(b)
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/hist/b.jpg');
+
+    // Back -> grid quick preview(b)
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBe('c:/hist/b.jpg');
+
+    // Back -> grid(b, no preview)
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+
+    // Back -> viewer(a)
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/hist/a.jpg');
+
+    // Boundary
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(false);
+
+    // Forward -> grid
+    expect(useViewerStore.getState().navigateViewHistory('forward')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+
+    // Forward -> quick preview(b)
+    expect(useViewerStore.getState().navigateViewHistory('forward')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBe('c:/hist/b.jpg');
+  });
+
+  it('gracefully falls back when a historical image path was deleted', () => {
+    const images = [
+      {
+        image_id: 'a',
+        path: 'c:/hist/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1',
+      },
+      {
+        image_id: 'b',
+        path: 'c:/hist/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '2',
+      },
+    ];
+    useViewerStore.getState().setImages(images);
+    useViewerStore.getState().setCurrentIndex(0);
+    useViewerStore.getState().setViewMode('grid');
+    useViewerStore.getState().setGridPreviewPath('c:/hist/b.jpg');
+    useViewerStore.getState().setViewMode('viewer');
+
+    useViewerStore.getState().removeImagesByPaths(['c:/hist/b.jpg']);
+
+    expect(useViewerStore.getState().navigateViewHistory('back')).toBe(true);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+    expect(useViewerStore.getState().currentImagePath).toBe('c:/hist/a.jpg');
+  });
 });

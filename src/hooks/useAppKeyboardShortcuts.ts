@@ -22,6 +22,8 @@ export function useAppKeyboardShortcuts({
   openCommandPalette,
   togglePerformanceTelemetry,
   handleExitGridView,
+  navigateHistoryBack,
+  navigateHistoryForward,
   toggleFavorite,
   setRating,
 }: {
@@ -37,6 +39,8 @@ export function useAppKeyboardShortcuts({
   openCommandPalette: KeyboardHandlers['openCommandPalette'];
   togglePerformanceTelemetry: KeyboardHandlers['togglePerformanceTelemetry'];
   handleExitGridView: () => Promise<boolean>;
+  navigateHistoryBack?: KeyboardHandlers['navigateHistoryBack'];
+  navigateHistoryForward?: KeyboardHandlers['navigateHistoryForward'];
   toggleFavorite: (path: string) => Promise<unknown>;
   setRating: (path: string, rating: number) => Promise<unknown>;
 }) {
@@ -81,6 +85,10 @@ export function useAppKeyboardShortcuts({
       const path = useViewerStore.getState().currentImagePath;
       if (path) void setRating(path, rating);
     },
+    navigateHistoryBack:
+      navigateHistoryBack ?? (() => useViewerStore.getState().navigateViewHistory('back')),
+    navigateHistoryForward:
+      navigateHistoryForward ?? (() => useViewerStore.getState().navigateViewHistory('forward')),
   };
 
   useKeyboardShortcuts(handlers);

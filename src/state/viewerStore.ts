@@ -29,6 +29,14 @@ import {
   type NormalizedCropRect,
 } from '../services/cropMath';
 import { confirmAndOverwriteCrop } from '../services/cropOverwrite';
+import {
+  createViewNavigationHistory,
+  peekViewHistory,
+  pushViewHistory,
+  stepViewHistory,
+  type ViewHistoryEntry,
+  type ViewNavigationHistoryState,
+} from '../services/viewNavigationHistory';
 
 export type ZoomMode = 'fit' | 'fill' | 'actual' | 'custom';
 type ViewMode = 'viewer' | 'grid' | 'compare';
@@ -261,6 +269,8 @@ interface ViewerState {
   showPerformanceTelemetry: boolean;
   errorMessage: string | null;
   viewMode: ViewMode;
+  gridPreviewPath: string | null;
+  viewHistory: ViewNavigationHistoryState;
   gridThumbnailSize: number;
   showOnlyFavorites: boolean;
   curationFilter: CurationFilter;
@@ -335,6 +345,9 @@ interface ViewerState {
   setError: (msg: string | null) => void;
   saveRotation: () => Promise<void>;
   setViewMode: (mode: ViewMode) => void;
+  setGridPreviewPath: (path: string | null, options?: { recordHistory?: boolean }) => void;
+  peekViewHistoryTarget: (direction: 'back' | 'forward') => ViewHistoryEntry | null;
+  navigateViewHistory: (direction: 'back' | 'forward') => boolean;
   setGridThumbnailSize: (size: number) => void;
   enterCompareMode: () => boolean;
   exitCompareMode: () => void;
@@ -378,6 +391,8 @@ const initialState = {
   cacheBuster: 0,
   loadGeneration: 0,
   viewMode: 'viewer' as ViewMode,
+  gridPreviewPath: null as string | null,
+  viewHistory: createViewNavigationHistory(),
   gridThumbnailSize: GRID_THUMBNAIL_DEFAULT_SIZE,
   showOnlyFavorites: false,
   curationFilter: 'all' as CurationFilter,
@@ -419,6 +434,124 @@ function compareZoomResetState(): Pick<ViewerState, 'zoomMode' | 'zoomLevel' | '
     zoomLevel: 1,
     panX: 0,
     panY: 0,
+  };
+}
+
+function buildViewHistoryEntry(
+  viewMode: ViewMode,
+  imagePath: string | null,
+  gridPreviewPath: string | null
+): ViewHistoryEntry {
+  return {
+    viewMode,
+    imagePath,
+    gridPreviewPath: viewMode === 'grid' ? gridPreviewPath : null,
+  };
+}
+
+function recordViewHistoryTransition(
+  state: Pick<ViewerState, 'viewMode' | 'currentImagePath' | 'gridPreviewPath' | 'viewHistory'>,
+  nextEntry: ViewHistoryEntry
+): ViewNavigationHistoryState {
+  const currentEntry = buildViewHistoryEntry(
+    state.viewMode,
+    state.currentImagePath,
+    state.gridPreviewPath
+  );
+  let baseHistory = state.viewHistory;
+  if (baseHistory.entries.length === 0) {
+    baseHistory = createViewNavigationHistory(currentEntry);
+  } else if (baseHistory.index >= 0 && baseHistory.index < baseHistory.entries.length) {
+    const active = baseHistory.entries[baseHistory.index];
+    if (
+      active.viewMode === currentEntry.viewMode &&
+      active.gridPreviewPath === currentEntry.gridPreviewPath &&
+      active.imagePath !== currentEntry.imagePath
+    ) {
+      const updatedEntries = [...baseHistory.entries];
+      updatedEntries[baseHistory.index] = currentEntry;
+      baseHistory = { entries: updatedEntries, index: baseHistory.index };
+    }
+  }
+  return pushViewHistory(baseHistory, nextEntry);
+}
+
+function resolveHistoryImageIndex(state: ViewerState, targetPath: string | null): number {
+  if (targetPath) {
+    const matchedIndex = state.images.findIndex((image) => image.path === targetPath);
+    if (matchedIndex >= 0) {
+      return matchedIndex;
+    }
+  }
+  if (isValidImageIndex(state.currentIndex, state.images.length)) {
+    return state.currentIndex;
+  }
+  return state.images.length > 0 ? 0 : -1;
+}
+
+function resolveHistoryViewModeAndCompare(
+  state: ViewerState,
+  requestedMode: ViewMode,
+  nextCurrentIndex: number
+): { viewMode: ViewMode; compareUpdates: Partial<ViewerState> } {
+  if (requestedMode !== 'compare') {
+    return { viewMode: requestedMode, compareUpdates: {} };
+  }
+
+  const compareState = resolveCompareStateForImages(
+    state.images,
+    state.images,
+    nextCurrentIndex,
+    nextCurrentIndex,
+    state.compareSecondaryIndex,
+    'secondary'
+  );
+  if (compareState.compareSecondaryIndex === -1) {
+    return { viewMode: 'viewer', compareUpdates: {} };
+  }
+
+  return {
+    viewMode: 'compare',
+    compareUpdates: {
+      comparePrimaryIndex: compareState.comparePrimaryIndex,
+      compareSecondaryIndex: compareState.compareSecondaryIndex,
+      compareFocusedPane: compareState.compareFocusedPane,
+    },
+  };
+}
+
+function resolveHistoryTargetPatch(
+  state: ViewerState,
+  target: ViewHistoryEntry,
+  nextHistoryState: ViewNavigationHistoryState
+): Partial<ViewerState> {
+  const nextCurrentIndex = resolveHistoryImageIndex(state, target.imagePath);
+  const nextCurrentPath =
+    nextCurrentIndex >= 0 ? (state.images[nextCurrentIndex]?.path ?? null) : null;
+  const { viewMode: resolvedViewMode, compareUpdates } = resolveHistoryViewModeAndCompare(
+    state,
+    target.viewMode,
+    nextCurrentIndex
+  );
+  const canRestorePreview =
+    resolvedViewMode === 'grid' &&
+    Boolean(target.gridPreviewPath) &&
+    state.images.some((image) => image.path === target.gridPreviewPath);
+  const editFields = getEditFieldsForPath(nextCurrentPath, state.pendingEditsByPath);
+  const leavingCompare = state.viewMode === 'compare' && resolvedViewMode !== 'compare';
+
+  return {
+    viewMode: resolvedViewMode,
+    gridPreviewPath: canRestorePreview ? target.gridPreviewPath : null,
+    viewHistory: nextHistoryState,
+    currentIndex: nextCurrentIndex,
+    currentImagePath: nextCurrentPath,
+    isCropMode: false,
+    cropRect: resolvedViewMode === 'grid' ? null : editFields.cropRect,
+    pendingCropPreview: resolvedViewMode === 'grid' ? null : editFields.pendingCropPreview,
+    rotation: resolvedViewMode === 'grid' ? state.rotation : editFields.rotation,
+    ...(leavingCompare ? compareZoomResetState() : {}),
+    ...compareUpdates,
   };
 }
 
@@ -559,6 +692,10 @@ function getFilteredImagesState(
     comparePrimaryIndex: compareState.comparePrimaryIndex,
     compareSecondaryIndex: compareState.compareSecondaryIndex,
     compareFocusedPane: compareState.compareFocusedPane,
+    gridPreviewPath:
+      state.gridPreviewPath && nextImages.some((image) => image.path === state.gridPreviewPath)
+        ? state.gridPreviewPath
+        : null,
   };
 
   if (nextImages.length === 0) {
@@ -688,7 +825,16 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       if (previous && previous !== snapshot.sessionId && getCurrentWindow().label === 'main')
         void closeFolderSession(previous).catch(() => undefined);
       const sameSession = previous === snapshot.sessionId;
-      set({ sessionId: snapshot.sessionId, folderPath: snapshot.folderPath });
+      set(
+        sameSession
+          ? { sessionId: snapshot.sessionId, folderPath: snapshot.folderPath }
+          : {
+              sessionId: snapshot.sessionId,
+              folderPath: snapshot.folderPath,
+              gridPreviewPath: null,
+              viewHistory: createViewNavigationHistory(),
+            }
+      );
       get().setImages(snapshot.images);
       if (!sameSession) {
         const visibleImages = get().images;
@@ -1002,6 +1148,7 @@ export const useViewerStore = create<ViewerState>((set, get) => {
               cropRect: null,
               pendingCropPreview: null,
               isCropMode: false,
+              gridPreviewPath: null,
               viewMode: currentState.viewMode === 'compare' ? 'viewer' : currentState.viewMode,
             };
           });
@@ -1282,8 +1429,14 @@ export const useViewerStore = create<ViewerState>((set, get) => {
     setViewMode: (mode) =>
       set((state) => {
         if (mode === 'grid') {
+          const nextPreviewPath = state.viewMode === 'grid' ? state.gridPreviewPath : null;
           return {
             viewMode: mode,
+            gridPreviewPath: nextPreviewPath,
+            viewHistory: recordViewHistoryTransition(
+              state,
+              buildViewHistoryEntry(mode, state.currentImagePath, nextPreviewPath)
+            ),
             isCropMode: false,
             cropRect: null,
             pendingCropPreview: null,
@@ -1307,6 +1460,11 @@ export const useViewerStore = create<ViewerState>((set, get) => {
           const editFields = getEditFieldsForPath(primaryPath, state.pendingEditsByPath);
           return {
             viewMode: mode,
+            gridPreviewPath: null,
+            viewHistory: recordViewHistoryTransition(
+              state,
+              buildViewHistoryEntry(mode, primaryPath, null)
+            ),
             currentIndex: compareState.comparePrimaryIndex,
             currentImagePath: primaryPath,
             comparePrimaryIndex: compareState.comparePrimaryIndex,
@@ -1322,6 +1480,11 @@ export const useViewerStore = create<ViewerState>((set, get) => {
         const editFields = getEditFieldsForPath(state.currentImagePath, state.pendingEditsByPath);
         return {
           viewMode: mode,
+          gridPreviewPath: null,
+          viewHistory: recordViewHistoryTransition(
+            state,
+            buildViewHistoryEntry(mode, state.currentImagePath, null)
+          ),
           isCropMode: false,
           cropRect: editFields.cropRect,
           pendingCropPreview: editFields.pendingCropPreview,
@@ -1329,6 +1492,43 @@ export const useViewerStore = create<ViewerState>((set, get) => {
           ...(state.viewMode === 'compare' ? compareZoomResetState() : {}),
         };
       }),
+
+    setGridPreviewPath: (path, options) =>
+      set((state) => {
+        if (state.viewMode !== 'grid') {
+          return state.gridPreviewPath === null ? {} : { gridPreviewPath: null };
+        }
+
+        const nextPreviewPath =
+          path && state.images.some((image) => image.path === path) ? path : null;
+        if (nextPreviewPath === state.gridPreviewPath) {
+          return {};
+        }
+
+        const recordHistory = options?.recordHistory !== false;
+        const nextEntry = buildViewHistoryEntry(
+          'grid',
+          nextPreviewPath ?? state.currentImagePath,
+          nextPreviewPath
+        );
+        return {
+          gridPreviewPath: nextPreviewPath,
+          ...(recordHistory ? { viewHistory: recordViewHistoryTransition(state, nextEntry) } : {}),
+        };
+      }),
+
+    peekViewHistoryTarget: (direction) => peekViewHistory(get().viewHistory, direction),
+
+    navigateViewHistory: (direction) => {
+      const state = get();
+      const stepped = stepViewHistory(state.viewHistory, direction);
+      if (!stepped) {
+        return false;
+      }
+
+      set(resolveHistoryTargetPatch(state, stepped.target, stepped.nextState));
+      return true;
+    },
 
     setGridThumbnailSize: (size) => set({ gridThumbnailSize: clampGridThumbnailSize(size) }),
 
@@ -1350,6 +1550,11 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       const editFields = getEditFieldsForPath(primaryPath, state.pendingEditsByPath);
       set({
         viewMode: 'compare',
+        gridPreviewPath: null,
+        viewHistory: recordViewHistoryTransition(
+          state,
+          buildViewHistoryEntry('compare', primaryPath, null)
+        ),
         currentIndex: compareState.comparePrimaryIndex,
         currentImagePath: primaryPath,
         comparePrimaryIndex: compareState.comparePrimaryIndex,
@@ -1385,6 +1590,11 @@ export const useViewerStore = create<ViewerState>((set, get) => {
         const editFields = getEditFieldsForPath(nextCurrentPath, state.pendingEditsByPath);
         return {
           viewMode: 'viewer',
+          gridPreviewPath: null,
+          viewHistory: recordViewHistoryTransition(
+            state,
+            buildViewHistoryEntry('viewer', nextCurrentPath, null)
+          ),
           currentIndex: nextCurrentIndex,
           currentImagePath: nextCurrentPath,
           comparePrimaryIndex: nextCurrentIndex,

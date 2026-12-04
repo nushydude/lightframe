@@ -249,7 +249,9 @@ export function useAppViewerActions({
     async (event: ReactMouseEvent) => {
       const target = event.target as HTMLElement;
       if (
-        target.closest('button, .settings-panel, .top-bar, .bottom-controls') ||
+        target.closest(
+          'button, .settings-panel, .top-bar, .bottom-controls, .contact-sheet-overlay, .contact-sheet-quick-preview'
+        ) ||
         !currentImagePath
       )
         return;
@@ -326,6 +328,31 @@ export function useAppViewerActions({
     [isProjectorOpen, refreshProjectorState]
   );
 
+  const handleNavigateViewHistory = useCallback(
+    async (direction: 'back' | 'forward') => {
+      const store = useViewerStore.getState();
+      const target = store.peekViewHistoryTarget(direction);
+      if (!target) {
+        return false;
+      }
+
+      if (store.viewMode === 'grid' && target.viewMode !== 'grid' && isProjectorOpen) {
+        const confirmed = await confirm('Leaving grid view will close projector mode. Continue?', {
+          title: 'Projector mode',
+          kind: 'warning',
+        });
+        if (!confirmed) {
+          return false;
+        }
+        await closeSecondaryWindow();
+        await refreshProjectorState();
+      }
+
+      return useViewerStore.getState().navigateViewHistory(direction);
+    },
+    [isProjectorOpen, refreshProjectorState]
+  );
+
   const handleStartSlideshow = useCallback(async () => {
     const state = useViewerStore.getState();
     if (state.viewMode === 'grid' && !(await handleExitGridView())) return;
@@ -373,6 +400,7 @@ export function useAppViewerActions({
     handleToggleProjector,
     handleCloseProjectorWindow,
     handleExitGridView,
+    handleNavigateViewHistory,
     handleStartSlideshow,
     commandPaletteCommands,
   };

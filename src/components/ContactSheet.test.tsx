@@ -16,6 +16,7 @@ import { useAppKeyboardShortcuts } from '../hooks/useAppKeyboardShortcuts';
 
 const {
   copyCurrentImageMock,
+  copyCurrentImageFileNameMock,
   copyCurrentImagePathMock,
   deleteImagesMock,
   deleteCurrentImageMock,
@@ -30,8 +31,11 @@ const {
   preloadThumbnailsMock,
   writeImageCurationMock,
   writeImageCurationBatchMock,
+  getPreviewAssetMock,
+  requestFullAssetMock,
 } = vi.hoisted(() => ({
   copyCurrentImageMock: vi.fn(async () => undefined),
+  copyCurrentImageFileNameMock: vi.fn(async () => undefined),
   copyCurrentImagePathMock: vi.fn(async () => undefined),
   deleteImagesMock: vi.fn(async () => undefined),
   deleteCurrentImageMock: vi.fn(async () => undefined),
@@ -49,6 +53,8 @@ const {
   preloadThumbnailsMock: vi.fn(),
   writeImageCurationMock: vi.fn(async () => undefined),
   writeImageCurationBatchMock: vi.fn((): Promise<void> => Promise.resolve()),
+  getPreviewAssetMock: vi.fn(async (path: string) => `blob:preview:${path}`),
+  requestFullAssetMock: vi.fn(async (path: string) => `asset://full:${path}`),
 }));
 
 const projectorState = vi.hoisted(() => ({
@@ -85,12 +91,15 @@ vi.mock('../services/tauriCommands', () => ({
 }));
 
 vi.mock('../services/imageAssetCache', () => ({
+  getPreviewAsset: getPreviewAssetMock,
   invalidateImageAsset: vi.fn(),
+  requestFullAsset: requestFullAssetMock,
 }));
 
 vi.mock('../services/viewerActions', () => ({
   chooseQuickDestinationFolder: chooseQuickDestinationFolderMock,
   copyCurrentImage: copyCurrentImageMock,
+  copyCurrentImageFileName: copyCurrentImageFileNameMock,
   copyCurrentImagePath: copyCurrentImagePathMock,
   deleteImages: deleteImagesMock,
   deleteCurrentImage: deleteCurrentImageMock,
@@ -531,7 +540,7 @@ describe('ContactSheet', () => {
     keyboard.unmount();
   });
 
-  it('preserves no-anchor Shift-click selection behavior while marking mode is enabled', () => {
+  it('stays in grid view on no-anchor Shift-click selection while marking mode is enabled', () => {
     const images = createContactSheetImages(2);
     useViewerStore.setState({
       currentIndex: 0,
@@ -556,7 +565,11 @@ describe('ContactSheet', () => {
 
     expect(useViewerStore.getState().markedPaths).toEqual([]);
     expect(useViewerStore.getState().currentIndex).toBe(1);
-    expect(useViewerStore.getState().viewMode).toBe('viewer');
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(screen.getByRole('gridcell', { name: '1.jpg' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
   });
 
   it('marks and unmarks a selected snapshot without removing marks outside the search', () => {
@@ -864,6 +877,11 @@ describe('ContactSheet', () => {
     fireEvent.change(input, { target: { value: 'target' } });
     expect(screen.getByText('1 of 3 images')).toBeInTheDocument();
     fireEvent.click(screen.getByText('target.png'));
+    expect(useViewerStore.getState().currentIndex).toBe(2);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBe('target');
+
+    fireEvent.doubleClick(screen.getByRole('gridcell', { name: 'target.png' }));
     expect(useViewerStore.getState().currentIndex).toBe(2);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
@@ -2010,7 +2028,7 @@ describe('ContactSheet', () => {
       }
     });
 
-    it('preserves ordinary clicks when movement stays within the drag threshold', () => {
+    it('preserves ordinary clicks when movement stays within the drag threshold', async () => {
       const sheet = setupMeasuredContactSheet(6);
       try {
         const tile = screen.getByRole('gridcell', { name: '1.jpg' });
@@ -2019,7 +2037,11 @@ describe('ContactSheet', () => {
         dispatchPointer(window, 'pointerup', { clientX: 253, clientY: 83 });
         fireEvent.click(tile);
 
-        expect(useViewerStore.getState().viewMode).toBe('viewer');
+        expect(
+          await screen.findByRole('dialog', { name: 'Quick preview: 1.jpg' })
+        ).toBeInTheDocument();
+        expect(useViewerStore.getState().viewMode).toBe('grid');
+        expect(useViewerStore.getState().gridPreviewPath).toBe('C:/images/1.jpg');
         expect(useViewerStore.getState().currentIndex).toBe(1);
       } finally {
         sheet.restore();
@@ -2248,5 +2270,147 @@ describe('ContactSheet', () => {
         sheet.restore();
       }
     });
+  });
+
+  it('opens Quick Preview on single-click without clearing Ctrl+Click selection and opens Viewer on double-click', async () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+    fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+    expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('gridcell', { name: '2.jpg' }));
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(useViewerStore.getState().gridPreviewPath).toBe('C:/images/2.jpg');
+    expect(screen.getByRole('dialog', { name: 'Quick preview: 2.jpg' })).toBeInTheDocument();
+    expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Quick preview: 2.jpg' })).not.toBeInTheDocument();
+    expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+
+    fireEvent.doubleClick(screen.getByRole('gridcell', { name: '2.jpg' }));
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
+    expect(useViewerStore.getState().currentIndex).toBe(2);
+  });
+
+  it('opens a tile context menu on right-click without modifying selection and follows Escape precedence', async () => {
+    const images = createContactSheetImages(3);
+    const onExitGridView = vi.fn(async () => true);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={onExitGridView}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('gridcell', { name: '0.jpg' }), { ctrlKey: true });
+    fireEvent.click(screen.getByRole('gridcell', { name: '1.jpg' }), { ctrlKey: true });
+
+    // Right-clicking an unselected tile preserves selection and targets that tile.
+    fireEvent.contextMenu(screen.getByRole('gridcell', { name: '2.jpg' }), {
+      clientX: 120,
+      clientY: 140,
+    });
+    expect(screen.getByRole('menu', { name: 'Actions for 2.jpg' })).toBeInTheDocument();
+    expect(screen.getAllByText('2 selected')[0]).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Copy Filename/ }));
+    expect(copyCurrentImageFileNameMock).toHaveBeenCalledWith('C:/images/2.jpg');
+    expect(screen.queryByRole('menu', { name: 'Actions for 2.jpg' })).not.toBeInTheDocument();
+
+    // Right-clicking a tile inside multi-selection offers bulk curation/delete labels.
+    fireEvent.contextMenu(screen.getByRole('gridcell', { name: '0.jpg' }), {
+      clientX: 120,
+      clientY: 140,
+    });
+    expect(screen.getByRole('menuitem', { name: /Mark 2 selected/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Delete 2 selected/ })).toBeInTheDocument();
+
+    // Escape precedence: Context Menu -> Quick Preview -> Search Query -> Exit Grid View.
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search filenames' }), {
+      target: { value: '0.jpg' },
+    });
+    act(() => useViewerStore.getState().setGridPreviewPath('C:/images/0.jpg'));
+    expect(screen.getByRole('menu', { name: 'Actions for 0.jpg' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Quick preview: 0.jpg' })).toBeInTheDocument();
+
+    // 1. Escape closes context menu first
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: 'Actions for 0.jpg' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Quick preview: 0.jpg' })).toBeInTheDocument();
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    // 2. Escape closes Quick Preview next
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Quick preview: 0.jpg' })).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: 'Search filenames' })).toHaveValue('0.jpg');
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    // 3. Escape clears search query next
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('searchbox', { name: 'Search filenames' })).toHaveValue('');
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    // 4. Escape exits grid view last
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onExitGridView).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the active grid cell when closing Quick Preview', () => {
+    const images = createContactSheetImages(3);
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    const targetCell = screen.getByRole('gridcell', { name: '2.jpg' });
+    fireEvent.click(targetCell);
+    const closeButton = screen.getByRole('button', { name: 'Close quick preview' });
+    closeButton.focus();
+    expect(document.activeElement).toBe(closeButton);
+
+    fireEvent.click(closeButton);
+    expect(screen.queryByRole('dialog', { name: 'Quick preview: 2.jpg' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(targetCell);
   });
 });
