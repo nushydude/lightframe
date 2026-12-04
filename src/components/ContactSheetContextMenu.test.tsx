@@ -121,4 +121,83 @@ describe('ContactSheetContextMenu', () => {
     fireEvent.pointerDown(document.body);
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it('renders Copy N Paths and transfer submenus for single and multi-selection targets', () => {
+    const onClose = vi.fn();
+    const onCopySelectedPaths = vi.fn();
+    const onTransferToDestination = vi.fn();
+    const onChooseTransferFolder = vi.fn();
+    const destinations = [{ id: 'fav', label: 'Favorites', path: 'D:/Favorites' }];
+
+    const { rerender } = render(
+      <ContactSheetContextMenu
+        x={100}
+        y={100}
+        fileName="sample.jpg"
+        isMarked={false}
+        isFavorite={false}
+        bulkTargetCount={1}
+        quickDestinations={destinations}
+        onClose={onClose}
+        onQuickPreview={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyFullPath={vi.fn()}
+        onCopySelectedPaths={onCopySelectedPaths}
+        onCopyFilename={vi.fn()}
+        onToggleMark={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onRevealInExplorer={vi.fn()}
+        onOpenInEditor={vi.fn()}
+        onTransferToDestination={onTransferToDestination}
+        onChooseTransferFolder={onChooseTransferFolder}
+        onDelete={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByRole('menuitem', { name: /Copy 1 Paths/ })).not.toBeInTheDocument();
+    expect(screen.getByText('Copy To')).toBeInTheDocument();
+    expect(screen.getByText('Move To')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Copy To'));
+    fireEvent.click(screen.getAllByRole('menuitem', { name: 'Favorites' })[0]);
+    expect(onTransferToDestination).toHaveBeenCalledWith(destinations[0], 'copy');
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ContactSheetContextMenu
+        x={100}
+        y={100}
+        fileName="sample.jpg"
+        isMarked={false}
+        isFavorite={false}
+        bulkTargetCount={3}
+        quickDestinations={destinations}
+        onClose={onClose}
+        onQuickPreview={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyFullPath={vi.fn()}
+        onCopySelectedPaths={onCopySelectedPaths}
+        onCopyFilename={vi.fn()}
+        onToggleMark={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onRevealInExplorer={vi.fn()}
+        onOpenInEditor={vi.fn()}
+        onTransferToDestination={onTransferToDestination}
+        onChooseTransferFolder={onChooseTransferFolder}
+        onDelete={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Copy 3 Paths/ }));
+    expect(onCopySelectedPaths).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByText('Copy 3 Selected To')).toBeInTheDocument();
+    expect(screen.getByText('Move 3 Selected To')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Move 3 Selected To'));
+    fireEvent.click(screen.getAllByRole('menuitem', { name: 'Choose Folder...' })[1]);
+    expect(onChooseTransferFolder).toHaveBeenCalledWith('move');
+  });
 });

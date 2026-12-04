@@ -54,10 +54,11 @@ export function useAppKeyboardShortcuts({
     goFirst,
     goLast,
     refreshFolder,
-    deleteCurrentImage: () =>
+    deleteCurrentImage: (options) =>
       deleteCurrentImage({
         currentImagePath: useViewerStore.getState().currentImagePath,
         removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+        skipConfirmation: options?.skipConfirmation,
       }),
     undoLastDelete: () => undoLastDeletedImage(),
     startSlideshow,

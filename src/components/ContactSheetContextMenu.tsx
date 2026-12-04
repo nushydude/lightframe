@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import type { QuickDestination } from '../types/settings';
 import { ToolbarIcon } from './ToolbarIcon';
 
 const VIEWPORT_PADDING_PX = 8;
@@ -13,17 +14,24 @@ export interface ContactSheetContextMenuProps {
   isFavorite: boolean;
   bulkTargetCount: number;
   externalEditorLabel?: string | null;
+  quickDestinations?: QuickDestination[];
   onClose: () => void;
   onQuickPreview: () => void;
   onOpenInViewer: () => void;
   onFindSimilar?: () => void | Promise<void>;
   onCopyImage: () => void | Promise<void>;
   onCopyFullPath: () => void | Promise<void>;
+  onCopySelectedPaths?: () => void | Promise<void>;
   onCopyFilename: () => void | Promise<void>;
   onToggleMark: () => void;
   onToggleFavorite: () => void | Promise<void>;
   onRevealInExplorer: () => void | Promise<void>;
   onOpenInEditor: () => void | Promise<void>;
+  onTransferToDestination?: (
+    destination: QuickDestination,
+    mode: 'copy' | 'move'
+  ) => void | Promise<void>;
+  onChooseTransferFolder?: (mode: 'copy' | 'move') => void | Promise<void>;
   onDelete: () => void | Promise<void>;
 }
 
@@ -97,6 +105,39 @@ function useContextMenuDismiss(menuRef: RefObject<HTMLDivElement | null>, onClos
   }, [menuRef, onClose]);
 }
 
+function buildCopySectionItems(props: ContactSheetContextMenuProps): ContextMenuItemSpec[] {
+  const isMultiSelectionTarget = props.bulkTargetCount > 1;
+  const items: ContextMenuItemSpec[] = [
+    { id: 'copy-image', label: 'Copy Image', icon: 'copy', action: props.onCopyImage },
+    {
+      id: 'copy-path',
+      label: 'Copy Full Path',
+      icon: 'copy',
+      shortcut: isMultiSelectionTarget ? undefined : 'Ctrl+Shift+C',
+      action: props.onCopyFullPath,
+    },
+  ];
+
+  if (isMultiSelectionTarget && props.onCopySelectedPaths) {
+    items.push({
+      id: 'copy-selected-paths',
+      label: `Copy ${props.bulkTargetCount} Paths`,
+      icon: 'copy',
+      shortcut: 'Ctrl+Shift+C',
+      action: props.onCopySelectedPaths,
+    });
+  }
+
+  items.push({
+    id: 'copy-filename',
+    label: 'Copy Filename',
+    icon: 'file',
+    action: props.onCopyFilename,
+  });
+
+  return items;
+}
+
 function buildContextMenuSections(props: ContactSheetContextMenuProps): ContextMenuSectionSpec[] {
   const suffix = props.bulkTargetCount > 1 ? ` ${props.bulkTargetCount} selected` : '';
   const markLabel = `${props.isMarked ? 'Unmark' : 'Mark'}${suffix}`;
@@ -134,22 +175,7 @@ function buildContextMenuSections(props: ContactSheetContextMenuProps): ContextM
       id: 'copy',
       title: 'Copy',
       ariaLabel: 'Copy actions',
-      items: [
-        { id: 'copy-image', label: 'Copy Image', icon: 'copy', action: props.onCopyImage },
-        {
-          id: 'copy-path',
-          label: 'Copy Full Path',
-          icon: 'copy',
-          shortcut: 'Ctrl+Shift+C',
-          action: props.onCopyFullPath,
-        },
-        {
-          id: 'copy-filename',
-          label: 'Copy Filename',
-          icon: 'file',
-          action: props.onCopyFilename,
-        },
-      ],
+      items: buildCopySectionItems(props),
     },
     {
       id: 'curation',
@@ -242,12 +268,85 @@ function ContextMenuItem({ item, onClose }: { item: ContextMenuItemSpec; onClose
   );
 }
 
+function ContextMenuTransferSubmenu({
+  mode,
+  bulkTargetCount,
+  quickDestinations,
+  onTransferToDestination,
+  onChooseTransferFolder,
+  onClose,
+}: {
+  mode: 'copy' | 'move';
+  bulkTargetCount: number;
+  quickDestinations: QuickDestination[];
+  onTransferToDestination?: (
+    destination: QuickDestination,
+    mode: 'copy' | 'move'
+  ) => void | Promise<void>;
+  onChooseTransferFolder?: (mode: 'copy' | 'move') => void | Promise<void>;
+  onClose: () => void;
+}) {
+  const isCopy = mode === 'copy';
+  const label =
+    bulkTargetCount > 1
+      ? `${isCopy ? 'Copy' : 'Move'} ${bulkTargetCount} Selected To`
+      : isCopy
+        ? 'Copy To'
+        : 'Move To';
+
+  return (
+    <details className="top-bar-submenu">
+      <summary className="top-bar-menu-item context-menu-item">
+        <span className="menu-shortcut-row">
+          <span className="menu-shortcut-label">
+            <span className="menu-shortcut-icon" aria-hidden="true">
+              <ToolbarIcon name={isCopy ? 'copy' : 'move'} />
+            </span>
+            <span>{label}</span>
+          </span>
+        </span>
+      </summary>
+      <div className="top-bar-submenu-panel">
+        {quickDestinations.map((destination) => (
+          <button
+            key={`${mode}:${destination.id}`}
+            className="top-bar-menu-item context-menu-item"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              void onTransferToDestination?.(destination, mode);
+              onClose();
+            }}
+          >
+            {destination.label}
+          </button>
+        ))}
+        <button
+          className="top-bar-menu-item context-menu-item"
+          role="menuitem"
+          type="button"
+          onClick={() => {
+            void onChooseTransferFolder?.(mode);
+            onClose();
+          }}
+        >
+          Choose Folder...
+        </button>
+      </div>
+    </details>
+  );
+}
+
 export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const position = useClampedMenuPosition(menuRef, props.x, props.y);
   useContextMenuDismiss(menuRef, props.onClose);
 
   const sections = buildContextMenuSections(props);
+  const showTransferSubmenus = Boolean(
+    props.onTransferToDestination || props.onChooseTransferFolder
+  );
+  const quickDestinations = props.quickDestinations ?? [];
 
   return (
     <div
@@ -268,6 +367,26 @@ export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
             {section.items.map((item) => (
               <ContextMenuItem key={item.id} item={item} onClose={props.onClose} />
             ))}
+            {section.id === 'file' && showTransferSubmenus && (
+              <>
+                <ContextMenuTransferSubmenu
+                  mode="copy"
+                  bulkTargetCount={props.bulkTargetCount}
+                  quickDestinations={quickDestinations}
+                  onTransferToDestination={props.onTransferToDestination}
+                  onChooseTransferFolder={props.onChooseTransferFolder}
+                  onClose={props.onClose}
+                />
+                <ContextMenuTransferSubmenu
+                  mode="move"
+                  bulkTargetCount={props.bulkTargetCount}
+                  quickDestinations={quickDestinations}
+                  onTransferToDestination={props.onTransferToDestination}
+                  onChooseTransferFolder={props.onChooseTransferFolder}
+                  onClose={props.onClose}
+                />
+              </>
+            )}
           </div>
         </Fragment>
       ))}

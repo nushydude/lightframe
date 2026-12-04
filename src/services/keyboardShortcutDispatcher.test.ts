@@ -286,4 +286,32 @@ describe('dispatchViewerShortcut', () => {
     expect(dispatchApplicationShortcut(ctrlAltArrow, context)).toBe(false);
     expect(navigateHistoryBack).toHaveBeenCalledTimes(1);
   });
+
+  it('dispatches Delete and Shift+Delete with skipConfirmation flag and ignores Ctrl/Alt/Meta+Delete', () => {
+    const deleteCurrentImage = vi.fn();
+    const shortcutHandlers = handlers({ deleteCurrentImage });
+
+    const plainDelete = new KeyboardEvent('keydown', { key: 'Delete', cancelable: true });
+    dispatchViewerShortcut(plainDelete, viewerContext(shortcutHandlers));
+    expect(plainDelete.defaultPrevented).toBe(true);
+    expect(deleteCurrentImage).toHaveBeenLastCalledWith({ skipConfirmation: false });
+
+    const shiftDelete = new KeyboardEvent('keydown', {
+      key: 'Delete',
+      shiftKey: true,
+      cancelable: true,
+    });
+    dispatchViewerShortcut(shiftDelete, viewerContext(shortcutHandlers));
+    expect(shiftDelete.defaultPrevented).toBe(true);
+    expect(deleteCurrentImage).toHaveBeenLastCalledWith({ skipConfirmation: true });
+
+    const ctrlDelete = new KeyboardEvent('keydown', {
+      key: 'Delete',
+      ctrlKey: true,
+      cancelable: true,
+    });
+    dispatchViewerShortcut(ctrlDelete, viewerContext(shortcutHandlers));
+    expect(ctrlDelete.defaultPrevented).toBe(false);
+    expect(deleteCurrentImage).toHaveBeenCalledTimes(2);
+  });
 });
