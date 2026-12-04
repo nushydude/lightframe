@@ -1,7 +1,9 @@
+pub mod clip_tokenizer;
 pub mod commands;
 pub mod embedding_cache;
 pub mod job_manager;
 pub mod model_manager;
+pub mod semantic_search;
 pub mod similarity;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,7 @@ pub const AI_JOB_UPDATE_EVENT: &str = "ai-job-update";
 pub enum AiJobKind {
     DownloadModel,
     FindSimilar,
+    SemanticSearch,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,6 +51,8 @@ pub struct AiJobSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<SimilarityMatch>>,
 }
 
@@ -61,7 +66,10 @@ pub struct AiJobStartResponse {
 #[serde(rename_all = "camelCase")]
 pub struct AiStatus {
     pub ready: bool,
+    pub semantic_search_ready: bool,
     pub model_installed: bool,
+    pub text_model_installed: bool,
+    pub tokenizer_installed: bool,
     pub runtime_installed: bool,
     pub model_id: String,
     pub model_name: String,

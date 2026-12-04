@@ -430,10 +430,42 @@ body,
 }
 
 .contact-sheet-search {
-  display: grid;
-  gap: 4px;
-  min-width: min(280px, 28vw);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: min(320px, 32vw);
   margin: 0 16px;
+}
+
+.contact-sheet-search-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  flex-shrink: 0;
+}
+
+.contact-sheet-search-mode-btn {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.contact-sheet-search-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.contact-sheet-search-mode-btn.active {
+  background: var(--accent-dim);
+  color: var(--text-primary);
 }
 
 .contact-sheet-search label {
@@ -447,6 +479,33 @@ body,
 
 .contact-sheet-search-control {
   position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+
+.contact-sheet-ai-search-submit {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.contact-sheet-ai-search-submit:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.contact-sheet-search-clear--ai {
+  right: 68px;
 }
 
 .contact-sheet-search input {

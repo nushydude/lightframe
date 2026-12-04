@@ -67,17 +67,17 @@ describe('ImageContextMenu', () => {
     const bubbleKeyDown = vi.fn();
     window.addEventListener('keydown', bubbleKeyDown);
     useAiStore.setState({
-      downloadPromptTargetPath: 'C:\\Photos\\cat.jpg',
+      downloadPromptRequest: { kind: 'findSimilar', targetPath: 'C:\\Photos\\cat.jpg' },
       activeJob: null,
     });
 
     try {
       render(<AiJobBar />);
       expect(
-        screen.getByRole('dialog', { name: 'Download local CPU AI model' })
+        screen.getByRole('dialog', { name: 'Download local CPU AI models' })
       ).toBeInTheDocument();
       fireEvent.keyDown(window, { key: 'Escape' });
-      expect(useAiStore.getState().downloadPromptTargetPath).toBeNull();
+      expect(useAiStore.getState().downloadPromptRequest).toBeNull();
       expect(bubbleKeyDown).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener('keydown', bubbleKeyDown);

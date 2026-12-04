@@ -4,7 +4,7 @@ import { useAiStore } from '../state/aiStore';
 import { useViewerStore } from '../state/viewerStore';
 
 function formatDownloadMb(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '~112 MB';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '~176 MB';
   return `~${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
@@ -19,10 +19,12 @@ function formatProgressLabel(job: AiJobSnapshot): string {
 
 function AiDownloadPrompt({
   expectedBytes,
+  requestKind,
   onConfirm,
   onDismiss,
 }: {
   expectedBytes: number;
+  requestKind: 'findSimilar' | 'semanticSearch';
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
@@ -43,21 +45,21 @@ function AiDownloadPrompt({
       className="ai-download-prompt-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label="Download local CPU AI model"
+      aria-label="Download local CPU AI models"
     >
       <div className="ai-download-prompt">
-        <h3>Download CPU AI Model</h3>
+        <h3>Download CPU AI Models</h3>
         <p>
-          Find Similar Images runs 100% locally on your CPU using CLIP ViT-B/32 (INT8) and ONNX
-          Runtime ({formatDownloadMb(expectedBytes)}, SHA-256 verified). Nothing is sent to the
-          cloud.
+          Find Similar Images and AI Search run 100% locally on your CPU using CLIP ViT-B/32 (INT8)
+          and ONNX Runtime ({formatDownloadMb(expectedBytes)}, SHA-256 verified). Nothing is sent to
+          the cloud.
         </p>
         <div className="ai-download-prompt-actions">
           <button type="button" className="setting-button-secondary" onClick={onDismiss}>
             Cancel
           </button>
           <button type="button" className="ai-primary-button" onClick={onConfirm}>
-            Download &amp; Scan
+            {requestKind === 'semanticSearch' ? 'Download & Search' : 'Download & Scan'}
           </button>
         </div>
       </div>
@@ -128,16 +130,17 @@ export function AiJobBar() {
   useAiJobLifecycle();
   const activeJob = useAiStore((state) => state.activeJob);
   const status = useAiStore((state) => state.status);
-  const downloadPromptTargetPath = useAiStore((state) => state.downloadPromptTargetPath);
+  const downloadPromptRequest = useAiStore((state) => state.downloadPromptRequest);
   const cancelJob = useAiStore((state) => state.cancelJob);
   const confirmDownloadAndContinue = useAiStore((state) => state.confirmDownloadAndContinue);
   const dismissDownloadPrompt = useAiStore((state) => state.dismissDownloadPrompt);
 
   return (
     <>
-      {downloadPromptTargetPath && (
+      {downloadPromptRequest && (
         <AiDownloadPrompt
           expectedBytes={status?.expectedDownloadBytes ?? 0}
+          requestKind={downloadPromptRequest.kind}
           onConfirm={() => void confirmDownloadAndContinue()}
           onDismiss={dismissDownloadPrompt}
         />

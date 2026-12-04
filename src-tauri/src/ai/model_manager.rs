@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const DEFAULT_MODEL_ID: &str = "clip-vit-base-patch32-int8";
-pub const DEFAULT_MODEL_NAME: &str = "CLIP ViT-B/32 Vision (INT8 CPU)";
+pub const DEFAULT_MODEL_NAME: &str = "CLIP ViT-B/32 Vision + Text (INT8 CPU)";
 pub const MODEL_FILE_NAME: &str = "vision_model_quantized.onnx";
+pub const TEXT_MODEL_FILE_NAME: &str = "text_model_quantized.onnx";
+pub const TOKENIZER_FILE_NAME: &str = "clip_tokenizer.json";
 
 #[cfg(target_os = "windows")]
 pub const RUNTIME_LIB_FILE_NAME: &str = "onnxruntime.dll";
@@ -43,11 +45,35 @@ pub struct AiArtifactSpec {
 pub fn vision_model_spec() -> AiArtifactSpec {
     AiArtifactSpec {
         id: DEFAULT_MODEL_ID,
-        display_name: DEFAULT_MODEL_NAME,
+        display_name: "CLIP ViT-B/32 Vision (INT8 CPU)",
         url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx",
         target_filename: MODEL_FILE_NAME,
         expected_sha256: "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
         expected_bytes: 89_117_001,
+        archive_member_suffix: None,
+    }
+}
+
+pub fn text_model_spec() -> AiArtifactSpec {
+    AiArtifactSpec {
+        id: "clip-vit-base-patch32-text-int8",
+        display_name: "CLIP ViT-B/32 Text (INT8 CPU)",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model_quantized.onnx",
+        target_filename: TEXT_MODEL_FILE_NAME,
+        expected_sha256: "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
+        expected_bytes: 64_504_507,
+        archive_member_suffix: None,
+    }
+}
+
+pub fn tokenizer_spec() -> AiArtifactSpec {
+    AiArtifactSpec {
+        id: "clip-vit-base-patch32-tokenizer",
+        display_name: "CLIP ViT-B/32 Tokenizer",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/tokenizer.json",
+        target_filename: TOKENIZER_FILE_NAME,
+        expected_sha256: "f7f3b7af117d467b58374797691a6438d3e6b9e9cef800dfd5dced7f697a90cd",
+        expected_bytes: 2_224_119,
         archive_member_suffix: None,
     }
 }
@@ -79,41 +105,77 @@ pub fn model_file_path(app_cache_dir: &Path) -> PathBuf {
     ai_models_dir(app_cache_dir).join(MODEL_FILE_NAME)
 }
 
+pub fn text_model_file_path(app_cache_dir: &Path) -> PathBuf {
+    ai_models_dir(app_cache_dir).join(TEXT_MODEL_FILE_NAME)
+}
+
+pub fn tokenizer_file_path(app_cache_dir: &Path) -> PathBuf {
+    ai_models_dir(app_cache_dir).join(TOKENIZER_FILE_NAME)
+}
+
 pub fn runtime_file_path(app_cache_dir: &Path) -> PathBuf {
     ai_models_dir(app_cache_dir).join(RUNTIME_LIB_FILE_NAME)
 }
 
-/// Fast readiness check inspecting only the model and runtime files without walking caches.
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).ok().is_some_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// Fast readiness check inspecting only the vision model and runtime files without walking caches.
 pub fn is_ai_ready(app_cache_dir: &Path) -> bool {
-    let model_ok = fs::metadata(model_file_path(app_cache_dir))
-        .ok()
-        .is_some_and(|meta| meta.is_file() && meta.len() > 0);
-    let runtime_ok = fs::metadata(runtime_file_path(app_cache_dir))
-        .ok()
-        .is_some_and(|meta| meta.is_file() && meta.len() > 0);
-    model_ok && runtime_ok
+    is_non_empty_file(&model_file_path(app_cache_dir))
+        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+}
+
+/// Fast readiness check for natural-language semantic search (vision + text + tokenizer + runtime).
+pub fn is_semantic_search_ready(app_cache_dir: &Path) -> bool {
+    is_ai_ready(app_cache_dir)
+        && is_non_empty_file(&text_model_file_path(app_cache_dir))
+        && is_non_empty_file(&tokenizer_file_path(app_cache_dir))
 }
 
 pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
     let model_path = model_file_path(app_cache_dir);
+    let text_model_path = text_model_file_path(app_cache_dir);
+    let tokenizer_path = tokenizer_file_path(app_cache_dir);
     let runtime_path = runtime_file_path(app_cache_dir);
 
-    let model_size_bytes =
+    let vision_size_bytes =
         fs::metadata(&model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    let text_size_bytes =
+        fs::metadata(&text_model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    let tokenizer_size_bytes =
+        fs::metadata(&tokenizer_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
     let runtime_size_bytes =
         fs::metadata(&runtime_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
-    let model_installed = model_size_bytes > 0;
+
+    let model_installed = vision_size_bytes > 0;
+    let text_model_installed = text_size_bytes > 0;
+    let tokenizer_installed = tokenizer_size_bytes > 0;
     let runtime_installed = runtime_size_bytes > 0;
+    let model_size_bytes =
+        vision_size_bytes.saturating_add(text_size_bytes).saturating_add(tokenizer_size_bytes);
 
     let emb_stats = embedding_cache_stats(&embedding_cache_dir(app_cache_dir));
-    let model_spec = vision_model_spec();
+    let vision_spec = vision_model_spec();
+    let text_spec = text_model_spec();
+    let tok_spec = tokenizer_spec();
     let runtime_spec = runtime_library_spec();
-    let expected_download_bytes =
-        model_spec.expected_bytes + runtime_spec.as_ref().map_or(0, |spec| spec.expected_bytes);
+    let expected_download_bytes = vision_spec
+        .expected_bytes
+        .saturating_add(text_spec.expected_bytes)
+        .saturating_add(tok_spec.expected_bytes)
+        .saturating_add(runtime_spec.as_ref().map_or(0, |spec| spec.expected_bytes));
 
     AiStatus {
         ready: model_installed && runtime_installed,
+        semantic_search_ready: model_installed
+            && text_model_installed
+            && tokenizer_installed
+            && runtime_installed,
         model_installed,
+        text_model_installed,
+        tokenizer_installed,
         runtime_installed,
         model_id: DEFAULT_MODEL_ID.to_string(),
         model_name: DEFAULT_MODEL_NAME.to_string(),
@@ -374,10 +436,12 @@ fn download_single_artifact(
     )
 }
 
-/// Downloads any missing AI model / ONNX Runtime artifacts with progress & SHA-256 verification.
+/// Downloads any missing AI model / tokenizer / ONNX Runtime artifacts with progress & SHA-256 verification.
 pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
     let status = get_ai_status(app_cache_dir);
-    let model_spec = vision_model_spec();
+    let vision_spec = vision_model_spec();
+    let text_spec = text_model_spec();
+    let tok_spec = tokenizer_spec();
     let runtime_spec = runtime_library_spec();
 
     if !status.runtime_installed && runtime_spec.is_none() {
@@ -394,7 +458,13 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
         }
     }
     if !status.model_installed {
-        plan.push((model_spec, model_file_path(app_cache_dir)));
+        plan.push((vision_spec, model_file_path(app_cache_dir)));
+    }
+    if !status.text_model_installed {
+        plan.push((text_spec, text_model_file_path(app_cache_dir)));
+    }
+    if !status.tokenizer_installed {
+        plan.push((tok_spec, tokenizer_file_path(app_cache_dir)));
     }
 
     if plan.is_empty() {
@@ -402,7 +472,7 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
             "Ready",
             1,
             1,
-            Some("CPU AI model and runtime are already installed.".to_string()),
+            Some("CPU AI models, tokenizer, and runtime are already installed.".to_string()),
             None,
         );
         return;
@@ -453,7 +523,12 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
 pub fn delete_ai_models(app_cache_dir: &Path) -> Result<AiStatus, String> {
     let dir = ai_models_dir(app_cache_dir);
     if dir.exists() {
-        for path in [model_file_path(app_cache_dir), runtime_file_path(app_cache_dir)] {
+        for path in [
+            model_file_path(app_cache_dir),
+            text_model_file_path(app_cache_dir),
+            tokenizer_file_path(app_cache_dir),
+            runtime_file_path(app_cache_dir),
+        ] {
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|e| format!("Failed to remove '{}': {e}", path.display()))?;
@@ -590,5 +665,24 @@ mod tests {
 
         fs::write(model_file_path(dir.path()), b"onnx-bytes").unwrap();
         assert!(is_ai_ready(dir.path()));
+        assert!(!is_semantic_search_ready(dir.path()));
+
+        fs::write(text_model_file_path(dir.path()), b"text-onnx-bytes").unwrap();
+        assert!(!is_semantic_search_ready(dir.path()));
+
+        fs::write(tokenizer_file_path(dir.path()), b"{}").unwrap();
+        assert!(is_semantic_search_ready(dir.path()));
+
+        let status = get_ai_status(dir.path());
+        assert!(status.ready);
+        assert!(status.semantic_search_ready);
+        assert!(status.text_model_installed);
+        assert!(status.tokenizer_installed);
+
+        let after_delete = delete_ai_models(dir.path()).unwrap();
+        assert!(!after_delete.ready);
+        assert!(!after_delete.semantic_search_ready);
+        assert!(!after_delete.text_model_installed);
+        assert!(!after_delete.tokenizer_installed);
     }
 }

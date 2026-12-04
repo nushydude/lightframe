@@ -773,7 +773,7 @@ export function getFileName(filePath: string): string {
   return lastSlash === -1 ? filePath : filePath.substring(lastSlash + 1);
 }
 
-export type AiJobKind = 'downloadModel' | 'findSimilar';
+export type AiJobKind = 'downloadModel' | 'findSimilar' | 'semanticSearch';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -791,6 +791,7 @@ export interface AiJobSnapshot {
   message?: string | null;
   error?: string | null;
   targetPath?: string | null;
+  query?: string | null;
   results?: SimilarityMatch[] | null;
 }
 
@@ -800,7 +801,10 @@ export interface AiJobStartResponse {
 
 export interface AiStatus {
   ready: boolean;
+  semanticSearchReady: boolean;
   modelInstalled: boolean;
+  textModelInstalled: boolean;
+  tokenizerInstalled: boolean;
   runtimeInstalled: boolean;
   modelId: string;
   modelName: string;
@@ -864,6 +868,32 @@ export async function findSimilarImages(
   return invoke<AiJobStartResponse>('find_similar_images', {
     sessionId: targetRef.sessionId,
     targetImageId: targetRef.imageId,
+    candidateImageIds,
+  });
+}
+
+export async function searchImagesByText(
+  sessionId: string,
+  query: string,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const candidateImageIds =
+    candidatePaths && candidatePaths.length > 0
+      ? candidatePaths
+          .map((path) => {
+            try {
+              const ref = imageReference(path);
+              return ref.sessionId === sessionId ? ref.imageId : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((id): id is string => id !== null)
+      : undefined;
+
+  return invoke<AiJobStartResponse>('search_images_by_text', {
+    sessionId,
+    query,
     candidateImageIds,
   });
 }

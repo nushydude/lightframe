@@ -91,7 +91,9 @@ pub fn rank_similar_embeddings(
     matches
 }
 
-fn ensure_ort_environment(runtime_path: &Path) -> Result<ort::environment::Environment, String> {
+pub(crate) fn ensure_ort_environment(
+    runtime_path: &Path,
+) -> Result<ort::environment::Environment, String> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }
@@ -212,15 +214,15 @@ fn load_bounded_thumbnail(
     image::open(thumb_path).map_err(|e| format!("Failed to decode thumbnail: {e}"))
 }
 
-struct EmbeddingContext<'a> {
-    thumbnail_cache_dir: &'a Path,
-    emb_cache_dir: &'a Path,
-    runtime_path: &'a Path,
-    model_path: &'a Path,
-    intra_op_threads: usize,
+pub(crate) struct EmbeddingContext<'a> {
+    pub(crate) thumbnail_cache_dir: &'a Path,
+    pub(crate) emb_cache_dir: &'a Path,
+    pub(crate) runtime_path: &'a Path,
+    pub(crate) model_path: &'a Path,
+    pub(crate) intra_op_threads: usize,
 }
 
-fn get_or_compute_embedding(
+pub(crate) fn get_or_compute_embedding(
     image_path: &Path,
     ctx: &EmbeddingContext<'_>,
     encoder: &mut Option<ClipVisionEncoder>,

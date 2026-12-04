@@ -1,16 +1,48 @@
-//! Tauri IPC commands for LightFrame's CPU AI job manager, model manager, and Find Similar Images.
+//! Tauri IPC commands for LightFrame's CPU AI job manager, model manager, Find Similar Images,
+//! and Natural-Language Semantic Search.
 
 use super::embedding_cache::{clear_embedding_cache, embedding_cache_dir};
 use super::job_manager::{set_current_thread_below_normal, AiJobManager};
 use super::model_manager::{
     delete_ai_models, download_missing_artifacts, get_ai_status as read_ai_status, is_ai_ready,
+    is_semantic_search_ready,
 };
+use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
 use super::similarity::run_find_similar_job;
 use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
 use crate::authority::{main_only, Authority};
 use crate::commands::read_settings_sync;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+
+fn resolve_candidate_paths(
+    authority: &Authority,
+    window_label: &str,
+    session_id: &str,
+    candidate_image_ids: Option<Vec<String>>,
+) -> Result<Vec<PathBuf>, String> {
+    match candidate_image_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut resolved = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Ok(path) = authority.image(window_label, session_id, &id, false) {
+                    resolved.push(path);
+                }
+            }
+            Ok(resolved)
+        }
+        _ => {
+            let snapshot = authority.snapshot(window_label, session_id, false)?;
+            Ok(snapshot
+                .images
+                .into_iter()
+                .filter_map(|entry| {
+                    authority.image(window_label, session_id, &entry.image_id, false).ok()
+                })
+                .collect())
+        }
+    }
+}
 
 #[tauri::command]
 pub async fn get_ai_status(app: AppHandle, window: WebviewWindow) -> Result<AiStatus, String> {
@@ -59,6 +91,7 @@ pub async fn download_ai_model(
         AiJobKind::DownloadModel,
         "Preparing download",
         100,
+        None,
         None,
         Some(app.clone()),
     )?;
@@ -137,27 +170,8 @@ pub async fn find_similar_images(
     }
 
     let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
-    let candidate_paths: Vec<PathBuf> = match candidate_image_ids {
-        Some(ids) if !ids.is_empty() => {
-            let mut resolved = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Ok(path) = authority.image(window.label(), &session_id, &id, false) {
-                    resolved.push(path);
-                }
-            }
-            resolved
-        }
-        _ => {
-            let snapshot = authority.snapshot(window.label(), &session_id, false)?;
-            snapshot
-                .images
-                .into_iter()
-                .filter_map(|entry| {
-                    authority.image(window.label(), &session_id, &entry.image_id, false).ok()
-                })
-                .collect()
-        }
-    };
+    let candidate_paths =
+        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
     let performance_mode = read_settings_sync(&app)
         .map(|s| s.performance_mode)
@@ -168,6 +182,7 @@ pub async fn find_similar_images(
         "Preparing similarity scan",
         candidate_paths.len().max(1),
         Some(target_path.to_string_lossy().into_owned()),
+        None,
         Some(app.clone()),
     )?;
     let job_id = handle.job_id().to_string();
@@ -185,6 +200,61 @@ pub async fn find_similar_images(
             );
         })
         .map_err(|e| format!("Failed to spawn AI similarity thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn search_images_by_text(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    query: String,
+    candidate_image_ids: Option<Vec<String>>,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let normalized_query = normalize_semantic_query(&query)?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+
+    if !is_semantic_search_ready(&cache_dir) {
+        return Err("AI_MODEL_NOT_INSTALLED".to_string());
+    }
+
+    let candidate_paths =
+        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+
+    let performance_mode = read_settings_sync(&app)
+        .map(|s| s.performance_mode)
+        .unwrap_or_else(|_| "balanced".to_string());
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::SemanticSearch,
+        "Encoding query",
+        candidate_paths.len().max(1),
+        None,
+        Some(normalized_query.clone()),
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-semantic".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_semantic_search_job(
+                &cache_dir,
+                normalized_query,
+                candidate_paths,
+                &performance_mode,
+                handle,
+            );
+        })
+        .map_err(|e| format!("Failed to spawn AI semantic search thread: {e}"))?;
 
     Ok(AiJobStartResponse { job_id })
 }

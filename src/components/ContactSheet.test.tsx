@@ -9,6 +9,7 @@ import {
 } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContactSheet } from './ContactSheet';
+import { useAiStore } from '../state/aiStore';
 import { useViewerStore } from '../state/viewerStore';
 import { useCurationStore } from '../state/curationStore';
 import { useSettingsStore } from '../state/settingsStore';
@@ -2699,5 +2700,50 @@ describe('ContactSheet', () => {
       expect(useViewerStore.getState().markedPaths).toEqual([]);
       expect(copyImagePathsMock).not.toHaveBeenCalled();
     }
+  });
+
+  it('toggles to AI search mode and submits natural-language queries via Enter and Search button', () => {
+    const images = createContactSheetImages(3);
+    const onExitGridView = vi.fn(async () => true);
+    const requestSemanticSearchSpy = vi
+      .spyOn(useAiStore.getState(), 'requestSemanticSearch')
+      .mockResolvedValue(undefined);
+
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={onExitGridView}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'AI' }));
+    const aiInput = screen.getByRole('searchbox', { name: 'AI semantic search' });
+    fireEvent.change(aiInput, { target: { value: 'dog on beach' } });
+
+    // Typing in AI mode does not filter filenames
+    expect(screen.getAllByRole('gridcell')).toHaveLength(3);
+
+    fireEvent.keyDown(aiInput, { key: 'Enter' });
+    expect(requestSemanticSearchSpy).toHaveBeenCalledWith('dog on beach');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run AI search' }));
+    expect(requestSemanticSearchSpy).toHaveBeenCalledTimes(2);
+
+    // Escape clears the AI query without exiting grid view
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(aiInput).toHaveValue('');
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    requestSemanticSearchSpy.mockRestore();
   });
 });

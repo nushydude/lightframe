@@ -5,6 +5,33 @@ interface SimilarityModeBarProps {
   matchCount: number;
 }
 
+function getSimilarityBarCopy(
+  mode: 'similar' | 'semantic',
+  targetPath: string | null,
+  query: string | null
+) {
+  if (mode === 'semantic') {
+    return {
+      regionLabel: 'AI search results filter',
+      badge: 'AI Search',
+      summaryLabel: `“${query ?? ''}”`,
+      summaryTitle: query ?? undefined,
+      sliderPrefix: 'Min match',
+      sliderAriaLabel: 'Minimum AI match threshold',
+      exitLabel: 'Exit AI search',
+    };
+  }
+  return {
+    regionLabel: 'Similar images filter',
+    badge: 'Similar',
+    summaryLabel: targetPath ? getFileName(targetPath) : 'selected image',
+    summaryTitle: targetPath ?? undefined,
+    sliderPrefix: 'Min similarity',
+    sliderAriaLabel: 'Minimum similarity threshold',
+    exitLabel: 'Exit similar view',
+  };
+}
+
 export function SimilarityModeBar({ matchCount }: SimilarityModeBarProps) {
   const similarityMode = useAiStore((state) => state.similarityMode);
   const setSimilarityMinScore = useAiStore((state) => state.setSimilarityMinScore);
@@ -12,17 +39,19 @@ export function SimilarityModeBar({ matchCount }: SimilarityModeBarProps) {
 
   if (!similarityMode.isActive) return null;
 
-  const targetName = similarityMode.targetPath
-    ? getFileName(similarityMode.targetPath)
-    : 'selected image';
+  const copy = getSimilarityBarCopy(
+    similarityMode.mode,
+    similarityMode.targetPath,
+    similarityMode.query
+  );
   const minPercent = Math.round(similarityMode.minScore * 100);
 
   return (
-    <div className="contact-sheet-similarity-bar" role="region" aria-label="Similar images filter">
+    <div className="contact-sheet-similarity-bar" role="region" aria-label={copy.regionLabel}>
       <div className="similarity-bar-summary">
-        <span className="similarity-bar-badge">Similar</span>
-        <span className="similarity-bar-target" title={similarityMode.targetPath ?? undefined}>
-          {targetName}
+        <span className="similarity-bar-badge">{copy.badge}</span>
+        <span className="similarity-bar-target" title={copy.summaryTitle}>
+          {copy.summaryLabel}
         </span>
         <span className="similarity-bar-count">
           {matchCount} {matchCount === 1 ? 'match' : 'matches'}
@@ -30,20 +59,22 @@ export function SimilarityModeBar({ matchCount }: SimilarityModeBarProps) {
       </div>
 
       <label className="similarity-bar-slider-label">
-        <span>Min similarity: {minPercent}%</span>
+        <span>
+          {copy.sliderPrefix}: {minPercent}%
+        </span>
         <input
           type="range"
           min={0}
           max={100}
           step={1}
           value={minPercent}
-          aria-label="Minimum similarity threshold"
+          aria-label={copy.sliderAriaLabel}
           onChange={(event) => setSimilarityMinScore(Number(event.target.value) / 100)}
         />
       </label>
 
       <button type="button" className="top-bar-menu-item" onClick={exitSimilarityMode}>
-        Exit similar view
+        {copy.exitLabel}
       </button>
     </div>
   );
