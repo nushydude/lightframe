@@ -62,6 +62,7 @@ struct EventClassification {
 
 enum WatcherMessage {
     Event(notify::Result<Event>),
+    Overflow,
 }
 
 struct FolderWatcherSession {
@@ -204,6 +205,7 @@ fn enqueue_event(
 ) {
     if result.as_ref().is_ok_and(|event| event.paths.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD) {
         overflow.store(true, Ordering::Release);
+        let _ = sender.try_send(WatcherMessage::Overflow);
         return;
     }
     if matches!(sender.try_send(WatcherMessage::Event(result)), Err(TrySendError::Full(_))) {
@@ -236,12 +238,25 @@ fn run_watcher_loop(
     while !shutdown.load(Ordering::Acquire) {
         let mut results = Vec::new();
         let mut disconnected = false;
-        match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
-            Ok(WatcherMessage::Event(result)) => results.push(result),
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
         let mut burst_overflow = overflow.load(Ordering::Acquire);
+
+        if !burst_overflow {
+            // Block without periodic wakeups while idle; shutdown drops the sole
+            // producer and disconnects recv() immediately.
+            match receiver.recv() {
+                Ok(WatcherMessage::Event(result)) => {
+                    results.push(result);
+                    if overflow.load(Ordering::Acquire) {
+                        burst_overflow = true;
+                    }
+                }
+                Ok(WatcherMessage::Overflow) => {
+                    burst_overflow = true;
+                }
+                Err(_) => break,
+            }
+        }
+
         while !burst_overflow
             && results.len() < RAW_EVENT_FULL_REFRESH_THRESHOLD
             && !shutdown.load(Ordering::Acquire)
@@ -252,6 +267,9 @@ fn run_watcher_loop(
                     if overflow.load(Ordering::Acquire) {
                         burst_overflow = true;
                     }
+                }
+                Ok(WatcherMessage::Overflow) => {
+                    burst_overflow = true;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     disconnected = true;
@@ -275,7 +293,7 @@ fn run_watcher_loop(
                     break;
                 }
                 match receiver.recv_timeout(DEBOUNCE_INTERVAL.min(remaining)) {
-                    Ok(WatcherMessage::Event(_)) => {}
+                    Ok(WatcherMessage::Event(_) | WatcherMessage::Overflow) => {}
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => {
                         disconnected = true;
@@ -712,7 +730,7 @@ mod tests {
         huge_event.paths = vec![PathBuf::from("synthetic.jpg"); 129];
         enqueue_event(&sender, &overflow, Ok(huge_event));
         assert!(overflow.swap(false, Ordering::AcqRel));
-        assert!(receiver.try_recv().is_err());
+        assert!(matches!(receiver.try_recv(), Ok(WatcherMessage::Overflow)));
         let shutdown = AtomicBool::new(false);
         for _ in 0..3 {
             enqueue_event(&sender, &overflow, Ok(Event::new(EventKind::Any)));

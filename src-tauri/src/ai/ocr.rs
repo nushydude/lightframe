@@ -152,13 +152,23 @@ fn run_extract_text_windows(target_path: PathBuf, handle: AiJobHandle) {
         return;
     }
 
-    handle.update_progress("Reading image", 0, 1, None);
-    let decoded = match image::open(&target_path) {
-        Ok(img) => img,
-        Err(err) => {
-            handle.finish_failed(format!("Failed to decode image for OCR: {err}"));
+    let (width, height, bgra) = {
+        handle.update_progress("Reading image", 0, 1, None);
+        let decoded = match image::open(&target_path) {
+            Ok(img) => img,
+            Err(err) => {
+                handle.finish_failed(format!("Failed to decode image for OCR: {err}"));
+                return;
+            }
+        };
+
+        if handle.is_cancelled() {
+            handle.finish_cancelled(Some("Text extraction cancelled".to_string()));
             return;
         }
+
+        handle.update_progress("Preparing image", 0, 1, None);
+        prepare_ocr_bitmap(&decoded, max_dim)
     };
 
     if handle.is_cancelled() {
@@ -166,29 +176,25 @@ fn run_extract_text_windows(target_path: PathBuf, handle: AiJobHandle) {
         return;
     }
 
-    handle.update_progress("Preparing image", 0, 1, None);
-    let (width, height, bgra) = prepare_ocr_bitmap(&decoded, max_dim);
-
-    if handle.is_cancelled() {
-        handle.finish_cancelled(Some("Text extraction cancelled".to_string()));
-        return;
-    }
-
-    let bitmap = match (|| -> windows::core::Result<SoftwareBitmap> {
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(&bgra)?;
-        let buffer = writer.DetachBuffer()?;
-        SoftwareBitmap::CreateCopyFromBuffer(
-            &buffer,
-            BitmapPixelFormat::Bgra8,
-            width as i32,
-            height as i32,
-        )
-    })() {
-        Ok(bmp) => bmp,
-        Err(err) => {
-            handle.finish_failed(format!("Failed to prepare OCR bitmap: {err}"));
-            return;
+    let bitmap = {
+        let result = (|| -> windows::core::Result<SoftwareBitmap> {
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(&bgra)?;
+            let buffer = writer.DetachBuffer()?;
+            SoftwareBitmap::CreateCopyFromBuffer(
+                &buffer,
+                BitmapPixelFormat::Bgra8,
+                width as i32,
+                height as i32,
+            )
+        })();
+        drop(bgra);
+        match result {
+            Ok(bmp) => bmp,
+            Err(err) => {
+                handle.finish_failed(format!("Failed to prepare OCR bitmap: {err}"));
+                return;
+            }
         }
     };
 

@@ -157,6 +157,7 @@ pub fn run_auto_tag_job(
         }
         embeddings
     };
+    drop(tokenizer);
 
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
@@ -212,6 +213,8 @@ pub fn run_auto_tag_job(
             Some(format!("Analyzed {completed} of {total} photos")),
         );
     }
+
+    drop(vision_encoder);
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));

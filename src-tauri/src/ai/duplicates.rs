@@ -70,72 +70,76 @@ impl UnionFind {
     }
 }
 
-/// Groups near-duplicate items `(path, l2_normalized_embedding, sharpness_score)` using
-/// deterministic Union-Find over all pairs with `cosine_similarity >= min_similarity`.
-///
-/// - Keeps only connected components with at least 2 members.
-/// - Picks `best_path` by highest `sharpness_score` (deterministic tie-break: smaller `path` wins).
-/// - Orders members with `is_best` first, then `similarity_to_best` descending, then `path` ascending.
-/// - Orders clusters by member count descending, then `best_path` ascending, with 1-based `cluster_id`.
-/// - Returns `None` if `cancelled` is triggered during clustering.
-pub fn cluster_near_duplicates(
-    items: &[(String, Vec<f32>, f32)],
+fn find_duplicate_components(
+    embeddings: &[&[f32]],
     min_similarity: f32,
     cancelled: Option<&AtomicBool>,
-) -> Option<Vec<DuplicateCluster>> {
+) -> Option<Vec<Vec<usize>>> {
     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return None;
     }
-    if items.len() < 2 {
+    if embeddings.len() < 2 {
         return Some(Vec::new());
     }
 
-    let mut uf = UnionFind::new(items.len());
-    for i in 0..items.len() {
+    let mut uf = UnionFind::new(embeddings.len());
+    for i in 0..embeddings.len() {
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return None;
         }
-        for j in (i + 1)..items.len() {
-            if cosine_similarity(&items[i].1, &items[j].1) >= min_similarity {
+        for j in (i + 1)..embeddings.len() {
+            if cosine_similarity(embeddings[i], embeddings[j]) >= min_similarity {
                 uf.union(i, j);
             }
         }
     }
 
     let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..items.len() {
+    for idx in 0..embeddings.len() {
         let root = uf.find(idx);
         components.entry(root).or_default().push(idx);
     }
 
+    Some(components.into_values().filter(|indices| indices.len() >= 2).collect())
+}
+
+fn finalize_duplicate_clusters<'a>(
+    components: Vec<Vec<usize>>,
+    mut get_item: impl FnMut(usize) -> (&'a str, &'a [f32], f32),
+) -> Vec<DuplicateCluster> {
     let mut clusters: Vec<DuplicateCluster> = Vec::new();
-    for indices in components.into_values() {
+    for indices in components {
         if indices.len() < 2 {
             continue;
         }
 
-        let Some(&best_idx) = indices.iter().max_by(|&&left, &&right| {
-            let left_score =
-                if items[left].2.is_finite() { items[left].2 } else { f32::NEG_INFINITY };
-            let right_score =
-                if items[right].2.is_finite() { items[right].2 } else { f32::NEG_INFINITY };
-            left_score.total_cmp(&right_score).then_with(|| items[right].0.cmp(&items[left].0))
+        let resolved: Vec<(&'a str, &'a [f32], f32)> =
+            indices.iter().map(|&idx| get_item(idx)).collect();
+
+        let Some((best_pos, _)) = resolved.iter().enumerate().max_by(|(_, left), (_, right)| {
+            let left_score = if left.2.is_finite() { left.2 } else { f32::NEG_INFINITY };
+            let right_score = if right.2.is_finite() { right.2 } else { f32::NEG_INFINITY };
+            left_score.total_cmp(&right_score).then_with(|| right.0.cmp(left.0))
         }) else {
             continue;
         };
 
-        let mut members: Vec<DuplicateClusterMember> = indices
+        let best_embedding = resolved[best_pos].1;
+        let best_path = resolved[best_pos].0.to_string();
+
+        let mut members: Vec<DuplicateClusterMember> = resolved
             .iter()
-            .map(|&idx| {
-                let is_best = idx == best_idx;
+            .enumerate()
+            .map(|(pos, &(path, emb, sharpness_score))| {
+                let is_best = pos == best_pos;
                 let similarity_to_best = if is_best {
                     1.0
                 } else {
-                    cosine_similarity(&items[idx].1, &items[best_idx].1).clamp(0.0, 1.0)
+                    cosine_similarity(emb, best_embedding).clamp(0.0, 1.0)
                 };
                 DuplicateClusterMember {
-                    path: items[idx].0.clone(),
-                    sharpness_score: items[idx].2,
+                    path: path.to_string(),
+                    sharpness_score,
                     similarity_to_best,
                     is_best,
                 }
@@ -155,11 +159,7 @@ pub fn cluster_near_duplicates(
                 .then_with(|| left.path.cmp(&right.path))
         });
 
-        clusters.push(DuplicateCluster {
-            cluster_id: 0,
-            best_path: items[best_idx].0.clone(),
-            members,
-        });
+        clusters.push(DuplicateCluster { cluster_id: 0, best_path, members });
     }
 
     clusters.sort_by(|left, right| {
@@ -174,7 +174,35 @@ pub fn cluster_near_duplicates(
         cluster.cluster_id = idx + 1;
     }
 
-    Some(clusters)
+    clusters
+}
+
+/// Groups near-duplicate items `(path, l2_normalized_embedding, sharpness_score)` using
+/// deterministic Union-Find over all pairs with `cosine_similarity >= min_similarity`.
+///
+/// - Keeps only connected components with at least 2 members.
+/// - Picks `best_path` by highest `sharpness_score` (deterministic tie-break: smaller `path` wins).
+/// - Orders members with `is_best` first, then `similarity_to_best` descending, then `path` ascending.
+/// - Orders clusters by member count descending, then `best_path` ascending, with 1-based `cluster_id`.
+/// - Returns `None` if `cancelled` is triggered during clustering.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn cluster_near_duplicates(
+    items: &[(String, Vec<f32>, f32)],
+    min_similarity: f32,
+    cancelled: Option<&AtomicBool>,
+) -> Option<Vec<DuplicateCluster>> {
+    let embeddings: Vec<&[f32]> = items.iter().map(|item| item.1.as_slice()).collect();
+    let components = find_duplicate_components(&embeddings, min_similarity, cancelled)?;
+    Some(finalize_duplicate_clusters(components, |idx| {
+        (items[idx].0.as_str(), items[idx].1.as_slice(), items[idx].2)
+    }))
+}
+
+struct IndexedDuplicateCandidate {
+    path_buf: PathBuf,
+    path: String,
+    embedding: Vec<f32>,
+    sharpness_score: Option<f32>,
 }
 
 enum CandidateIndexError {
@@ -188,7 +216,7 @@ fn index_candidate_for_duplicates(
     ctx: &EmbeddingContext<'_>,
     encoder: &mut Option<ClipVisionEncoder>,
     handle: &AiJobHandle,
-) -> Result<(String, Vec<f32>, f32), CandidateIndexError> {
+) -> Result<IndexedDuplicateCandidate, CandidateIndexError> {
     if handle.is_cancelled() {
         return Err(CandidateIndexError::Cancelled);
     }
@@ -202,11 +230,15 @@ fn index_candidate_for_duplicates(
         model_id: DEFAULT_MODEL_ID,
     };
 
+    // Embedding cache hit: defer thumbnail decode and sharpness scoring until
+    // clustering confirms this image belongs to a multi-image duplicate group.
     if let Some(cached) = get_cached_embedding(ctx.emb_cache_dir, &key) {
-        let sharpness = load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
-            .map(|img| compute_sharpness_score(&img))
-            .unwrap_or(0.0);
-        return Ok((candidate_path.to_string_lossy().into_owned(), cached, sharpness));
+        return Ok(IndexedDuplicateCandidate {
+            path_buf: candidate_path.to_path_buf(),
+            path: candidate_path.to_string_lossy().into_owned(),
+            embedding: cached,
+            sharpness_score: None,
+        });
     }
 
     if encoder.is_none() {
@@ -230,7 +262,12 @@ fn index_candidate_for_duplicates(
     };
 
     let _ = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding);
-    Ok((candidate_path.to_string_lossy().into_owned(), embedding, sharpness))
+    Ok(IndexedDuplicateCandidate {
+        path_buf: candidate_path.to_path_buf(),
+        path: candidate_path.to_string_lossy().into_owned(),
+        embedding,
+        sharpness_score: Some(sharpness),
+    })
 }
 
 /// Runs the full CPU Near-Duplicate & Visual Cluster Culling pipeline on the worker thread.
@@ -259,7 +296,7 @@ pub fn run_find_duplicates_job(
     };
     let total = candidate_paths.len().max(1);
     let mut encoder: Option<ClipVisionEncoder> = None;
-    let mut indexed: Vec<(String, Vec<f32>, f32)> = Vec::with_capacity(candidate_paths.len());
+    let mut indexed: Vec<IndexedDuplicateCandidate> = Vec::with_capacity(candidate_paths.len());
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
@@ -291,6 +328,8 @@ pub fn run_find_duplicates_job(
         );
     }
 
+    drop(encoder);
+
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
         return;
@@ -304,11 +343,43 @@ pub fn run_find_duplicates_job(
     );
 
     let cancel_flag = handle.cancel_flag();
-    let Some(clusters) = cluster_near_duplicates(&indexed, min_similarity, Some(&cancel_flag))
-    else {
-        handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
-        return;
+    let components = {
+        let embeddings: Vec<&[f32]> =
+            indexed.iter().map(|item| item.embedding.as_slice()).collect();
+        match find_duplicate_components(&embeddings, min_similarity, Some(&cancel_flag)) {
+            Some(components) => components,
+            None => {
+                handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
+                return;
+            }
+        }
     };
+
+    // Lazily decode thumbnails and compute sharpness only for members of multi-photo
+    // clusters whose embeddings were served from disk cache.
+    for component in &components {
+        for &idx in component {
+            if handle.is_cancelled() {
+                handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
+                return;
+            }
+            if indexed[idx].sharpness_score.is_none() {
+                let sharpness =
+                    load_bounded_thumbnail(&indexed[idx].path_buf, &thumbnail_cache_dir)
+                        .map(|img| compute_sharpness_score(&img))
+                        .unwrap_or(0.0);
+                indexed[idx].sharpness_score = Some(sharpness);
+            }
+        }
+    }
+
+    let clusters = finalize_duplicate_clusters(components, |idx| {
+        (
+            indexed[idx].path.as_str(),
+            indexed[idx].embedding.as_slice(),
+            indexed[idx].sharpness_score.unwrap_or(0.0),
+        )
+    });
 
     let summary = if clusters.is_empty() {
         "No near-duplicates found.".to_string()
@@ -436,5 +507,20 @@ mod tests {
         ];
         let flag = AtomicBool::new(true);
         assert!(cluster_near_duplicates(&items, 0.85, Some(&flag)).is_none());
+    }
+
+    #[test]
+    fn find_duplicate_components_excludes_singletons_for_lazy_sharpness_scoring() {
+        let emb_a1 = unit_vec(0.0);
+        let emb_a2 = unit_vec(0.02);
+        let emb_solo1 = unit_vec(1.5);
+        let emb_solo2 = unit_vec(3.0);
+        let embeddings: Vec<&[f32]> = vec![&emb_a1, &emb_a2, &emb_solo1, &emb_solo2];
+
+        let components = find_duplicate_components(&embeddings, 0.95, None).expect("not cancelled");
+        assert_eq!(components.len(), 1);
+        let mut members = components[0].clone();
+        members.sort_unstable();
+        assert_eq!(members, vec![0, 1]);
     }
 }

@@ -1208,6 +1208,16 @@ pub fn trim_tile_source_cache() {
 
 pub fn set_tile_source_cache_limit(limit_bytes: u64) {
     CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES.store(limit_bytes, Ordering::Relaxed);
+    if let Some(cache) = JPEG_TILE_SOURCE_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        let should_evict = guard
+            .entry
+            .as_ref()
+            .is_some_and(|entry| limit_bytes == 0 || entry.bytes.len() as u64 > limit_bytes);
+        if should_evict {
+            guard.invalidate();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4437,5 +4447,34 @@ mod tests {
 
         let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         assert!(guard.entry.is_none());
+    }
+
+    #[test]
+    fn test_set_tile_source_cache_limit_evicts_oversized_entry() {
+        let default_limit = get_tile_source_cache_limit();
+        let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            let epoch = guard.epoch;
+            let bytes = Arc::new(vec![0u8; 8192]);
+            guard.publish(epoch, "limit-evict-test-key".to_string(), &bytes, 64 * 1024).unwrap();
+            assert!(guard.entry.is_some());
+        }
+
+        // Keeping the limit >= entry size preserves the cached entry.
+        set_tile_source_cache_limit(8192);
+        {
+            let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(guard.entry.is_some());
+        }
+
+        // Lowering the limit below the cached entry size immediately evicts it.
+        set_tile_source_cache_limit(4096);
+        {
+            let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(guard.entry.is_none());
+        }
+
+        set_tile_source_cache_limit(default_limit);
     }
 }

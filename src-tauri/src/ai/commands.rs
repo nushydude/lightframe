@@ -24,27 +24,7 @@ fn resolve_candidate_paths(
     session_id: &str,
     candidate_image_ids: Option<Vec<String>>,
 ) -> Result<Vec<PathBuf>, String> {
-    match candidate_image_ids {
-        Some(ids) if !ids.is_empty() => {
-            let mut resolved = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Ok(path) = authority.image(window_label, session_id, &id, false) {
-                    resolved.push(path);
-                }
-            }
-            Ok(resolved)
-        }
-        _ => {
-            let snapshot = authority.snapshot(window_label, session_id, false)?;
-            Ok(snapshot
-                .images
-                .into_iter()
-                .filter_map(|entry| {
-                    authority.image(window_label, session_id, &entry.image_id, false).ok()
-                })
-                .collect())
-        }
-    }
+    authority.resolve_session_image_paths(window_label, session_id, candidate_image_ids.as_deref())
 }
 
 #[tauri::command]
