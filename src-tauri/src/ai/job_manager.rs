@@ -10,19 +10,22 @@ use super::{
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const MAX_RETAINED_JOBS: usize = 20;
+const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
 pub type TerminateHook = Box<dyn Fn() + Send + Sync>;
 
 /// Compute ONNX Runtime `intra_op_num_threads` from LightFrame's `PerformanceMode`.
+/// Bounded for batch=1 ViT-B/32 CPU inference to avoid thread-pool spin/sync overhead.
 pub fn intra_op_threads_for_mode(performance_mode: &str, available_cores: usize) -> usize {
     let cores = available_cores.max(1);
     match performance_mode {
         "lowMemory" => cores.clamp(1, 2),
-        "fast" => cores.saturating_sub(2).max(2).min(cores),
-        _ => (cores / 2).max(1),
+        "fast" => cores.saturating_sub(2).clamp(2, 6).min(cores),
+        _ => (cores / 2).clamp(1, 4),
     }
 }
 
@@ -63,6 +66,11 @@ pub struct AiJobManager {
     inner: Arc<Mutex<ManagerState>>,
 }
 
+struct ProgressThrottleState {
+    last_emit: Option<Instant>,
+    last_phase: String,
+}
+
 /// Execution handle owned by a running AI worker thread.
 /// Automatically releases the active job slot when dropped.
 pub struct AiJobHandle {
@@ -70,6 +78,7 @@ pub struct AiJobHandle {
     job_id: String,
     cancel_flag: Arc<AtomicBool>,
     terminate_hook: Arc<Mutex<Option<TerminateHook>>>,
+    progress_throttle: Mutex<ProgressThrottleState>,
     app: Option<AppHandle>,
     finished: bool,
 }
@@ -117,6 +126,26 @@ impl AiJobHandle {
         }
     }
 
+    fn should_emit_progress(&self, phase: &str, completed: usize, total: usize) -> bool {
+        let now = Instant::now();
+        let Ok(mut throttle) = self.progress_throttle.lock() else {
+            return true;
+        };
+        let phase_changed = throttle.last_phase != phase;
+        let reached_end = completed >= total;
+        let interval_elapsed = throttle
+            .last_emit
+            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_MIN_INTERVAL);
+        if phase_changed || reached_end || interval_elapsed {
+            throttle.last_emit = Some(now);
+            throttle.last_phase.clear();
+            throttle.last_phase.push_str(phase);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn update_progress(
         &self,
         phase: impl Into<String>,
@@ -125,6 +154,7 @@ impl AiJobHandle {
         message: Option<String>,
     ) {
         let phase = phase.into();
+        let should_emit = self.should_emit_progress(&phase, completed, total);
         let snapshot = self.manager.mutate_job(&self.job_id, |job| {
             if matches!(
                 job.status,
@@ -138,8 +168,10 @@ impl AiJobHandle {
             job.total = total;
             job.message = message;
         });
-        if let Some(snapshot) = snapshot {
-            self.emit(&snapshot);
+        if should_emit {
+            if let Some(snapshot) = snapshot {
+                self.emit(&snapshot);
+            }
         }
     }
 
@@ -343,6 +375,7 @@ impl AiJobManager {
             while state.history.len() > MAX_RETAINED_JOBS {
                 state.history.pop_back();
             }
+            prune_older_history_payloads(&mut state.history);
         }
 
         if let Some(app_handle) = &app {
@@ -354,6 +387,10 @@ impl AiJobManager {
             job_id,
             cancel_flag,
             terminate_hook,
+            progress_throttle: Mutex::new(ProgressThrottleState {
+                last_emit: None,
+                last_phase: String::new(),
+            }),
             app,
             finished: false,
         })
@@ -425,9 +462,35 @@ impl AiJobManager {
         if state.active.as_ref().is_some_and(|active| active.job_id == job_id) {
             state.active = None;
         }
-        let job = state.history.iter_mut().find(|entry| entry.job_id == job_id)?;
-        update(job);
-        Some(job.clone())
+        let snapshot = {
+            let job = state.history.iter_mut().find(|entry| entry.job_id == job_id)?;
+            update(job);
+            job.clone()
+        };
+        prune_older_history_payloads(&mut state.history);
+        Some(snapshot)
+    }
+}
+
+fn strip_heavy_payloads(job: &mut AiJobSnapshot) {
+    job.results = None;
+    job.duplicate_clusters = None;
+    job.auto_tags = None;
+    job.extracted_text = None;
+}
+
+fn prune_older_history_payloads(history: &mut VecDeque<AiJobSnapshot>) {
+    let mut kept_completed = false;
+    for job in history.iter_mut() {
+        if job.status == AiJobStatus::Completed {
+            if kept_completed {
+                strip_heavy_payloads(job);
+            } else {
+                kept_completed = true;
+            }
+        } else if matches!(job.status, AiJobStatus::Cancelled | AiJobStatus::Failed) {
+            strip_heavy_payloads(job);
+        }
     }
 }
 
@@ -440,9 +503,12 @@ mod tests {
     fn thread_counts_follow_performance_mode() {
         assert_eq!(intra_op_threads_for_mode("lowMemory", 16), 2);
         assert_eq!(intra_op_threads_for_mode("lowMemory", 1), 1);
-        assert_eq!(intra_op_threads_for_mode("balanced", 16), 8);
+        assert_eq!(intra_op_threads_for_mode("balanced", 16), 4);
+        assert_eq!(intra_op_threads_for_mode("balanced", 8), 4);
+        assert_eq!(intra_op_threads_for_mode("balanced", 4), 2);
         assert_eq!(intra_op_threads_for_mode("balanced", 1), 1);
-        assert_eq!(intra_op_threads_for_mode("fast", 16), 14);
+        assert_eq!(intra_op_threads_for_mode("fast", 16), 6);
+        assert_eq!(intra_op_threads_for_mode("fast", 6), 4);
         assert_eq!(intra_op_threads_for_mode("fast", 4), 2);
         assert_eq!(intra_op_threads_for_mode("fast", 2), 2);
         assert_eq!(intra_op_threads_for_mode("fast", 1), 1);
@@ -507,5 +573,69 @@ mod tests {
         assert!(!manager.has_active_job());
         let jobs = manager.list_jobs();
         assert_eq!(jobs[0].status, AiJobStatus::Failed);
+    }
+
+    #[test]
+    fn progress_throttles_rapid_same_phase_emits_while_updating_snapshot() {
+        let manager = AiJobManager::default();
+        let handle = manager
+            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None, None)
+            .expect("job should start");
+
+        assert!(handle.should_emit_progress("Scanning folder", 1, 10));
+        assert!(!handle.should_emit_progress("Scanning folder", 2, 10));
+        // Phase transition and completion bypass throttle immediately.
+        assert!(handle.should_emit_progress("Ranking", 2, 10));
+        assert!(!handle.should_emit_progress("Ranking", 3, 10));
+        assert!(handle.should_emit_progress("Ranking", 10, 10));
+
+        // In-memory history always reflects the latest progress even when throttled.
+        handle.update_progress("Scanning folder", 4, 10, Some("4/10".into()));
+        handle.update_progress("Scanning folder", 5, 10, Some("5/10".into()));
+        let jobs = manager.list_jobs();
+        assert_eq!(jobs[0].completed, 5);
+        assert_eq!(jobs[0].message.as_deref(), Some("5/10"));
+        handle.finish_cancelled(None);
+    }
+
+    #[test]
+    fn history_keeps_heavy_payload_only_for_most_recent_completed_job() {
+        let manager = AiJobManager::default();
+
+        let first = manager
+            .try_start_job(AiJobKind::FindSimilar, "Scanning", 2, None, None, None)
+            .expect("first job should start");
+        first.finish_completed(
+            "Complete",
+            2,
+            2,
+            Some("First done".into()),
+            Some(vec![SimilarityMatch { path: "a.jpg".into(), score: 0.99 }]),
+        );
+        assert!(manager.list_jobs()[0].results.is_some());
+
+        let second = manager
+            .try_start_job(AiJobKind::FindDuplicates, "Indexing", 2, None, None, None)
+            .expect("second job should start");
+        // While second job is running, first completed job retains its payload.
+        assert!(manager.list_jobs()[1].results.is_some());
+
+        second.complete_with_duplicates(
+            "Found 1 cluster",
+            vec![DuplicateCluster {
+                cluster_id: 1,
+                best_path: "a.jpg".into(),
+                members: Vec::new(),
+            }],
+        );
+
+        let jobs = manager.list_jobs();
+        assert_eq!(jobs.len(), 2);
+        // Most recent completed job keeps its payload.
+        assert!(jobs[0].duplicate_clusters.is_some());
+        // Older completed job has its heavy payload stripped while keeping metadata.
+        assert!(jobs[1].results.is_none());
+        assert_eq!(jobs[1].status, AiJobStatus::Completed);
+        assert_eq!(jobs[1].message.as_deref(), Some("First done"));
     }
 }

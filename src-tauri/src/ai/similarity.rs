@@ -29,14 +29,14 @@ static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
 /// Preprocess an image into a 224x224 CLIP RGB normalized NCHW `f32` tensor (`[1, 3, 224, 224]`).
 pub fn preprocess_clip_image(image: &DynamicImage) -> Vec<f32> {
     let resized =
-        image.resize_exact(CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE, FilterType::Triangle).to_rgb8();
+        image.resize_exact(CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE, FilterType::Triangle).into_rgba8();
     let plane_size = (CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE) as usize;
     let mut tensor = vec![0.0_f32; CLIP_TENSOR_LEN];
 
     let (r_plane, rest) = tensor.split_at_mut(plane_size);
     let (g_plane, b_plane) = rest.split_at_mut(plane_size);
 
-    for (idx, pixel) in resized.pixels().enumerate() {
+    for (idx, pixel) in resized.as_raw().as_chunks::<4>().0.iter().enumerate() {
         r_plane[idx] = (f32::from(pixel[0]) / 255.0 - CLIP_MEAN[0]) / CLIP_STD[0];
         g_plane[idx] = (f32::from(pixel[1]) / 255.0 - CLIP_MEAN[1]) / CLIP_STD[1];
         b_plane[idx] = (f32::from(pixel[2]) / 255.0 - CLIP_MEAN[2]) / CLIP_STD[2];
@@ -68,7 +68,19 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (dot as f32).clamp(-1.0, 1.0)
 }
 
+/// Sorts similarity matches descending by score with deterministic ascending path tie-break.
+pub(crate) fn sort_similarity_matches(matches: &mut [SimilarityMatch]) {
+    matches.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(CmpOrdering::Equal)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+}
+
 /// Ranks candidate embeddings descending by cosine similarity against `target`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rank_similar_embeddings(
     target: &[f32],
     candidates: &[(String, Vec<f32>)],
@@ -81,13 +93,7 @@ pub fn rank_similar_embeddings(
         })
         .collect();
 
-    matches.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(CmpOrdering::Equal)
-            .then_with(|| left.path.cmp(&right.path))
-    });
+    sort_similarity_matches(&mut matches);
     matches
 }
 
@@ -127,6 +133,10 @@ impl ClipVisionEncoder {
             .map_err(|e| format!("Failed to configure ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX inter-op threads: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| format!("Failed to configure ONNX memory pattern: {e}"))?
+            .with_config_entry("session.intra_op.allow_spinning", "0")
+            .map_err(|e| format!("Failed to configure ONNX thread spinning: {e}"))?
             .commit_from_file(model_path)
             .map_err(|e| format!("Failed to load vision model '{}': {e}", model_path.display()))?;
 
@@ -307,8 +317,7 @@ pub fn run_find_similar_job(
     };
 
     let target_key = crate::authority::path_key(&target_path);
-    let mut candidate_embeddings: Vec<(String, Vec<f32>)> =
-        Vec::with_capacity(candidate_paths.len());
+    let mut ranked: Vec<SimilarityMatch> = Vec::with_capacity(candidate_paths.len());
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
@@ -318,8 +327,10 @@ pub fn run_find_similar_job(
 
         let completed = index + 1;
         if crate::authority::path_key(candidate_path) == target_key {
-            candidate_embeddings
-                .push((candidate_path.to_string_lossy().into_owned(), target_embedding.clone()));
+            ranked.push(SimilarityMatch {
+                path: candidate_path.to_string_lossy().into_owned(),
+                score: cosine_similarity(&target_embedding, &target_embedding),
+            });
             handle.update_progress(
                 "Scanning folder",
                 completed,
@@ -331,7 +342,10 @@ pub fn run_find_similar_job(
 
         match get_or_compute_embedding(candidate_path, &ctx, &mut encoder, &handle) {
             Ok(emb) => {
-                candidate_embeddings.push((candidate_path.to_string_lossy().into_owned(), emb));
+                ranked.push(SimilarityMatch {
+                    path: candidate_path.to_string_lossy().into_owned(),
+                    score: cosine_similarity(&target_embedding, &emb),
+                });
             }
             Err(err) if err == "AI_JOB_CANCELLED" => {
                 handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
@@ -350,12 +364,14 @@ pub fn run_find_similar_job(
         );
     }
 
+    drop(encoder);
+
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
         return;
     }
 
-    let ranked = rank_similar_embeddings(&target_embedding, &candidate_embeddings);
+    sort_similarity_matches(&mut ranked);
     handle.finish_completed(
         "Complete",
         total,

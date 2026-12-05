@@ -10,9 +10,10 @@ use super::model_manager::{
     model_file_path, runtime_file_path, text_model_file_path, tokenizer_file_path,
 };
 use super::similarity::{
-    ensure_ort_environment, get_or_compute_embedding, l2_normalize, rank_similar_embeddings,
-    ClipVisionEncoder, EmbeddingContext,
+    cosine_similarity, ensure_ort_environment, get_or_compute_embedding, l2_normalize,
+    sort_similarity_matches, ClipVisionEncoder, EmbeddingContext,
 };
+use super::SimilarityMatch;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,6 +49,10 @@ impl ClipTextEncoder {
             .map_err(|e| format!("Failed to configure ONNX text intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX text inter-op threads: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| format!("Failed to configure ONNX text memory pattern: {e}"))?
+            .with_config_entry("session.intra_op.allow_spinning", "0")
+            .map_err(|e| format!("Failed to configure ONNX text thread spinning: {e}"))?
             .commit_from_file(model_path)
             .map_err(|e| format!("Failed to load text model '{}': {e}", model_path.display()))?;
 
@@ -169,6 +174,7 @@ pub fn run_semantic_search_job(
         }
     };
     let encoded_query = tokenizer.encode(&query);
+    drop(tokenizer);
 
     let text_embedding = {
         let mut text_encoder =
@@ -202,8 +208,7 @@ pub fn run_semantic_search_job(
         intra_op_threads,
     };
     let mut vision_encoder: Option<ClipVisionEncoder> = None;
-    let mut candidate_embeddings: Vec<(String, Vec<f32>)> =
-        Vec::with_capacity(candidate_paths.len());
+    let mut ranked: Vec<SimilarityMatch> = Vec::with_capacity(candidate_paths.len());
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
@@ -214,7 +219,10 @@ pub fn run_semantic_search_job(
         let completed = index + 1;
         match get_or_compute_embedding(candidate_path, &ctx, &mut vision_encoder, &handle) {
             Ok(emb) => {
-                candidate_embeddings.push((candidate_path.to_string_lossy().into_owned(), emb));
+                ranked.push(SimilarityMatch {
+                    path: candidate_path.to_string_lossy().into_owned(),
+                    score: cosine_similarity(&text_embedding, &emb),
+                });
             }
             Err(err) if err == "AI_JOB_CANCELLED" => {
                 handle.finish_cancelled(Some("AI search cancelled.".to_string()));
@@ -233,12 +241,14 @@ pub fn run_semantic_search_job(
         );
     }
 
+    drop(vision_encoder);
+
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("AI search cancelled.".to_string()));
         return;
     }
 
-    let ranked = rank_similar_embeddings(&text_embedding, &candidate_embeddings);
+    sort_similarity_matches(&mut ranked);
     handle.finish_completed(
         "Complete",
         total,
@@ -251,6 +261,7 @@ pub fn run_semantic_search_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::similarity::rank_similar_embeddings;
 
     #[test]
     fn normalize_semantic_query_trims_collapses_and_rejects_empty() {

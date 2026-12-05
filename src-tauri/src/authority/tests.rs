@@ -1202,3 +1202,39 @@ fn search_folder_captions_skips_directory_and_symlink_sidecars() {
         .unwrap();
     assert!(hits.is_empty());
 }
+
+#[test]
+fn resolve_session_image_paths_validates_session_and_returns_valid_paths() {
+    let root = tempdir().unwrap();
+    let alpha = image(root.path(), "alpha.png");
+    let beta = image(root.path(), "beta.png");
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+    assert_eq!(opened.images.len(), 2);
+
+    // Non-main window and foreign session IDs are rejected.
+    assert!(state.resolve_session_image_paths("secondary", &opened.session_id, None).is_err());
+    assert!(state.resolve_session_image_paths("main", "foreign-session-id", None).is_err());
+
+    // Resolving all session images returns both valid paths.
+    let all_paths = state.resolve_session_image_paths("main", &opened.session_id, None).unwrap();
+    assert_eq!(all_paths.len(), 2);
+    assert!(all_paths.iter().any(|p| path_key(p) == path_key(&canonical(&alpha).unwrap())));
+    assert!(all_paths.iter().any(|p| path_key(p) == path_key(&canonical(&beta).unwrap())));
+
+    // Resolving a requested subset returns only valid matching IDs and skips unknown IDs.
+    let first_id = opened.images[0].image_id.clone();
+    let subset = state
+        .resolve_session_image_paths(
+            "main",
+            &opened.session_id,
+            Some(&[first_id, "unknown-id".to_string()]),
+        )
+        .unwrap();
+    assert_eq!(subset.len(), 1);
+
+    // Closing the session rejects further bulk resolution.
+    state.close("main", &opened.session_id).unwrap();
+    assert!(state.resolve_session_image_paths("main", &opened.session_id, None).is_err());
+}

@@ -120,10 +120,9 @@ pub fn put_cached_embedding(
         }
     };
 
-    let write_res = (|| -> std::io::Result<()> {
-        temp_file.write_all(&payload)?;
-        temp_file.sync_all()
-    })();
+    // Rebuildable cache: skip FlushFileBuffers/fsync; atomic temp-file + rename
+    // plus header/size validation on read already guards against partial writes.
+    let write_res = temp_file.write_all(&payload);
     drop(temp_file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&temp_path);

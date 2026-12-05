@@ -575,6 +575,38 @@ impl Authority {
         validate_root(&root)?;
         validate_image(&root, &paths[0])
     }
+    /// Bulk read-only image path resolution for AI pipelines. Locks the session
+    /// once, validates the root once, and validates each source image path without
+    /// cloning/sorting a `Snapshot` or probing sidecar files.
+    pub(crate) fn resolve_session_image_paths(
+        &self,
+        window: &str,
+        session_id: &str,
+        image_ids: Option<&[String]>,
+    ) -> Result<Vec<PathBuf>, String> {
+        main_only(window)?;
+        let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, stored_paths) = {
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, false)?;
+            let paths: Vec<PathBuf> = match image_ids {
+                Some(ids) if !ids.is_empty() => ids
+                    .iter()
+                    .filter_map(|id| session.images.get(id).map(|record| record.path.clone()))
+                    .collect(),
+                _ => session.images.values().map(|record| record.path.clone()).collect(),
+            };
+            (session.root.clone(), paths)
+        };
+        validate_root(&root)?;
+        let mut resolved = Vec::with_capacity(stored_paths.len());
+        for stored in stored_paths {
+            if let Ok(current) = validate_source(&root, &stored) {
+                resolved.push(current);
+            }
+        }
+        Ok(resolved)
+    }
     pub fn root(&self, window: &str, session_id: &str) -> Result<PathBuf, String> {
         let mut registry = self.lock()?;
         Ok(active(&mut registry, window, session_id, true)?.root.clone())
@@ -771,12 +803,16 @@ fn validate_source(root: &Path, stored: &Path) -> Result<PathBuf, String> {
 fn validate_sidecars(root: &Path, current: &Path) -> Result<(), String> {
     // Sidecars are implicitly readable only beside an authorized image. Reject aliases
     // before metadata/caption/transfer implementations can follow them.
-    let mut sidecars: Vec<_> = ["txt", "caption", "xmp", "TXT", "CAPTION", "XMP"]
-        .into_iter()
-        .map(|extension| current.with_extension(extension))
-        .collect();
+    #[cfg(windows)]
+    const EXTENSIONS: &[&str] = &["txt", "caption", "xmp"];
+    #[cfg(not(windows))]
+    const EXTENSIONS: &[&str] = &["txt", "caption", "xmp", "TXT", "CAPTION", "XMP"];
+
+    let mut sidecars: Vec<_> =
+        EXTENSIONS.iter().map(|extension| current.with_extension(extension)).collect();
     if let Some(name) = current.file_name().and_then(|v| v.to_str()) {
         sidecars.push(current.with_file_name(format!("{name}.xmp")));
+        #[cfg(not(windows))]
         sidecars.push(current.with_file_name(format!("{name}.XMP")));
     }
     for sidecar in sidecars {
