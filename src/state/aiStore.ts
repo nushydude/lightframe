@@ -127,13 +127,34 @@ function notifyAiToast(message: string, kind: 'info' | 'error') {
   });
 }
 
+function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
+  if (!isTerminalJobStatus(snapshot.status)) {
+    return snapshot;
+  }
+  if (
+    snapshot.results === undefined &&
+    snapshot.duplicateClusters === undefined &&
+    snapshot.autoTags === undefined &&
+    snapshot.extractedText === undefined
+  ) {
+    return snapshot;
+  }
+  const compacted: AiJobSnapshot = { ...snapshot };
+  delete compacted.results;
+  delete compacted.duplicateClusters;
+  delete compacted.autoTags;
+  delete compacted.extractedText;
+  return compacted;
+}
+
 function upsertJob(jobs: AiJobSnapshot[], incoming: AiJobSnapshot): AiJobSnapshot[] {
-  const index = jobs.findIndex((job) => job.jobId === incoming.jobId);
+  const stored = compactJobSnapshot(incoming);
+  const index = jobs.findIndex((job) => job.jobId === stored.jobId);
   if (index === -1) {
-    return [incoming, ...jobs].slice(0, 20);
+    return [stored, ...jobs].slice(0, 20);
   }
   const next = [...jobs];
-  next[index] = incoming;
+  next[index] = stored;
   return next;
 }
 
@@ -340,7 +361,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   hydrateJobs: async () => {
     try {
-      const jobs = await getAiJobs();
+      const jobs = (await getAiJobs()).map(compactJobSnapshot);
       const activeJob = jobs.find((job) => isActiveJobStatus(job.status)) ?? null;
       set({ jobs, activeJob });
     } catch {

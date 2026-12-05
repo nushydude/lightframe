@@ -42,7 +42,7 @@ interface CurationState {
   mutationRevision: number;
   failedOperation: { intent: CurationIntent; revision: number } | null;
   errorDismissed: boolean;
-  loadCuration: (filePaths?: string[]) => Promise<void>;
+  loadCuration: (filePaths?: string[], options?: { replace?: boolean }) => Promise<void>;
   toggleFavorite: (filePath: string) => Promise<void>;
   setRating: (filePath: string, rating: number) => Promise<void>;
   setFavoriteForPaths: (filePaths: string[], favorite: boolean) => Promise<void>;
@@ -240,9 +240,10 @@ function commitLoadedCuration(
   set: (partial: Partial<CurationState>) => void,
   get: () => CurationState,
   normalized: Record<string, ImageCuration>,
-  filePaths?: string[]
+  filePaths?: string[],
+  replace = false
 ): void {
-  if (filePaths && filePaths.length > 0) {
+  if (filePaths && filePaths.length > 0 && !replace) {
     const state = get();
     const { view, favoritePaths } = mergeScopedCuration(state, normalized, filePaths);
     set({ curationByPath: view, curationView: view, favoritePaths });
@@ -356,7 +357,7 @@ export const useCurationStore = create<CurationState>((set, get) => {
     failedOperation: null,
     errorDismissed: false,
 
-    loadCuration: async (filePaths) => {
+    loadCuration: async (filePaths, options) => {
       const revision = ++nextLoadRevision;
       set({ loadStatus: 'loading', loadError: null, errorDismissed: false });
       try {
@@ -364,7 +365,7 @@ export const useCurationStore = create<CurationState>((set, get) => {
           filePaths && filePaths.length > 0 ? await readCurationMetadataForPaths(filePaths) : {};
         if (revision === nextLoadRevision) {
           const normalized = normalizeCuration(metadata);
-          commitLoadedCuration(set, get, normalized, filePaths);
+          commitLoadedCuration(set, get, normalized, filePaths, options?.replace);
           set({ isLoaded: true, loadStatus: 'loaded' });
         }
       } catch (error) {

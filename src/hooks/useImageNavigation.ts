@@ -232,7 +232,10 @@ export async function installOpenedSession(
   rememberOpenedFolder(snapshot.folderPath);
   void useCurationStore
     .getState()
-    .loadCuration(snapshot.images.map((image) => image.path))
+    .loadCuration(
+      snapshot.images.map((image) => image.path),
+      { replace: true }
+    )
     .catch(() => undefined);
   if (!snapshot.images.length) state.setError('No supported images found in the selected folder');
   const selected = snapshot.images.find((image) => image.image_id === snapshot.selectedImageId);
@@ -522,7 +525,10 @@ export function useImageNavigation() {
       });
       void useCurationStore
         .getState()
-        .loadCuration(folderImages.map((image) => image.path))
+        .loadCuration(
+          folderImages.map((image) => image.path),
+          { replace: true }
+        )
         .catch(() => undefined);
       setMarkedPaths(
         getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, nextFolderPath)
@@ -569,7 +575,10 @@ export function useImageNavigation() {
           });
           void useCurationStore
             .getState()
-            .loadCuration(verifiedImages.map((image) => image.path))
+            .loadCuration(
+              verifiedImages.map((image) => image.path),
+              { replace: true }
+            )
             .catch(() => undefined);
           recordFolderOpenBackgroundRefreshTelemetry(getNow() - backgroundRefreshStartedAt);
         } catch (err) {
@@ -607,7 +616,10 @@ export function useImageNavigation() {
         });
         void useCurationStore
           .getState()
-          .loadCuration(folderImages.map((image) => image.path))
+          .loadCuration(
+            folderImages.map((image) => image.path),
+            { replace: true }
+          )
           .catch(() => undefined);
         setMarkedPaths(
           getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
@@ -670,7 +682,10 @@ export function useImageNavigation() {
 
         void useCurationStore
           .getState()
-          .loadCuration(snapshot.images.map((image) => image.path))
+          .loadCuration(
+            snapshot.images.map((image) => image.path),
+            { replace: true }
+          )
           .catch(() => undefined);
         if (!snapshot.needsRefresh) {
           setMarkedPaths(
@@ -852,7 +867,10 @@ export function useImageNavigation() {
         if (loadDiscoveredCuration) {
           void useCurationStore
             .getState()
-            .loadCuration(refreshedImages.map((image) => image.path))
+            .loadCuration(
+              refreshedImages.map((image) => image.path),
+              { replace: true }
+            )
             .catch(() => undefined);
         }
       } catch (err) {

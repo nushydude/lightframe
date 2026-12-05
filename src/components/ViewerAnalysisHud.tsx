@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   hasNonNeutralLookAdjustments,
   useViewerAnalysisStore,
@@ -187,21 +188,48 @@ function PrecisionLoupe({
   imageBounds: ImageBounds | null;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const pendingCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const rafIdRef = useRef<number | null>(null);
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
+    const cancelPendingFrame = () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+
     const handleMove = (event: PointerEvent) => {
       const rect = container.getBoundingClientRect();
-      setCursor({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+      pendingCursorRef.current = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          const nextCursor = pendingCursorRef.current;
+          if (nextCursor) {
+            setCursor(nextCursor);
+          }
+        });
+      }
     };
-    const handleLeave = () => setCursor(null);
+    const handleLeave = () => {
+      pendingCursorRef.current = null;
+      cancelPendingFrame();
+      setCursor(null);
+    };
 
     container.addEventListener('pointermove', handleMove);
     container.addEventListener('pointerleave', handleLeave);
     return () => {
+      pendingCursorRef.current = null;
+      cancelPendingFrame();
       container.removeEventListener('pointermove', handleMove);
       container.removeEventListener('pointerleave', handleLeave);
     };
@@ -365,7 +393,17 @@ export function ViewerAnalysisHud({
     showLookPreview,
     toggleHistogram,
     toggleLookPreview,
-  } = useViewerAnalysisStore();
+  } = useViewerAnalysisStore(
+    useShallow((state) => ({
+      showHistogram: state.showHistogram,
+      showFocusPeaking: state.showFocusPeaking,
+      showClippingOverlay: state.showClippingOverlay,
+      showLoupe: state.showLoupe,
+      showLookPreview: state.showLookPreview,
+      toggleHistogram: state.toggleHistogram,
+      toggleLookPreview: state.toggleLookPreview,
+    }))
+  );
 
   const needsCanvasOverlay = showFocusPeaking || showClippingOverlay;
   const sample = useSampledImage(imgRef, imageKey, showHistogram || needsCanvasOverlay);

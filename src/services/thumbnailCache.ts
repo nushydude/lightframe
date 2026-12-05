@@ -9,11 +9,6 @@ import {
 } from './performanceTelemetry';
 import { estimateThumbnailAssetBytes } from './cacheMemory';
 import { getPerformanceModeProfile } from './performanceMode';
-import {
-  releaseRetainedDecodedImage,
-  retainDecodedImage,
-  type RetainedImageHandle,
-} from './retainedImage';
 
 const DEFAULT_FALLBACK_THUMBNAIL_SIZE = 160;
 type ThumbnailCacheEntry = {
@@ -21,7 +16,6 @@ type ThumbnailCacheEntry = {
   url?: string;
   estimatedBytes: number;
   lastAccessedAt: number;
-  retainedImage?: RetainedImageHandle;
   inFlightPromise?: Promise<string>;
   inFlightCancel?: () => void;
 };
@@ -68,14 +62,6 @@ function normalizeLimit(value: number, fallback: number): number {
   return Math.max(0, Math.floor(value));
 }
 
-function releaseThumbnailCacheEntry(entry: ThumbnailCacheEntry): void {
-  if (!entry.retainedImage) {
-    return;
-  }
-  releaseRetainedDecodedImage(entry.retainedImage);
-  entry.retainedImage = undefined;
-}
-
 function deleteThumbnailCacheEntry(path: string): void {
   const entry = thumbnailCache.get(path);
   if (!entry) {
@@ -84,7 +70,6 @@ function deleteThumbnailCacheEntry(path: string): void {
 
   thumbnailCache.delete(path);
   thumbnailCacheEstimatedBytes -= entry.estimatedBytes;
-  releaseThumbnailCacheEntry(entry);
 }
 
 function setThumbnailCacheEntry(path: string, entry: ThumbnailCacheEntry): void {
@@ -99,7 +84,6 @@ function updateThumbnailEntryAsset(
   width?: number | null,
   height?: number | null
 ): void {
-  releaseThumbnailCacheEntry(entry);
   thumbnailCacheEstimatedBytes -= entry.estimatedBytes;
   entry.url = url;
   entry.estimatedBytes = estimateThumbnailAssetBytes({
@@ -108,7 +92,6 @@ function updateThumbnailEntryAsset(
     height,
     fallbackSize: DEFAULT_FALLBACK_THUMBNAIL_SIZE,
   });
-  entry.retainedImage = retainDecodedImage(url);
   thumbnailCacheEstimatedBytes += entry.estimatedBytes;
 }
 
@@ -437,21 +420,61 @@ export function evictThumbnailsExcept(
       !latestKeepPaths.has(job.sourcePath)
   );
   enforceCacheLimit();
-  for (const [path, entry] of thumbnailCache.entries()) {
-    if (!latestVisiblePaths.has(path) && entry.retainedImage) {
-      releaseThumbnailCacheEntry(entry);
-    }
-  }
   if (cancelledAny) {
     syncThumbnailTelemetry();
   }
 }
 
-export function trimIdleThumbnailCache(): void {
-  for (const entry of thumbnailCache.values()) {
-    if (entry.retainedImage) {
-      releaseThumbnailCacheEntry(entry);
+export function pruneThumbnailsNotIn(keepPaths: Iterable<string>): void {
+  const keepSet = keepPaths instanceof Set ? keepPaths : new Set(keepPaths);
+  let prunedAny = false;
+  for (const [path, entry] of Array.from(thumbnailCache.entries())) {
+    if (!keepSet.has(path)) {
+      if (entry.inFlightCancel) {
+        const cancel = entry.inFlightCancel;
+        entry.inFlightPromise = undefined;
+        entry.inFlightCancel = undefined;
+        cancel();
+      }
+      deleteThumbnailCacheEntry(path);
+      listenersByPath.delete(path);
+      requestMetadataByPath.delete(path);
+      prunedAny = true;
     }
+  }
+  for (const path of Array.from(requestMetadataByPath.keys())) {
+    if (!keepSet.has(path)) {
+      requestMetadataByPath.delete(path);
+    }
+  }
+  for (const path of Array.from(listenersByPath.keys())) {
+    if (!keepSet.has(path)) {
+      listenersByPath.delete(path);
+    }
+  }
+  imageWorkScheduler.cancelQueued(
+    (job) =>
+      (job.priority === 'visible-thumbnail' || job.priority === 'foreground-thumbnail') &&
+      job.key.startsWith('thumbnail:') &&
+      !keepSet.has(job.sourcePath)
+  );
+  if (prunedAny) {
+    syncThumbnailTelemetry();
+  }
+}
+
+export function trimIdleThumbnailCache(): void {
+  let evictedAny = false;
+  for (const [path, entry] of Array.from(thumbnailCache.entries())) {
+    if (!latestVisiblePaths.has(path) && !entry.inFlightPromise) {
+      deleteThumbnailCacheEntry(path);
+      listenersByPath.delete(path);
+      requestMetadataByPath.delete(path);
+      evictedAny = true;
+    }
+  }
+  if (evictedAny) {
+    syncThumbnailTelemetry();
   }
 }
 
@@ -468,16 +491,12 @@ export function configureThumbnailCache(options: { cacheBudgetBytes?: number }):
 // fallow-ignore-next-line unused-export -- test-only cache reset seam
 export function clearThumbnailCacheForTests(): void {
   imageWorkScheduler.resetForTests();
-  for (const entry of thumbnailCache.values()) {
-    releaseThumbnailCacheEntry(entry);
-  }
   thumbnailCache.clear();
   consumerPaths.clear();
   thumbnailCacheEstimatedBytes = 0;
   listenersByPath.clear();
   requestMetadataByPath.clear();
   latestKeepPaths = new Set();
-  latestVisiblePaths = new Set();
   latestVisiblePaths = new Set();
   accessCounter = 0;
   thumbnailCacheBudgetBytes = getPerformanceModeProfile('balanced').thumbnailCacheBudgetBytes;

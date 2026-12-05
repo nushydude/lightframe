@@ -3,6 +3,7 @@ import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageCanvas } from './ImageCanvas';
 import { useViewerStore } from '../state/viewerStore';
+import { NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS } from '../services/navigationCacheConfig';
 import type { ImageMetadata } from '../types/image';
 
 const {
@@ -73,6 +74,10 @@ vi.mock('../services/imageAssetCache', () => ({
   preloadFullAsset: preloadFullAssetMock,
   trimImageAssetCache: trimImageAssetCacheMock,
   invalidateImageAsset: invalidateImageAssetMock,
+}));
+
+vi.mock('../services/thumbnailCache', () => ({
+  pruneThumbnailsNotIn: vi.fn(),
 }));
 
 vi.mock('../services/imageWorkScheduler', () => ({
@@ -435,7 +440,7 @@ describe('ImageCanvas', () => {
     render(<ImageCanvas />);
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
     });
 
@@ -487,7 +492,7 @@ describe('ImageCanvas', () => {
     expect(folderPruneCall?.[2]).toMatchObject({ pruneMissing: true });
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -523,7 +528,7 @@ describe('ImageCanvas', () => {
     render(<ImageCanvas />);
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
     });
 
@@ -535,7 +540,7 @@ describe('ImageCanvas', () => {
     });
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
     });
 
@@ -603,7 +608,7 @@ describe('ImageCanvas', () => {
     render(<ImageCanvas />);
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
     });
 
@@ -620,7 +625,7 @@ describe('ImageCanvas', () => {
     }
 
     await act(async () => {
-      vi.advanceTimersByTime(200);
+      vi.advanceTimersByTime(NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS);
       await Promise.resolve();
     });
 

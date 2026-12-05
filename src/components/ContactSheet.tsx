@@ -611,18 +611,29 @@ export function ContactSheet({
     visibleRange.startIndex,
   ]);
 
+  const contentWidthRef = useRef(contentWidth);
+  const viewportHeightRef = useRef(viewportHeight);
+  const rememberGridAnchorRef = useRef(rememberGridAnchor);
+  contentWidthRef.current = contentWidth;
+  viewportHeightRef.current = viewportHeight;
+  rememberGridAnchorRef.current = rememberGridAnchor;
+
   useEffect(() => {
     const content = contentRef.current;
     if (!content) return;
 
     const updateMetrics = () => {
-      const nextWidth = content.clientWidth || contentWidth;
+      const currentWidth = contentWidthRef.current;
+      const currentHeight = viewportHeightRef.current;
+      const nextWidth = content.clientWidth || currentWidth;
       const nextHeight = content.clientHeight;
       if (nextWidth > 0 && nextHeight > 0) {
         hasMeasuredGridRef.current = true;
       }
-      if (nextWidth !== contentWidth || nextHeight !== viewportHeight) {
-        rememberGridAnchor();
+      if (nextWidth !== currentWidth || nextHeight !== currentHeight) {
+        rememberGridAnchorRef.current();
+        contentWidthRef.current = nextWidth;
+        viewportHeightRef.current = nextHeight;
         setContentWidth(nextWidth);
       }
       setViewportHeight(nextHeight);
@@ -635,7 +646,7 @@ export function ContactSheet({
     observer.observe(content);
 
     return () => observer.disconnect();
-  }, [contentWidth, rememberGridAnchor, viewportHeight]);
+  }, []);
 
   useLayoutEffect(() => {
     const content = contentRef.current;
@@ -730,16 +741,10 @@ export function ContactSheet({
 
   useEffect(() => {
     const viewportStart = layout.firstVisibleRow * columns;
+    const visibleRowSpan = Math.max(1, Math.ceil(viewportHeight / layout.rowPitch) + 1);
     const viewportEnd = Math.min(
       searchResults.length,
-      (layout.firstVisibleRow +
-        Math.max(
-          1,
-          Math.ceil(
-            (viewportHeight + layout.fractionalRowOffset * layout.rowPitch) / layout.rowPitch
-          )
-        )) *
-        columns
+      (layout.firstVisibleRow + visibleRowSpan) * columns
     );
     const immediateResults = searchResults.slice(viewportStart, viewportEnd);
     const immediatePaths = new Set(immediateResults.map(({ image }) => image.path));
@@ -784,7 +789,6 @@ export function ContactSheet({
   }, [
     columns,
     layout.firstVisibleRow,
-    layout.fractionalRowOffset,
     layout.rowPitch,
     viewportHeight,
     handleVisibleThumbnailLoaded,

@@ -700,4 +700,73 @@ describe('aiStore', () => {
     expect(useAiStore.getState().autoTagMode.isActive).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
+
+  it('strips bulky payloads from terminal jobs stored in jobs[] while populating active modes and toasts', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sim-compact',
+      kind: 'findSimilar',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      targetPath: 'C:\\Photos\\a.jpg',
+      results: [{ path: 'C:\\Photos\\a.jpg', score: 1.0 }],
+    });
+    expect(useAiStore.getState().similarityMode.results).toHaveLength(1);
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'sim-compact')?.results
+    ).toBeUndefined();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-compact',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      duplicateClusters: [
+        {
+          clusterId: 1,
+          bestPath: 'C:\\Photos\\a.jpg',
+          members: [
+            { path: 'C:\\Photos\\a.jpg', sharpnessScore: 300, similarityToBest: 1, isBest: true },
+          ],
+        },
+      ],
+    });
+    expect(useAiStore.getState().duplicateMode.clusters).toHaveLength(1);
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'dup-compact')?.duplicateClusters
+    ).toBeUndefined();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-compact',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      autoTags: [{ path: 'C:\\Photos\\a.jpg', tags: [{ label: 'Nature', score: 0.4 }] }],
+    });
+    expect(useAiStore.getState().autoTagMode.results).toHaveLength(1);
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'tag-compact')?.autoTags
+    ).toBeUndefined();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-compact',
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      extractedText: 'Extracted receipt text',
+    });
+    expect(lastToast()?.message).toBe('Copied text to clipboard.');
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'ocr-compact')?.extractedText
+    ).toBeUndefined();
+  });
 });
