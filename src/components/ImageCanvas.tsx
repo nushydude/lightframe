@@ -21,6 +21,7 @@ import {
   requestFullAsset,
   trimImageAssetCache,
 } from '../services/imageAssetCache';
+import { pruneThumbnailsNotIn } from '../services/thumbnailCache';
 import { IMAGE_WORK_PRIORITY } from '../services/imageWorkScheduler';
 import {
   recordFullResolutionReadyTelemetry,
@@ -645,6 +646,7 @@ export function ImageCanvas({
 
   useEffect(() => {
     trimImageAssetCache(cacheRetentionPaths, Number.POSITIVE_INFINITY, { pruneMissing: true });
+    pruneThumbnailsNotIn(cacheRetentionPaths);
   }, [cacheRetentionPaths]);
 
   // Preload adjacent images

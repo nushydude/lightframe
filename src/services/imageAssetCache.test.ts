@@ -472,15 +472,58 @@ describe('imageAssetCache', () => {
     expect(getPreviewImageMock).toHaveBeenCalledTimes(2);
   });
 
-  it('trimIdleImageAssetCache releases all retained preview handles except the current path', async () => {
+  it('caps retained decoded previews to active plus immediate neighbors while keeping farther URLs cached', async () => {
+    const { getPreviewAsset, preloadPreviewAsset, trimImageAssetCache } = await loadCacheModule();
+    const paths = [
+      'C:/images/cap-0.jpg',
+      'C:/images/cap-1.jpg',
+      'C:/images/cap-2.jpg',
+      'C:/images/cap-3.jpg',
+      'C:/images/cap-4.jpg',
+    ];
+
+    const urls: string[] = [];
+    for (const path of paths) {
+      urls.push(await getPreviewAsset(path));
+    }
+
+    // Active window lists active + 4 neighbors; only the first 3 keep retained decoded bitmaps.
+    trimImageAssetCache(new Set(paths), 12);
+
+    const handle0 = retainDecodedImageMock.mock.results[0]?.value;
+    const handle1 = retainDecodedImageMock.mock.results[1]?.value;
+    const handle2 = retainDecodedImageMock.mock.results[2]?.value;
+    const handle3 = retainDecodedImageMock.mock.results[3]?.value;
+    const handle4 = retainDecodedImageMock.mock.results[4]?.value;
+
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle3);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle4);
+    expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(handle2);
+
+    // Farther preloaded previews outside the 3-item retained window do not retain detached bitmaps.
+    retainDecodedImageMock.mockClear();
+    await preloadPreviewAsset('C:/images/cap-5.jpg');
+    expect(retainDecodedImageMock).not.toHaveBeenCalled();
+
+    // Cached URLs for farther previews still hit without re-invoking Rust IPC.
+    expect(await getPreviewAsset(paths[3])).toBe(urls[3]);
+    expect(await getPreviewAsset(paths[4])).toBe(urls[4]);
+    expect(getPreviewImageMock).toHaveBeenCalledTimes(6);
+
+    // Unused handles are already released by cap enforcement.
+    expect(handle0).toBeDefined();
+    expect(handle1).toBeDefined();
+  });
+
+  it('trimIdleImageAssetCache evicts non-current previews while preserving the active preview URL', async () => {
     const { getPreviewAsset, trimIdleImageAssetCache } = await loadCacheModule();
     const pathA = 'C:/images/idle-a.jpg';
     const pathB = 'C:/images/idle-b.jpg';
     const pathC = 'C:/images/idle-c.jpg';
 
-    const urlA = await getPreviewAsset(pathA);
+    await getPreviewAsset(pathA);
     const urlB = await getPreviewAsset(pathB);
-    const urlC = await getPreviewAsset(pathC);
+    await getPreviewAsset(pathC);
     const handleA = retainDecodedImageMock.mock.results[0]?.value;
     const handleB = retainDecodedImageMock.mock.results[1]?.value;
     const handleC = retainDecodedImageMock.mock.results[2]?.value;
@@ -492,15 +535,18 @@ describe('imageAssetCache', () => {
     expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleC);
     expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(handleB);
 
-    // URL cache hits still avoid IPC after idle trim.
-    expect(await getPreviewAsset(pathA)).toBe(urlA);
+    // Active preview still hits cache without IPC.
     expect(await getPreviewAsset(pathB)).toBe(urlB);
-    expect(await getPreviewAsset(pathC)).toBe(urlC);
     expect(getPreviewImageMock).toHaveBeenCalledTimes(3);
 
-    // Calling again with null releases the remaining current path handle.
+    // Evicted non-active previews re-fetch via IPC when requested again.
+    await getPreviewAsset(pathA);
+    expect(getPreviewImageMock).toHaveBeenCalledTimes(4);
+
+    // Calling again with null releases and evicts the remaining active preview.
     trimIdleImageAssetCache(null);
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(3);
-    expect(releaseRetainedDecodedImageMock).toHaveBeenLastCalledWith(handleB);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleB);
+    await getPreviewAsset(pathB);
+    expect(getPreviewImageMock).toHaveBeenCalledTimes(5);
   });
 });

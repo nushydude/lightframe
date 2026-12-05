@@ -175,6 +175,36 @@ describe('curationStore', () => {
     expect(state.curationByPath['C:/active.jpg']).toMatchObject({ rating: 5 });
   });
 
+  it('replaces prior-folder entries when loadCuration is called with replace: true', async () => {
+    readCurationMetadataForPathsMock.mockResolvedValueOnce({
+      'C:/folder-a/one.jpg': {
+        path: 'C:/folder-a/one.jpg',
+        favorite: true,
+        rating: 4,
+        updated_at: 1,
+      },
+    });
+    await useCurationStore.getState().loadCuration(['C:/folder-a/one.jpg'], { replace: true });
+    expect(useCurationStore.getState().curationByPath['C:/folder-a/one.jpg']).toBeDefined();
+    expect(useCurationStore.getState().favoritePaths.has('C:/folder-a/one.jpg')).toBe(true);
+
+    readCurationMetadataForPathsMock.mockResolvedValueOnce({
+      'C:/folder-b/two.jpg': {
+        path: 'C:/folder-b/two.jpg',
+        favorite: true,
+        rating: 5,
+        updated_at: 2,
+      },
+    });
+    await useCurationStore.getState().loadCuration(['C:/folder-b/two.jpg'], { replace: true });
+
+    const state = useCurationStore.getState();
+    expect(state.curationByPath['C:/folder-a/one.jpg']).toBeUndefined();
+    expect(state.favoritePaths.has('C:/folder-a/one.jpg')).toBe(false);
+    expect(state.curationByPath['C:/folder-b/two.jpg']).toMatchObject({ rating: 5 });
+    expect(state.favoritePaths.has('C:/folder-b/two.jpg')).toBe(true);
+  });
+
   it('toggles favorite for the current path and persists metadata', async () => {
     writeImageCurationMock.mockResolvedValue(undefined);
 

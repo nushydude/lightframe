@@ -60,6 +60,10 @@ vi.mock('../services/imageAssetCache', () => ({
   invalidateImageAsset: invalidateImageAssetMock,
 }));
 
+vi.mock('../services/thumbnailCache', () => ({
+  pruneThumbnailsNotIn: vi.fn(),
+}));
+
 vi.mock('../services/imageWorkScheduler', () => ({
   IMAGE_WORK_PRIORITY: {
     currentPreview: 'current-preview',

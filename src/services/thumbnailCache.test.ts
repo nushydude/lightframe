@@ -14,18 +14,10 @@ const getThumbnailMock = vi.fn<
   }>
 >();
 
-const retainDecodedImageMock = vi.fn((url: string) => ({ url }) as unknown as HTMLImageElement);
-const releaseRetainedDecodedImageMock = vi.fn();
-
 vi.mock('./tauriCommands', () => ({
   generatedImageAssetToUrl: (asset: { file_path: string; cache_key: string }) =>
     `asset://localhost/${asset.file_path}?v=${encodeURIComponent(asset.cache_key)}`,
   getThumbnail: getThumbnailMock,
-}));
-
-vi.mock('./retainedImage', () => ({
-  retainDecodedImage: retainDecodedImageMock,
-  releaseRetainedDecodedImage: releaseRetainedDecodedImageMock,
 }));
 
 function createDeferred<T>() {
@@ -692,25 +684,22 @@ describe('thumbnailCache', () => {
     clearThumbnailCacheForTests();
   });
 
-  it('releases retained decoded handles for non-visible thumbnails while preserving URL hits', async () => {
+  it('trimIdleThumbnailCache evicts non-visible cached thumbnails while preserving visible ones', async () => {
     const {
       clearThumbnailCacheForTests,
       evictThumbnailsExcept,
       getCachedThumbnail,
       loadThumbnail,
+      trimIdleThumbnailCache,
     } = await loadThumbnailCacheModule();
     clearThumbnailCacheForTests();
-    releaseRetainedDecodedImageMock.mockClear();
-    retainDecodedImageMock.mockClear();
 
     getThumbnailMock
       .mockResolvedValueOnce({ file_path: 'C:/cache/vis.jpg', cache_key: 'VIS' })
       .mockResolvedValueOnce({ file_path: 'C:/cache/off.jpg', cache_key: 'OFF' });
 
     const visUrl = await loadThumbnail('C:/images/vis.jpg');
-    const offUrl = await loadThumbnail('C:/images/off.jpg');
-    const visHandle = retainDecodedImageMock.mock.results[0]?.value;
-    const offHandle = retainDecodedImageMock.mock.results[1]?.value;
+    await loadThumbnail('C:/images/off.jpg');
 
     evictThumbnailsExcept(
       new Set(['C:/images/vis.jpg', 'C:/images/off.jpg']),
@@ -718,52 +707,35 @@ describe('thumbnailCache', () => {
       new Set(['C:/images/vis.jpg'])
     );
 
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(1);
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(offHandle);
-    expect(releaseRetainedDecodedImageMock).not.toHaveBeenCalledWith(visHandle);
+    trimIdleThumbnailCache();
 
-    // Both cached disk-asset URLs remain available without re-invoking IPC.
     expect(getCachedThumbnail('C:/images/vis.jpg')).toBe(visUrl);
-    expect(getCachedThumbnail('C:/images/off.jpg')).toBe(offUrl);
-    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
+    expect(getCachedThumbnail('C:/images/off.jpg')).toBeUndefined();
+
+    // When no thumbnails are visible, idle trim evicts the remaining cached entries.
+    evictThumbnailsExcept(new Set(), undefined, new Set());
+    trimIdleThumbnailCache();
+    expect(getCachedThumbnail('C:/images/vis.jpg')).toBeUndefined();
 
     clearThumbnailCacheForTests();
   });
 
-  it('trimIdleThumbnailCache releases all retained thumbnail handles while preserving cached URLs', async () => {
-    const {
-      clearThumbnailCacheForTests,
-      getCachedThumbnail,
-      loadThumbnail,
-      trimIdleThumbnailCache,
-    } = await loadThumbnailCacheModule();
+  it('pruneThumbnailsNotIn evicts prior-folder entries immediately', async () => {
+    const { clearThumbnailCacheForTests, getCachedThumbnail, loadThumbnail, pruneThumbnailsNotIn } =
+      await loadThumbnailCacheModule();
     clearThumbnailCacheForTests();
-    releaseRetainedDecodedImageMock.mockClear();
-    retainDecodedImageMock.mockClear();
 
     getThumbnailMock
-      .mockResolvedValueOnce({ file_path: 'C:/cache/t1.jpg', cache_key: 'T1' })
-      .mockResolvedValueOnce({ file_path: 'C:/cache/t2.jpg', cache_key: 'T2' });
+      .mockResolvedValueOnce({ file_path: 'C:/cache/old.jpg', cache_key: 'OLD' })
+      .mockResolvedValueOnce({ file_path: 'C:/cache/keep.jpg', cache_key: 'KEEP' });
 
-    const url1 = await loadThumbnail('C:/images/t1.jpg');
-    const url2 = await loadThumbnail('C:/images/t2.jpg');
-    const handle1 = retainDecodedImageMock.mock.results[0]?.value;
-    const handle2 = retainDecodedImageMock.mock.results[1]?.value;
+    await loadThumbnail('C:/folder-a/old.jpg');
+    const keepUrl = await loadThumbnail('C:/folder-b/keep.jpg');
 
-    trimIdleThumbnailCache();
+    pruneThumbnailsNotIn(['C:/folder-b/keep.jpg']);
 
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(2);
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle1);
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handle2);
-
-    // Cached URLs still hit without invoking IPC.
-    expect(getCachedThumbnail('C:/images/t1.jpg')).toBe(url1);
-    expect(getCachedThumbnail('C:/images/t2.jpg')).toBe(url2);
-    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
-
-    // Repeating idle trim is a no-op once handles are released.
-    trimIdleThumbnailCache();
-    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(2);
+    expect(getCachedThumbnail('C:/folder-a/old.jpg')).toBeUndefined();
+    expect(getCachedThumbnail('C:/folder-b/keep.jpg')).toBe(keepUrl);
 
     clearThumbnailCacheForTests();
   });
