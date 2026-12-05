@@ -1,3 +1,4 @@
+pub mod auto_tags;
 pub mod clip_tokenizer;
 pub mod commands;
 pub mod duplicates;
@@ -20,6 +21,7 @@ pub enum AiJobKind {
     SemanticSearch,
     ExtractText,
     FindDuplicates,
+    AutoTag,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +60,20 @@ pub struct DuplicateCluster {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct AutoTagScore {
+    pub label: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAutoTags {
+    pub path: String,
+    pub tags: Vec<AutoTagScore>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AiJobSnapshot {
     pub job_id: String,
     pub kind: AiJobKind,
@@ -79,6 +95,8 @@ pub struct AiJobSnapshot {
     pub extracted_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_clusters: Option<Vec<DuplicateCluster>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_tags: Option<Vec<ImageAutoTags>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

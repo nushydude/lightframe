@@ -21,6 +21,7 @@ vi.mock('../../services/tauriCommands', async () => {
     clearAiEmbeddingCache: vi.fn(),
     findSimilarImages: vi.fn(),
     findDuplicateClusters: vi.fn(),
+    autoTagImages: vi.fn(),
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
   };
@@ -88,6 +89,11 @@ describe('aiStore', () => {
         isActive: false,
         clusters: [],
         minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+      },
+      autoTagMode: {
+        isActive: false,
+        results: [],
+        selectedTag: null,
       },
       contextMenu: null,
     });
@@ -551,6 +557,147 @@ describe('aiStore', () => {
     });
 
     expect(useAiStore.getState().duplicateMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('prompts for download when semantic search models are missing for autoTag, then resumes on completion', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce({
+        ...MOCK_READY_STATUS,
+        semanticSearchReady: false,
+        textModelInstalled: false,
+      })
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-tag-1' });
+    vi.mocked(tauriCommands.autoTagImages).mockResolvedValue({ jobId: 'tag-1' });
+
+    await useAiStore.getState().requestAutoTag();
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({ kind: 'autoTag' });
+    expect(tauriCommands.autoTagImages).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-tag-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.autoTagImages).toHaveBeenCalledWith('session-1');
+    });
+  });
+
+  it('activates autoTagMode mutually exclusively with similarityMode and duplicateMode, supports selectAutoTag, and toasts when 0 tagged photos', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+
+    useAiStore.setState({
+      similarityMode: {
+        isActive: true,
+        mode: 'similar',
+        targetPath: 'C:\\Photos\\a.jpg',
+        query: null,
+        results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+      duplicateMode: {
+        isActive: true,
+        clusters: [],
+        minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+      },
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-2',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      autoTags: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          tags: [{ label: 'Nature', score: 0.34 }],
+        },
+      ],
+    });
+
+    let state = useAiStore.getState();
+    expect(state.autoTagMode.isActive).toBe(true);
+    expect(state.autoTagMode.results).toHaveLength(1);
+    expect(state.autoTagMode.selectedTag).toBeNull();
+    expect(state.similarityMode.isActive).toBe(false);
+    expect(state.duplicateMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+
+    useAiStore.getState().selectAutoTag('Nature');
+    expect(useAiStore.getState().autoTagMode.selectedTag).toBe('Nature');
+
+    // Empty autoTags triggers info toast
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-3',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      autoTags: [],
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'No matching categories found.',
+    });
+
+    // Entering duplicateMode clears autoTagMode
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-clear-tag',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      duplicateClusters: [],
+    });
+    state = useAiStore.getState();
+    expect(state.duplicateMode.isActive).toBe(true);
+    expect(state.autoTagMode.isActive).toBe(false);
+  });
+
+  it('cancels active autoTag job on folder switch and ignores stale completions', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'tag-stale',
+        kind: 'autoTag',
+        status: 'running',
+        phase: 'Tagging photos',
+        completed: 2,
+        total: 10,
+      },
+    });
+
+    await useAiStore.getState().cancelActiveSimilarityJob();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('tag-stale');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-stale',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 10,
+      total: 10,
+      autoTags: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          tags: [{ label: 'Nature', score: 0.34 }],
+        },
+      ],
+    });
+
+    expect(useAiStore.getState().autoTagMode.isActive).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
 });
