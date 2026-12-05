@@ -24,7 +24,7 @@ function AiDownloadPrompt({
   onDismiss,
 }: {
   expectedBytes: number;
-  requestKind: 'findSimilar' | 'semanticSearch' | 'findDuplicates';
+  requestKind: 'findSimilar' | 'semanticSearch' | 'findDuplicates' | 'autoTag';
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
@@ -50,16 +50,20 @@ function AiDownloadPrompt({
       <div className="ai-download-prompt">
         <h3>Download CPU AI Models</h3>
         <p>
-          Find Similar Images and AI Search run 100% locally on your CPU using CLIP ViT-B/32 (INT8)
-          and ONNX Runtime ({formatDownloadMb(expectedBytes)}, SHA-256 verified). Nothing is sent to
-          the cloud.
+          Find Similar Images, AI Search, Duplicates, and AI Tags run 100% locally on your CPU using
+          CLIP ViT-B/32 (INT8) and ONNX Runtime ({formatDownloadMb(expectedBytes)}, SHA-256
+          verified). Nothing is sent to the cloud.
         </p>
         <div className="ai-download-prompt-actions">
           <button type="button" className="setting-button-secondary" onClick={onDismiss}>
             Cancel
           </button>
           <button type="button" className="ai-primary-button" onClick={onConfirm}>
-            {requestKind === 'semanticSearch' ? 'Download & Search' : 'Download & Scan'}
+            {requestKind === 'semanticSearch'
+              ? 'Download & Search'
+              : requestKind === 'autoTag'
+                ? 'Download & Tag'
+                : 'Download & Scan'}
           </button>
         </div>
       </div>
@@ -99,6 +103,7 @@ function useAiJobLifecycle() {
   const cancelActiveSimilarityJob = useAiStore((state) => state.cancelActiveSimilarityJob);
   const exitSimilarityMode = useAiStore((state) => state.exitSimilarityMode);
   const exitDuplicateMode = useAiStore((state) => state.exitDuplicateMode);
+  const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
   const folderPath = useViewerStore((state) => state.folderPath);
 
   useEffect(() => {
@@ -125,7 +130,14 @@ function useAiJobLifecycle() {
     void cancelActiveSimilarityJob();
     exitSimilarityMode();
     exitDuplicateMode();
-  }, [cancelActiveSimilarityJob, exitDuplicateMode, exitSimilarityMode, folderPath]);
+    exitAutoTagMode();
+  }, [
+    cancelActiveSimilarityJob,
+    exitAutoTagMode,
+    exitDuplicateMode,
+    exitSimilarityMode,
+    folderPath,
+  ]);
 }
 
 export function AiJobBar() {

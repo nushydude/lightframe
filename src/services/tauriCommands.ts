@@ -774,7 +774,7 @@ export function getFileName(filePath: string): string {
 }
 
 export type AiJobKind =
-  'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText' | 'findDuplicates';
+  'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText' | 'findDuplicates' | 'autoTag';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -795,6 +795,16 @@ export interface DuplicateCluster {
   members: DuplicateClusterMember[];
 }
 
+export interface AutoTagScore {
+  label: string;
+  score: number;
+}
+
+export interface ImageAutoTags {
+  path: string;
+  tags: AutoTagScore[];
+}
+
 export interface AiJobSnapshot {
   jobId: string;
   kind: AiJobKind;
@@ -809,6 +819,7 @@ export interface AiJobSnapshot {
   results?: SimilarityMatch[] | null;
   extractedText?: string | null;
   duplicateClusters?: DuplicateCluster[] | null;
+  autoTags?: ImageAutoTags[] | null;
 }
 
 export interface AiJobStartResponse {
@@ -928,6 +939,18 @@ export async function findDuplicateClusters(
     sessionId,
     candidateImageIds,
     minSimilarity,
+  });
+}
+
+export async function autoTagImages(
+  sessionId: string,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
+
+  return invoke<AiJobStartResponse>('auto_tag_images', {
+    sessionId,
+    candidateImageIds,
   });
 }
 

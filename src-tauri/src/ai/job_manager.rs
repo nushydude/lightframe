@@ -4,7 +4,8 @@
 //! and supports two-level cancellation (cooperative flag + active ORT termination hook).
 
 use super::{
-    AiJobKind, AiJobSnapshot, AiJobStatus, DuplicateCluster, SimilarityMatch, AI_JOB_UPDATE_EVENT,
+    AiJobKind, AiJobSnapshot, AiJobStatus, DuplicateCluster, ImageAutoTags, SimilarityMatch,
+    AI_JOB_UPDATE_EVENT,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -208,6 +209,28 @@ impl AiJobHandle {
         }
     }
 
+    pub fn complete_with_auto_tags(
+        mut self,
+        message: impl Into<String>,
+        auto_tags: Vec<ImageAutoTags>,
+    ) {
+        self.finished = true;
+        self.clear_terminate_hook();
+        let message_text = message.into();
+        let snapshot = self.manager.finish_job(&self.job_id, |job| {
+            job.status = AiJobStatus::Completed;
+            job.phase = "Complete".to_string();
+            job.completed = job.total.max(1);
+            job.total = job.total.max(1);
+            job.message = Some(message_text);
+            job.error = None;
+            job.auto_tags = Some(auto_tags);
+        });
+        if let Some(snapshot) = snapshot {
+            self.emit(&snapshot);
+        }
+    }
+
     pub fn finish_cancelled(mut self, message: Option<String>) {
         self.finished = true;
         self.clear_terminate_hook();
@@ -300,6 +323,7 @@ impl AiJobManager {
             results: None,
             extracted_text: None,
             duplicate_clusters: None,
+            auto_tags: None,
         };
 
         {

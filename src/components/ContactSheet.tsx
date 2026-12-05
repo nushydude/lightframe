@@ -23,7 +23,9 @@ import {
   closeSecondaryWindow,
   openSecondaryWindow,
   searchFolderCaptions,
+  type AutoTagScore,
   type DuplicateCluster,
+  type ImageAutoTags,
 } from '../services/tauriCommands';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
 import { useBurstGrouping } from '../hooks/useBurstAnalysis';
@@ -70,9 +72,16 @@ import type { QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
 import { ContactSheetContextMenu } from './ContactSheetContextMenu';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
+import { AutoTagModeBar } from './AutoTagModeBar';
 import { DuplicateModeBar } from './DuplicateModeBar';
 import { SimilarityModeBar } from './SimilarityModeBar';
 import { ToolbarIcon } from './ToolbarIcon';
+import {
+  applyAutoTagFilter,
+  buildAutoTagCounts,
+  formatAutoTagBadgeLabel,
+  type AutoTagCount,
+} from '../services/autoTagFilter';
 import {
   applyDuplicateClusterFilter,
   formatDuplicateBadgeLabel,
@@ -199,6 +208,19 @@ function dispatchContactSheetMultiSelectShortcut(
   return false;
 }
 
+function remapFilteredImagesToResults(
+  baseResults: ContactSheetSearchResult[],
+  filteredImages: readonly { path: string }[]
+): ContactSheetSearchResult[] {
+  const resultByPath = new Map<string, ContactSheetSearchResult>();
+  for (const entry of baseResults) {
+    resultByPath.set(entry.image.path, entry);
+  }
+  return filteredImages
+    .map((image) => resultByPath.get(image.path))
+    .filter((entry): entry is ContactSheetSearchResult => entry !== undefined);
+}
+
 function mapDuplicateResults(
   baseResults: ContactSheetSearchResult[],
   clusters: DuplicateCluster[]
@@ -212,18 +234,30 @@ function mapDuplicateResults(
     baseResults.map((entry) => entry.image),
     clusters
   );
-  const resultByPath = new Map<string, ContactSheetSearchResult>();
-  for (const entry of baseResults) {
-    resultByPath.set(entry.image.path, entry);
-  }
-  const results = filtered.images
-    .map((image) => resultByPath.get(image.path))
-    .filter((entry): entry is ContactSheetSearchResult => entry !== undefined);
   return {
-    results,
+    results: remapFilteredImagesToResults(baseResults, filtered.images),
     clusterByPath: filtered.clusterByPath,
     duplicatePaths: filtered.duplicatePaths,
     clusterCount: filtered.clusterCount,
+  };
+}
+
+function mapAutoTagResults(
+  baseResults: ContactSheetSearchResult[],
+  tagResults: ImageAutoTags[],
+  selectedTag: string | null
+): {
+  results: ContactSheetSearchResult[];
+  topTagByPath: Record<string, AutoTagScore>;
+  tagCounts: AutoTagCount[];
+} {
+  const baseImages = baseResults.map((entry) => entry.image);
+  const tagCounts = buildAutoTagCounts(baseImages, tagResults);
+  const filtered = applyAutoTagFilter(baseImages, tagResults, selectedTag);
+  return {
+    results: remapFilteredImagesToResults(baseResults, filtered.images),
+    topTagByPath: filtered.topTagByPath,
+    tagCounts,
   };
 }
 
@@ -381,7 +415,10 @@ export function ContactSheet({
 
   const similarityMode = useAiStore((state) => state.similarityMode);
   const duplicateMode = useAiStore((state) => state.duplicateMode);
+  const autoTagMode = useAiStore((state) => state.autoTagMode);
   const requestFindDuplicates = useAiStore((state) => state.requestFindDuplicates);
+  const requestAutoTag = useAiStore((state) => state.requestAutoTag);
+  const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
   useEffect(() => {
     if (!similarityMode.isActive) return;
     pendingScrollTopRef.current = 0;
@@ -398,6 +435,14 @@ export function ContactSheet({
       contentRef.current.scrollTop = 0;
     }
   }, [duplicateMode.isActive, duplicateMode.clusters]);
+  useEffect(() => {
+    if (!autoTagMode.isActive) return;
+    pendingScrollTopRef.current = 0;
+    setScrollTop(0);
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [autoTagMode.isActive, autoTagMode.results, autoTagMode.selectedTag]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const baseSearchResults = useMemo(
     () => searchCatalog(normalizedQuery, searchContext),
@@ -414,9 +459,22 @@ export function ContactSheet({
     }
     return mapDuplicateResults(baseSearchResults, duplicateMode.clusters);
   }, [baseSearchResults, duplicateMode.clusters, duplicateMode.isActive]);
+  const autoTagFilterResult = useMemo(() => {
+    if (!autoTagMode.isActive) {
+      return {
+        results: baseSearchResults,
+        topTagByPath: {} as Record<string, AutoTagScore>,
+        tagCounts: [] as AutoTagCount[],
+      };
+    }
+    return mapAutoTagResults(baseSearchResults, autoTagMode.results, autoTagMode.selectedTag);
+  }, [autoTagMode.isActive, autoTagMode.results, autoTagMode.selectedTag, baseSearchResults]);
   const { results: searchResults, scoreByPath: similarityScoreByPath } = useMemo(() => {
     if (duplicateMode.isActive) {
       return { results: duplicateFilterResult.results, scoreByPath: new Map<string, number>() };
+    }
+    if (autoTagMode.isActive) {
+      return { results: autoTagFilterResult.results, scoreByPath: new Map<string, number>() };
     }
     if (!similarityMode.isActive) {
       return { results: baseSearchResults, scoreByPath: new Map<string, number>() };
@@ -426,12 +484,19 @@ export function ContactSheet({
       similarityMode.results,
       similarityMode.minScore
     );
-  }, [baseSearchResults, duplicateFilterResult.results, duplicateMode.isActive, similarityMode]);
+  }, [
+    autoTagFilterResult.results,
+    autoTagMode.isActive,
+    baseSearchResults,
+    duplicateFilterResult.results,
+    duplicateMode.isActive,
+    similarityMode,
+  ]);
   const resultIndexByPath = useMemo(
     () => buildContactSheetResultIndex(searchResults),
     [searchResults]
   );
-  const isAiFiltered = similarityMode.isActive || duplicateMode.isActive;
+  const isAiFiltered = similarityMode.isActive || duplicateMode.isActive || autoTagMode.isActive;
   const displayedImages = useMemo(
     () => (normalizedQuery || isAiFiltered ? searchResults.map(({ image }) => image) : images),
     [images, isAiFiltered, normalizedQuery, searchResults]
@@ -1970,6 +2035,16 @@ export function ContactSheet({
             >
               Duplicates
             </button>
+            <button
+              className={`contact-sheet-mode-toggle ${autoTagMode.isActive ? 'active' : ''}`}
+              type="button"
+              aria-pressed={autoTagMode.isActive}
+              disabled={images.length === 0}
+              title="Auto-tag photos by category"
+              onClick={() => (autoTagMode.isActive ? exitAutoTagMode() : void requestAutoTag())}
+            >
+              Tags
+            </button>
             {markingMode && (
               <span className="contact-sheet-mark-help">
                 Click images to mark or unmark. Enter opens the image.
@@ -2381,6 +2456,12 @@ export function ContactSheet({
           onSelectDuplicates={handleSelectDuplicates}
         />
       )}
+      {autoTagMode.isActive && (
+        <AutoTagModeBar
+          tagCounts={autoTagFilterResult.tagCounts}
+          totalCount={baseSearchResults.length}
+        />
+      )}
       <div
         className={`contact-sheet-content ${marqueeRect ? 'is-marquee-dragging' : ''}`}
         ref={contentRef}
@@ -2392,11 +2473,13 @@ export function ContactSheet({
           <div className="contact-sheet-empty">
             {duplicateMode.isActive
               ? 'No near-duplicate clusters found at the current threshold.'
-              : similarityMode.isActive
-                ? similarityMode.mode === 'semantic'
-                  ? 'No images meet the current AI match threshold.'
-                  : 'No images meet the current similarity threshold.'
-                : `No filenames match “${searchQuery.trim()}”.`}
+              : autoTagMode.isActive
+                ? 'No images match the selected category tag.'
+                : similarityMode.isActive
+                  ? similarityMode.mode === 'semantic'
+                    ? 'No images meet the current AI match threshold.'
+                    : 'No images meet the current similarity threshold.'
+                  : `No filenames match “${searchQuery.trim()}”.`}
           </div>
         ) : (
           <div
@@ -2504,6 +2587,14 @@ export function ContactSheet({
                         }
                       >
                         {formatDuplicateBadgeLabel(duplicateFilterResult.clusterByPath[image.path])}
+                      </span>
+                    )}
+                    {autoTagMode.isActive && autoTagFilterResult.topTagByPath[image.path] && (
+                      <span
+                        className="grid-similarity-badge grid-autotag-badge"
+                        title={`AI tag: ${formatAutoTagBadgeLabel(autoTagFilterResult.topTagByPath[image.path])}`}
+                      >
+                        {formatAutoTagBadgeLabel(autoTagFilterResult.topTagByPath[image.path])}
                       </span>
                     )}
                     {url ? (

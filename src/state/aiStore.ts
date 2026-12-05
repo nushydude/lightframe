@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  autoTagImages,
   cancelAiJob,
   clearAiEmbeddingCache,
   deleteAiModel,
@@ -13,6 +14,7 @@ import {
   type AiJobSnapshot,
   type AiStatus,
   type DuplicateCluster,
+  type ImageAutoTags,
   type SimilarityMatch,
 } from '../services/tauriCommands';
 import { useViewerStore } from './viewerStore';
@@ -27,7 +29,8 @@ interface ImageContextMenuState {
 type PendingAiRequest =
   | { kind: 'findSimilar'; targetPath: string }
   | { kind: 'semanticSearch'; query: string }
-  | { kind: 'findDuplicates'; minSimilarity: number };
+  | { kind: 'findDuplicates'; minSimilarity: number }
+  | { kind: 'autoTag' };
 
 type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
 
@@ -44,6 +47,12 @@ interface DuplicateModeState {
   isActive: boolean;
   clusters: DuplicateCluster[];
   minSimilarity: number;
+}
+
+interface AutoTagModeState {
+  isActive: boolean;
+  results: ImageAutoTags[];
+  selectedTag: string | null;
 }
 
 export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
@@ -68,6 +77,12 @@ const EMPTY_DUPLICATE_MODE: DuplicateModeState = {
   minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
 };
 
+const EMPTY_AUTO_TAG_MODE: AutoTagModeState = {
+  isActive: false,
+  results: [],
+  selectedTag: null,
+};
+
 function clampDuplicateThreshold(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) {
     return DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
@@ -87,7 +102,12 @@ function isTerminalJobStatus(status: AiJobSnapshot['status']): boolean {
 }
 
 function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return kind === 'findSimilar' || kind === 'semanticSearch' || kind === 'findDuplicates';
+  return (
+    kind === 'findSimilar' ||
+    kind === 'semanticSearch' ||
+    kind === 'findDuplicates' ||
+    kind === 'autoTag'
+  );
 }
 
 function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
@@ -129,6 +149,7 @@ interface AiStoreState {
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
   duplicateMode: DuplicateModeState;
+  autoTagMode: AutoTagModeState;
   contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
@@ -137,6 +158,7 @@ interface AiStoreState {
   requestFindSimilar: (targetPath: string) => Promise<void>;
   requestSemanticSearch: (query: string) => Promise<void>;
   requestFindDuplicates: (minSimilarity?: number) => Promise<void>;
+  requestAutoTag: () => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
@@ -146,8 +168,10 @@ interface AiStoreState {
   cancelJob: (jobId: string) => Promise<void>;
   cancelActiveSimilarityJob: () => Promise<void>;
   setSimilarityMinScore: (minScore: number) => void;
+  selectAutoTag: (label: string | null) => void;
   exitSimilarityMode: () => void;
   exitDuplicateMode: () => void;
+  exitAutoTagMode: () => void;
   openContextMenu: (x: number, y: number, imagePath: string) => void;
   closeContextMenu: () => void;
 }
@@ -212,6 +236,27 @@ async function startFindDuplicatesScan(
   }
 }
 
+async function startAutoTagScan(
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    notifyAiToast('Open a folder before auto-tagging photos.', 'info');
+    return;
+  }
+
+  try {
+    await autoTagImages(sessionId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'autoTag' });
+      return;
+    }
+    notifyAiToast(`Could not start auto-tagging: ${message}`, 'error');
+  }
+}
+
 async function startExtractTextScan(targetPath: string): Promise<void> {
   try {
     await extractTextFromImage(targetPath);
@@ -231,6 +276,8 @@ async function startPendingRequest(
     await startSemanticSearchScan(request.query, onMissingModel);
   } else if (request.kind === 'findDuplicates') {
     await startFindDuplicatesScan(request.minSimilarity, onMissingModel);
+  } else if (request.kind === 'autoTag') {
+    await startAutoTagScan(onMissingModel);
   } else {
     await startExtractTextScan(request.targetPath);
   }
@@ -273,6 +320,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   supersededJobIds: [],
   similarityMode: EMPTY_SIMILARITY_MODE,
   duplicateMode: EMPTY_DUPLICATE_MODE,
+  autoTagMode: EMPTY_AUTO_TAG_MODE,
   contextMenu: null,
 
   refreshStatus: async () => {
@@ -357,6 +405,16 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     );
   },
 
+  requestAutoTag: async () => {
+    set({ contextMenu: null });
+    await queueOrStartSearchRequest(
+      { kind: 'autoTag' },
+      (status) => Boolean(status?.semanticSearchReady),
+      get,
+      set
+    );
+  },
+
   requestExtractText: async (targetPath) => {
     set({ contextMenu: null });
     const existing = get().activeJob;
@@ -401,7 +459,12 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   removeModel: async () => {
     try {
       const status = await deleteAiModel();
-      set({ status, similarityMode: EMPTY_SIMILARITY_MODE, duplicateMode: EMPTY_DUPLICATE_MODE });
+      set({
+        status,
+        similarityMode: EMPTY_SIMILARITY_MODE,
+        duplicateMode: EMPTY_DUPLICATE_MODE,
+        autoTagMode: EMPTY_AUTO_TAG_MODE,
+      });
       notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -453,12 +516,25 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     }));
   },
 
+  selectAutoTag: (label) => {
+    set((state) => ({
+      autoTagMode: {
+        ...state.autoTagMode,
+        selectedTag: label,
+      },
+    }));
+  },
+
   exitSimilarityMode: () => {
     set({ similarityMode: EMPTY_SIMILARITY_MODE });
   },
 
   exitDuplicateMode: () => {
     set({ duplicateMode: EMPTY_DUPLICATE_MODE });
+  },
+
+  exitAutoTagMode: () => {
+    set({ autoTagMode: EMPTY_AUTO_TAG_MODE });
   },
 
   openContextMenu: (x, y, imagePath) => {
@@ -488,8 +564,10 @@ function handleDownloadJobUpdate(
           void get().requestFindSimilar(resumeRequest.targetPath);
         } else if (resumeRequest.kind === 'semanticSearch') {
           void get().requestSemanticSearch(resumeRequest.query);
-        } else {
+        } else if (resumeRequest.kind === 'findDuplicates') {
           void get().requestFindDuplicates(resumeRequest.minSimilarity);
+        } else {
+          void get().requestAutoTag();
         }
       });
     return;
@@ -531,6 +609,7 @@ function handleFindDuplicatesTerminalUpdate(
     const clusters = snapshot.duplicateClusters ?? [];
     set((state) => ({
       similarityMode: EMPTY_SIMILARITY_MODE,
+      autoTagMode: EMPTY_AUTO_TAG_MODE,
       duplicateMode: {
         isActive: true,
         clusters,
@@ -547,6 +626,35 @@ function handleFindDuplicatesTerminalUpdate(
 
   if (snapshot.status === 'failed' && snapshot.error) {
     notifyAiToast(`Duplicate scan failed: ${snapshot.error}`, 'error');
+  }
+}
+
+function handleAutoTagTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed') {
+    const results = snapshot.autoTags ?? [];
+    set({
+      similarityMode: EMPTY_SIMILARITY_MODE,
+      duplicateMode: EMPTY_DUPLICATE_MODE,
+      autoTagMode: {
+        isActive: true,
+        results,
+        selectedTag: null,
+      },
+    });
+    useViewerStore.getState().setViewMode('grid');
+    if (!results.some((entry) => entry.tags.length > 0)) {
+      notifyAiToast('No matching categories found.', 'info');
+    }
+    void get().refreshStatus();
+    return;
+  }
+
+  if (snapshot.status === 'failed' && snapshot.error) {
+    notifyAiToast(`Auto-tagging failed: ${snapshot.error}`, 'error');
   }
 }
 
@@ -580,6 +688,11 @@ function handleSearchTerminalUpdate(
     return;
   }
 
+  if (snapshot.kind === 'autoTag') {
+    handleAutoTagTerminalUpdate(snapshot, get, set);
+    return;
+  }
+
   if (snapshot.status === 'completed' && snapshot.results) {
     const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
     const defaultMinScore =
@@ -587,6 +700,7 @@ function handleSearchTerminalUpdate(
 
     set((state) => ({
       duplicateMode: EMPTY_DUPLICATE_MODE,
+      autoTagMode: EMPTY_AUTO_TAG_MODE,
       similarityMode: {
         isActive: true,
         mode: nextMode,
