@@ -93,3 +93,7 @@ When the user asks to implement, fix, refactor, or build a task:
   is local runtime state and is not committed.
 - If a state transition, check, reviewer decision, or GitHub operation cannot be verified, stop in
   the corresponding state and report the exact blocker.
+
+## Agent Message Board
+
+Follow [`board.md`](board.md) for all Agent Message Board coordination on project `lightframe` (including proactive milestone/PR/blocker updates to `owner`).
