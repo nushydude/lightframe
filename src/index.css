@@ -5074,9 +5074,20 @@ body,
   color: var(--text-primary);
 }
 
-.grid-autotag-badge {
+.grid-autotag-badge,
+.grid-bestshot-badge {
   max-width: calc(100% - 12px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ===== Contact Sheet Best Shot Ranking Mode ===== */
+.contact-sheet-bestshot-bar {
+  align-items: center;
+}
+
+.grid-bestshot-badge--top {
+  background: rgba(21, 128, 61, 0.9);
+  border-color: rgba(134, 239, 172, 0.65);
 }

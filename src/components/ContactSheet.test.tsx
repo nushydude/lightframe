@@ -169,6 +169,7 @@ describe('ContactSheet', () => {
       value: vi.fn(),
     });
     useViewerStore.getState().reset();
+    useAiStore.getState().exitBestShotMode();
     useViewerStore.setState({
       currentIndex: 0,
       viewMode: 'grid',
@@ -2745,5 +2746,101 @@ describe('ContactSheet', () => {
     expect(onExitGridView).not.toHaveBeenCalled();
 
     requestSemanticSearchSpy.mockRestore();
+  });
+
+  it('triggers best shot ranking, renders ranked cards with score pills, slices top picks, and selects visible top items', () => {
+    const images = createContactSheetImages(4);
+    const requestRankBestShotsSpy = vi
+      .spyOn(useAiStore.getState(), 'requestRankBestShots')
+      .mockResolvedValue(undefined);
+
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Best' }));
+    expect(requestRankBestShotsSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useAiStore.setState({
+        bestShotMode: {
+          isActive: true,
+          slice: 'all',
+          results: [
+            {
+              path: 'C:/images/2.jpg',
+              overallScore: 0.91,
+              aestheticScore: 0.9,
+              sharpnessScore: 0.93,
+              rank: 1,
+            },
+            {
+              path: 'C:/images/0.jpg',
+              overallScore: 0.78,
+              aestheticScore: 0.8,
+              sharpnessScore: 0.73,
+              rank: 2,
+            },
+            {
+              path: 'C:/images/3.jpg',
+              overallScore: 0.54,
+              aestheticScore: 0.55,
+              sharpnessScore: 0.52,
+              rank: 3,
+            },
+            {
+              path: 'C:/images/1.jpg',
+              overallScore: 0.32,
+              aestheticScore: 0.3,
+              sharpnessScore: 0.36,
+              rank: 4,
+            },
+          ],
+        },
+      });
+    });
+
+    const modeBar = screen.getByRole('region', { name: 'AI best shots ranking' });
+    expect(within(modeBar).getByText('Best Shots')).toBeInTheDocument();
+    expect(within(modeBar).getByText('4 photos ranked')).toBeInTheDocument();
+
+    const orderedCells = screen.getAllByRole('gridcell');
+    expect(orderedCells.map((cell) => cell.getAttribute('aria-label'))).toEqual([
+      '2.jpg',
+      '0.jpg',
+      '3.jpg',
+      '1.jpg',
+    ]);
+    expect(within(orderedCells[0]).getByText('#1 · 91%')).toBeInTheDocument();
+    expect(within(orderedCells[1]).getByText('#2 · 78%')).toBeInTheDocument();
+
+    // Filter to Top 25% -> 1 of 4
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Top 25%' }));
+    const topCells = screen.getAllByRole('gridcell');
+    expect(topCells.map((cell) => cell.getAttribute('aria-label'))).toEqual(['2.jpg']);
+
+    // Select top selects the visible ranked image
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Select top (1)' }));
+    expect(topCells[0]).toHaveAttribute('aria-selected', 'true');
+
+    // Exit ranking restores normal mode
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Exit ranking' }));
+    expect(screen.queryByRole('region', { name: 'AI best shots ranking' })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('gridcell')).toHaveLength(4);
+
+    requestRankBestShotsSpy.mockRestore();
   });
 });

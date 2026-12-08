@@ -1,4 +1,5 @@
 pub mod auto_tags;
+pub mod best_shots;
 pub mod clip_tokenizer;
 pub mod commands;
 pub mod duplicates;
@@ -22,6 +23,7 @@ pub enum AiJobKind {
     ExtractText,
     FindDuplicates,
     AutoTag,
+    RankBestShots,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,6 +76,16 @@ pub struct ImageAutoTags {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct BestShotScore {
+    pub path: String,
+    pub overall_score: f32,
+    pub aesthetic_score: f32,
+    pub sharpness_score: f32,
+    pub rank: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AiJobSnapshot {
     pub job_id: String,
     pub kind: AiJobKind,
@@ -97,6 +109,8 @@ pub struct AiJobSnapshot {
     pub duplicate_clusters: Option<Vec<DuplicateCluster>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_tags: Option<Vec<ImageAutoTags>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_shot_scores: Option<Vec<BestShotScore>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

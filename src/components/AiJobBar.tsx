@@ -24,7 +24,7 @@ function AiDownloadPrompt({
   onDismiss,
 }: {
   expectedBytes: number;
-  requestKind: 'findSimilar' | 'semanticSearch' | 'findDuplicates' | 'autoTag';
+  requestKind: 'findSimilar' | 'semanticSearch' | 'findDuplicates' | 'autoTag' | 'rankBestShots';
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
@@ -50,9 +50,9 @@ function AiDownloadPrompt({
       <div className="ai-download-prompt">
         <h3>Download CPU AI Models</h3>
         <p>
-          Find Similar Images, AI Search, Duplicates, and AI Tags run 100% locally on your CPU using
-          CLIP ViT-B/32 (INT8) and ONNX Runtime ({formatDownloadMb(expectedBytes)}, SHA-256
-          verified). Nothing is sent to the cloud.
+          Find Similar Images, AI Search, Duplicates, AI Tags, and Best Shots run 100% locally on
+          your CPU using CLIP ViT-B/32 (INT8) and ONNX Runtime ({formatDownloadMb(expectedBytes)},
+          SHA-256 verified). Nothing is sent to the cloud.
         </p>
         <div className="ai-download-prompt-actions">
           <button type="button" className="setting-button-secondary" onClick={onDismiss}>
@@ -63,7 +63,9 @@ function AiDownloadPrompt({
               ? 'Download & Search'
               : requestKind === 'autoTag'
                 ? 'Download & Tag'
-                : 'Download & Scan'}
+                : requestKind === 'rankBestShots'
+                  ? 'Download & Rank'
+                  : 'Download & Scan'}
           </button>
         </div>
       </div>
@@ -104,6 +106,7 @@ function useAiJobLifecycle() {
   const exitSimilarityMode = useAiStore((state) => state.exitSimilarityMode);
   const exitDuplicateMode = useAiStore((state) => state.exitDuplicateMode);
   const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
+  const exitBestShotMode = useAiStore((state) => state.exitBestShotMode);
   const folderPath = useViewerStore((state) => state.folderPath);
 
   useEffect(() => {
@@ -131,9 +134,11 @@ function useAiJobLifecycle() {
     exitSimilarityMode();
     exitDuplicateMode();
     exitAutoTagMode();
+    exitBestShotMode();
   }, [
     cancelActiveSimilarityJob,
     exitAutoTagMode,
+    exitBestShotMode,
     exitDuplicateMode,
     exitSimilarityMode,
     folderPath,
