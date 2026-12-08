@@ -22,6 +22,7 @@ vi.mock('../../services/tauriCommands', async () => {
     findSimilarImages: vi.fn(),
     findDuplicateClusters: vi.fn(),
     autoTagImages: vi.fn(),
+    rankBestShots: vi.fn(),
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
   };
@@ -94,6 +95,11 @@ describe('aiStore', () => {
         isActive: false,
         results: [],
         selectedTag: null,
+      },
+      bestShotMode: {
+        isActive: false,
+        results: [],
+        slice: 'all',
       },
       contextMenu: null,
     });
@@ -768,5 +774,187 @@ describe('aiStore', () => {
     expect(
       useAiStore.getState().jobs.find((job) => job.jobId === 'ocr-compact')?.extractedText
     ).toBeUndefined();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'best-compact',
+      kind: 'rankBestShots',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      bestShotScores: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          overallScore: 0.88,
+          aestheticScore: 0.9,
+          sharpnessScore: 0.84,
+          rank: 1,
+        },
+      ],
+    });
+    expect(useAiStore.getState().bestShotMode.results).toHaveLength(1);
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'best-compact')?.bestShotScores
+    ).toBeUndefined();
+  });
+
+  it('prompts for download when semantic search models are missing for rankBestShots, then resumes on completion', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce({
+        ...MOCK_READY_STATUS,
+        semanticSearchReady: false,
+        textModelInstalled: false,
+      })
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-best-1' });
+    vi.mocked(tauriCommands.rankBestShots).mockResolvedValue({ jobId: 'best-1' });
+
+    await useAiStore.getState().requestRankBestShots();
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({ kind: 'rankBestShots' });
+    expect(tauriCommands.rankBestShots).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-best-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.rankBestShots).toHaveBeenCalledWith('session-1');
+    });
+  });
+
+  it('activates bestShotMode mutually exclusively with other AI modes, supports setBestShotSlice, and toasts on empty ranking', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+
+    useAiStore.setState({
+      similarityMode: {
+        isActive: true,
+        mode: 'similar',
+        targetPath: 'C:\\Photos\\a.jpg',
+        query: null,
+        results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+      duplicateMode: {
+        isActive: true,
+        clusters: [],
+        minSimilarity: DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+      },
+      autoTagMode: {
+        isActive: true,
+        results: [],
+        selectedTag: null,
+      },
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'best-2',
+      kind: 'rankBestShots',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 3,
+      total: 3,
+      bestShotScores: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          overallScore: 0.91,
+          aestheticScore: 0.9,
+          sharpnessScore: 0.93,
+          rank: 1,
+        },
+        {
+          path: 'C:\\Photos\\b.jpg',
+          overallScore: 0.62,
+          aestheticScore: 0.6,
+          sharpnessScore: 0.67,
+          rank: 2,
+        },
+      ],
+    });
+
+    let state = useAiStore.getState();
+    expect(state.bestShotMode.isActive).toBe(true);
+    expect(state.bestShotMode.results).toHaveLength(2);
+    expect(state.bestShotMode.slice).toBe('all');
+    expect(state.similarityMode.isActive).toBe(false);
+    expect(state.duplicateMode.isActive).toBe(false);
+    expect(state.autoTagMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+
+    useAiStore.getState().setBestShotSlice('top25');
+    expect(useAiStore.getState().bestShotMode.slice).toBe('top25');
+
+    // Empty results triggers info toast
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'best-3',
+      kind: 'rankBestShots',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 0,
+      total: 1,
+      bestShotScores: [],
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'No readable photos to rank.',
+    });
+
+    // Entering autoTagMode clears bestShotMode
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-clear-best',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      autoTags: [{ path: 'C:\\Photos\\a.jpg', tags: [{ label: 'Nature', score: 0.4 }] }],
+    });
+    state = useAiStore.getState();
+    expect(state.autoTagMode.isActive).toBe(true);
+    expect(state.bestShotMode.isActive).toBe(false);
+  });
+
+  it('cancels active rankBestShots job on folder switch and ignores stale completions', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'best-stale',
+        kind: 'rankBestShots',
+        status: 'running',
+        phase: 'Scoring photos',
+        completed: 2,
+        total: 10,
+      },
+    });
+
+    await useAiStore.getState().cancelActiveSimilarityJob();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('best-stale');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'best-stale',
+      kind: 'rankBestShots',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 10,
+      total: 10,
+      bestShotScores: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          overallScore: 0.9,
+          aestheticScore: 0.9,
+          sharpnessScore: 0.9,
+          rank: 1,
+        },
+      ],
+    });
+
+    expect(useAiStore.getState().bestShotMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
 });

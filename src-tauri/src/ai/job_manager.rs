@@ -4,8 +4,8 @@
 //! and supports two-level cancellation (cooperative flag + active ORT termination hook).
 
 use super::{
-    AiJobKind, AiJobSnapshot, AiJobStatus, DuplicateCluster, ImageAutoTags, SimilarityMatch,
-    AI_JOB_UPDATE_EVENT,
+    AiJobKind, AiJobSnapshot, AiJobStatus, BestShotScore, DuplicateCluster, ImageAutoTags,
+    SimilarityMatch, AI_JOB_UPDATE_EVENT,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -263,6 +263,27 @@ impl AiJobHandle {
         }
     }
 
+    pub fn finish_completed_best_shots(
+        mut self,
+        scores: Vec<BestShotScore>,
+        message: Option<String>,
+    ) {
+        self.finished = true;
+        self.clear_terminate_hook();
+        let snapshot = self.manager.finish_job(&self.job_id, |job| {
+            job.status = AiJobStatus::Completed;
+            job.phase = "Complete".to_string();
+            job.completed = job.total.max(1);
+            job.total = job.total.max(1);
+            job.message = message;
+            job.error = None;
+            job.best_shot_scores = Some(scores);
+        });
+        if let Some(snapshot) = snapshot {
+            self.emit(&snapshot);
+        }
+    }
+
     pub fn finish_cancelled(mut self, message: Option<String>) {
         self.finished = true;
         self.clear_terminate_hook();
@@ -356,6 +377,7 @@ impl AiJobManager {
             extracted_text: None,
             duplicate_clusters: None,
             auto_tags: None,
+            best_shot_scores: None,
         };
 
         {
@@ -476,6 +498,7 @@ fn strip_heavy_payloads(job: &mut AiJobSnapshot) {
     job.results = None;
     job.duplicate_clusters = None;
     job.auto_tags = None;
+    job.best_shot_scores = None;
     job.extracted_text = None;
 }
 

@@ -10,13 +10,16 @@ import {
   findSimilarImages,
   getAiJobs,
   getAiStatus,
+  rankBestShots,
   searchImagesByText,
   type AiJobSnapshot,
   type AiStatus,
+  type BestShotScore,
   type DuplicateCluster,
   type ImageAutoTags,
   type SimilarityMatch,
 } from '../services/tauriCommands';
+import type { BestShotSlice } from '../services/bestShotFilter';
 import { useViewerStore } from './viewerStore';
 import { useToastStore } from './toastStore';
 
@@ -30,7 +33,8 @@ type PendingAiRequest =
   | { kind: 'findSimilar'; targetPath: string }
   | { kind: 'semanticSearch'; query: string }
   | { kind: 'findDuplicates'; minSimilarity: number }
-  | { kind: 'autoTag' };
+  | { kind: 'autoTag' }
+  | { kind: 'rankBestShots' };
 
 type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
 
@@ -53,6 +57,12 @@ interface AutoTagModeState {
   isActive: boolean;
   results: ImageAutoTags[];
   selectedTag: string | null;
+}
+
+interface BestShotModeState {
+  isActive: boolean;
+  results: BestShotScore[];
+  slice: BestShotSlice;
 }
 
 export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
@@ -83,6 +93,12 @@ const EMPTY_AUTO_TAG_MODE: AutoTagModeState = {
   selectedTag: null,
 };
 
+const EMPTY_BEST_SHOT_MODE: BestShotModeState = {
+  isActive: false,
+  results: [],
+  slice: 'all',
+};
+
 function clampDuplicateThreshold(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) {
     return DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
@@ -106,7 +122,8 @@ function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
     kind === 'findSimilar' ||
     kind === 'semanticSearch' ||
     kind === 'findDuplicates' ||
-    kind === 'autoTag'
+    kind === 'autoTag' ||
+    kind === 'rankBestShots'
   );
 }
 
@@ -135,6 +152,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
     snapshot.results === undefined &&
     snapshot.duplicateClusters === undefined &&
     snapshot.autoTags === undefined &&
+    snapshot.bestShotScores === undefined &&
     snapshot.extractedText === undefined
   ) {
     return snapshot;
@@ -143,6 +161,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
   delete compacted.results;
   delete compacted.duplicateClusters;
   delete compacted.autoTags;
+  delete compacted.bestShotScores;
   delete compacted.extractedText;
   return compacted;
 }
@@ -171,6 +190,7 @@ interface AiStoreState {
   similarityMode: SimilarityModeState;
   duplicateMode: DuplicateModeState;
   autoTagMode: AutoTagModeState;
+  bestShotMode: BestShotModeState;
   contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
@@ -180,6 +200,7 @@ interface AiStoreState {
   requestSemanticSearch: (query: string) => Promise<void>;
   requestFindDuplicates: (minSimilarity?: number) => Promise<void>;
   requestAutoTag: () => Promise<void>;
+  requestRankBestShots: () => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
@@ -190,9 +211,11 @@ interface AiStoreState {
   cancelActiveSimilarityJob: () => Promise<void>;
   setSimilarityMinScore: (minScore: number) => void;
   selectAutoTag: (label: string | null) => void;
+  setBestShotSlice: (slice: BestShotSlice) => void;
   exitSimilarityMode: () => void;
   exitDuplicateMode: () => void;
   exitAutoTagMode: () => void;
+  exitBestShotMode: () => void;
   openContextMenu: (x: number, y: number, imagePath: string) => void;
   closeContextMenu: () => void;
 }
@@ -278,6 +301,27 @@ async function startAutoTagScan(
   }
 }
 
+async function startRankBestShotsScan(
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    notifyAiToast('Open a folder before ranking best shots.', 'info');
+    return;
+  }
+
+  try {
+    await rankBestShots(sessionId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'rankBestShots' });
+      return;
+    }
+    notifyAiToast(`Could not start best shot ranking: ${message}`, 'error');
+  }
+}
+
 async function startExtractTextScan(targetPath: string): Promise<void> {
   try {
     await extractTextFromImage(targetPath);
@@ -299,6 +343,8 @@ async function startPendingRequest(
     await startFindDuplicatesScan(request.minSimilarity, onMissingModel);
   } else if (request.kind === 'autoTag') {
     await startAutoTagScan(onMissingModel);
+  } else if (request.kind === 'rankBestShots') {
+    await startRankBestShotsScan(onMissingModel);
   } else {
     await startExtractTextScan(request.targetPath);
   }
@@ -342,6 +388,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   similarityMode: EMPTY_SIMILARITY_MODE,
   duplicateMode: EMPTY_DUPLICATE_MODE,
   autoTagMode: EMPTY_AUTO_TAG_MODE,
+  bestShotMode: EMPTY_BEST_SHOT_MODE,
   contextMenu: null,
 
   refreshStatus: async () => {
@@ -436,6 +483,16 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     );
   },
 
+  requestRankBestShots: async () => {
+    set({ contextMenu: null });
+    await queueOrStartSearchRequest(
+      { kind: 'rankBestShots' },
+      (status) => Boolean(status?.semanticSearchReady),
+      get,
+      set
+    );
+  },
+
   requestExtractText: async (targetPath) => {
     set({ contextMenu: null });
     const existing = get().activeJob;
@@ -485,6 +542,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         similarityMode: EMPTY_SIMILARITY_MODE,
         duplicateMode: EMPTY_DUPLICATE_MODE,
         autoTagMode: EMPTY_AUTO_TAG_MODE,
+        bestShotMode: EMPTY_BEST_SHOT_MODE,
       });
       notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
@@ -546,6 +604,15 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     }));
   },
 
+  setBestShotSlice: (slice) => {
+    set((state) => ({
+      bestShotMode: {
+        ...state.bestShotMode,
+        slice,
+      },
+    }));
+  },
+
   exitSimilarityMode: () => {
     set({ similarityMode: EMPTY_SIMILARITY_MODE });
   },
@@ -556,6 +623,10 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   exitAutoTagMode: () => {
     set({ autoTagMode: EMPTY_AUTO_TAG_MODE });
+  },
+
+  exitBestShotMode: () => {
+    set({ bestShotMode: EMPTY_BEST_SHOT_MODE });
   },
 
   openContextMenu: (x, y, imagePath) => {
@@ -587,6 +658,8 @@ function handleDownloadJobUpdate(
           void get().requestSemanticSearch(resumeRequest.query);
         } else if (resumeRequest.kind === 'findDuplicates') {
           void get().requestFindDuplicates(resumeRequest.minSimilarity);
+        } else if (resumeRequest.kind === 'rankBestShots') {
+          void get().requestRankBestShots();
         } else {
           void get().requestAutoTag();
         }
@@ -631,6 +704,7 @@ function handleFindDuplicatesTerminalUpdate(
     set((state) => ({
       similarityMode: EMPTY_SIMILARITY_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
+      bestShotMode: EMPTY_BEST_SHOT_MODE,
       duplicateMode: {
         isActive: true,
         clusters,
@@ -660,6 +734,7 @@ function handleAutoTagTerminalUpdate(
     set({
       similarityMode: EMPTY_SIMILARITY_MODE,
       duplicateMode: EMPTY_DUPLICATE_MODE,
+      bestShotMode: EMPTY_BEST_SHOT_MODE,
       autoTagMode: {
         isActive: true,
         results,
@@ -676,6 +751,74 @@ function handleAutoTagTerminalUpdate(
 
   if (snapshot.status === 'failed' && snapshot.error) {
     notifyAiToast(`Auto-tagging failed: ${snapshot.error}`, 'error');
+  }
+}
+
+function handleBestShotTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed') {
+    const results = snapshot.bestShotScores ?? [];
+    set({
+      similarityMode: EMPTY_SIMILARITY_MODE,
+      duplicateMode: EMPTY_DUPLICATE_MODE,
+      autoTagMode: EMPTY_AUTO_TAG_MODE,
+      bestShotMode: {
+        isActive: true,
+        results,
+        slice: 'all',
+      },
+    });
+    useViewerStore.getState().setViewMode('grid');
+    if (results.length === 0) {
+      notifyAiToast('No readable photos to rank.', 'info');
+    }
+    void get().refreshStatus();
+    return;
+  }
+
+  if (snapshot.status === 'failed' && snapshot.error) {
+    notifyAiToast(`Best shot ranking failed: ${snapshot.error}`, 'error');
+  }
+}
+
+function handleSimilarityTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed' && snapshot.results) {
+    const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
+    const defaultMinScore =
+      nextMode === 'semantic' ? DEFAULT_MIN_SEMANTIC_SCORE : DEFAULT_MIN_SIMILARITY_SCORE;
+
+    set((state) => ({
+      duplicateMode: EMPTY_DUPLICATE_MODE,
+      autoTagMode: EMPTY_AUTO_TAG_MODE,
+      bestShotMode: EMPTY_BEST_SHOT_MODE,
+      similarityMode: {
+        isActive: true,
+        mode: nextMode,
+        targetPath:
+          nextMode === 'similar' ? (snapshot.targetPath ?? state.similarityMode.targetPath) : null,
+        query: nextMode === 'semantic' ? (snapshot.query ?? state.similarityMode.query) : null,
+        results: snapshot.results ?? [],
+        minScore:
+          state.similarityMode.isActive && state.similarityMode.mode === nextMode
+            ? state.similarityMode.minScore
+            : defaultMinScore,
+      },
+    }));
+    useViewerStore.getState().setViewMode('grid');
+    void get().refreshStatus();
+    return;
+  }
+
+  if (snapshot.status === 'failed' && snapshot.error) {
+    const label = snapshot.kind === 'semanticSearch' ? 'AI search' : 'Find similar images';
+    notifyAiToast(`${label} failed: ${snapshot.error}`, 'error');
   }
 }
 
@@ -699,49 +842,24 @@ function handleSearchTerminalUpdate(
     return;
   }
 
-  if (snapshot.kind === 'extractText') {
-    handleExtractTextTerminalUpdate(snapshot);
-    return;
-  }
-
-  if (snapshot.kind === 'findDuplicates') {
-    handleFindDuplicatesTerminalUpdate(snapshot, get, set);
-    return;
-  }
-
-  if (snapshot.kind === 'autoTag') {
-    handleAutoTagTerminalUpdate(snapshot, get, set);
-    return;
-  }
-
-  if (snapshot.status === 'completed' && snapshot.results) {
-    const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
-    const defaultMinScore =
-      nextMode === 'semantic' ? DEFAULT_MIN_SEMANTIC_SCORE : DEFAULT_MIN_SIMILARITY_SCORE;
-
-    set((state) => ({
-      duplicateMode: EMPTY_DUPLICATE_MODE,
-      autoTagMode: EMPTY_AUTO_TAG_MODE,
-      similarityMode: {
-        isActive: true,
-        mode: nextMode,
-        targetPath:
-          nextMode === 'similar' ? (snapshot.targetPath ?? state.similarityMode.targetPath) : null,
-        query: nextMode === 'semantic' ? (snapshot.query ?? state.similarityMode.query) : null,
-        results: snapshot.results ?? [],
-        minScore:
-          state.similarityMode.isActive && state.similarityMode.mode === nextMode
-            ? state.similarityMode.minScore
-            : defaultMinScore,
-      },
-    }));
-    useViewerStore.getState().setViewMode('grid');
-    void get().refreshStatus();
-    return;
-  }
-
-  if (snapshot.status === 'failed' && snapshot.error) {
-    const label = snapshot.kind === 'semanticSearch' ? 'AI search' : 'Find similar images';
-    notifyAiToast(`${label} failed: ${snapshot.error}`, 'error');
+  switch (snapshot.kind) {
+    case 'extractText':
+      handleExtractTextTerminalUpdate(snapshot);
+      return;
+    case 'findDuplicates':
+      handleFindDuplicatesTerminalUpdate(snapshot, get, set);
+      return;
+    case 'autoTag':
+      handleAutoTagTerminalUpdate(snapshot, get, set);
+      return;
+    case 'rankBestShots':
+      handleBestShotTerminalUpdate(snapshot, get, set);
+      return;
+    case 'findSimilar':
+    case 'semanticSearch':
+      handleSimilarityTerminalUpdate(snapshot, get, set);
+      return;
+    case 'downloadModel':
+      return;
   }
 }

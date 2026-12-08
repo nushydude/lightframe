@@ -774,7 +774,13 @@ export function getFileName(filePath: string): string {
 }
 
 export type AiJobKind =
-  'downloadModel' | 'findSimilar' | 'semanticSearch' | 'extractText' | 'findDuplicates' | 'autoTag';
+  | 'downloadModel'
+  | 'findSimilar'
+  | 'semanticSearch'
+  | 'extractText'
+  | 'findDuplicates'
+  | 'autoTag'
+  | 'rankBestShots';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -805,6 +811,14 @@ export interface ImageAutoTags {
   tags: AutoTagScore[];
 }
 
+export interface BestShotScore {
+  path: string;
+  overallScore: number;
+  aestheticScore: number;
+  sharpnessScore: number;
+  rank: number;
+}
+
 export interface AiJobSnapshot {
   jobId: string;
   kind: AiJobKind;
@@ -820,6 +834,7 @@ export interface AiJobSnapshot {
   extractedText?: string | null;
   duplicateClusters?: DuplicateCluster[] | null;
   autoTags?: ImageAutoTags[] | null;
+  bestShotScores?: BestShotScore[] | null;
 }
 
 export interface AiJobStartResponse {
@@ -949,6 +964,18 @@ export async function autoTagImages(
   const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
 
   return invoke<AiJobStartResponse>('auto_tag_images', {
+    sessionId,
+    candidateImageIds,
+  });
+}
+
+export async function rankBestShots(
+  sessionId: string,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
+
+  return invoke<AiJobStartResponse>('rank_best_shots', {
     sessionId,
     candidateImageIds,
   });
