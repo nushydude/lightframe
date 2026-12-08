@@ -19,6 +19,7 @@ export interface ContactSheetContextMenuProps {
   onQuickPreview: () => void;
   onOpenInViewer: () => void;
   onFindSimilar?: () => void | Promise<void>;
+  onRemoveBackground?: () => void | Promise<void>;
   onCopyImage: () => void | Promise<void>;
   onCopyText?: () => void | Promise<void>;
   onCopyFullPath: () => void | Promise<void>;
@@ -228,6 +229,16 @@ function buildContextMenuSections(props: ContactSheetContextMenuProps): ContextM
           shortcut: 'Ctrl+E',
           action: props.onOpenInEditor,
         },
+        ...(props.onRemoveBackground
+          ? [
+              {
+                id: 'remove-background',
+                label: 'Save subject cutout (PNG)',
+                icon: 'file' as const,
+                action: props.onRemoveBackground,
+              },
+            ]
+          : []),
       ],
     },
     {

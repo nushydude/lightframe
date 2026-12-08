@@ -11,7 +11,9 @@ import {
   findSimilarImages,
   getAiJobs,
   getAiStatus,
+  getFileName,
   rankBestShots,
+  removeImageBackground,
   searchImagesByText,
   suggestSmartCrops,
   type AiJobSnapshot,
@@ -40,7 +42,8 @@ type PendingAiRequest =
   | { kind: 'findDuplicates'; minSimilarity: number }
   | { kind: 'autoTag' }
   | { kind: 'rankBestShots' }
-  | { kind: 'detectFaces' };
+  | { kind: 'detectFaces' }
+  | { kind: 'removeBackground'; targetPath: string };
 
 type PendingJobRequest =
   | PendingAiRequest
@@ -160,7 +163,12 @@ function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
 }
 
 function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return isSearchJobKind(kind) || kind === 'extractText' || kind === 'suggestSmartCrops';
+  return (
+    isSearchJobKind(kind) ||
+    kind === 'extractText' ||
+    kind === 'suggestSmartCrops' ||
+    kind === 'removeBackground'
+  );
 }
 
 function recordSupersededJobId(existing: string[], jobId: string): string[] {
@@ -187,7 +195,8 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
     snapshot.bestShotScores === undefined &&
     snapshot.faceAnalyses === undefined &&
     snapshot.smartCropSuggestions === undefined &&
-    snapshot.extractedText === undefined
+    snapshot.extractedText === undefined &&
+    snapshot.cutoutPath === undefined
   ) {
     return snapshot;
   }
@@ -199,6 +208,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
   delete compacted.faceAnalyses;
   delete compacted.smartCropSuggestions;
   delete compacted.extractedText;
+  delete compacted.cutoutPath;
   return compacted;
 }
 
@@ -242,6 +252,7 @@ interface AiStoreState {
   requestDetectFaces: () => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
   requestSmartCrops: (imagePath: string) => Promise<void>;
+  requestRemoveBackground: (targetPath: string) => Promise<void>;
   clearSmartCropSuggestions: () => void;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
@@ -404,6 +415,22 @@ async function startSuggestSmartCropsScan(imagePath: string): Promise<void> {
   }
 }
 
+async function startRemoveBackgroundScan(
+  targetPath: string,
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  try {
+    await removeImageBackground(targetPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'removeBackground', targetPath });
+      return;
+    }
+    notifyAiToast(`Could not start subject cutout: ${message}`, 'error');
+  }
+}
+
 async function startPendingRequest(
   request: PendingJobRequest,
   onMissingModel: (missing: PendingAiRequest) => void
@@ -420,6 +447,8 @@ async function startPendingRequest(
     await startRankBestShotsScan(onMissingModel);
   } else if (request.kind === 'detectFaces') {
     await startDetectFacesScan(onMissingModel);
+  } else if (request.kind === 'removeBackground') {
+    await startRemoveBackgroundScan(request.targetPath, onMissingModel);
   } else if (request.kind === 'suggestSmartCrops') {
     await startSuggestSmartCropsScan(request.imagePath);
   } else {
@@ -618,6 +647,16 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     await startSuggestSmartCropsScan(imagePath);
   },
 
+  requestRemoveBackground: async (targetPath) => {
+    set({ contextMenu: null });
+    await queueOrStartSearchRequest(
+      { kind: 'removeBackground', targetPath },
+      (status) => Boolean(status?.cutoutReady),
+      get,
+      set
+    );
+  },
+
   clearSmartCropSuggestions: () => {
     const current = get().smartCropSuggestions;
     if (current.imagePath !== null || current.suggestions.length > 0) {
@@ -790,6 +829,8 @@ function handleDownloadJobUpdate(
           void get().requestRankBestShots();
         } else if (resumeRequest.kind === 'detectFaces') {
           void get().requestDetectFaces();
+        } else if (resumeRequest.kind === 'removeBackground') {
+          void get().requestRemoveBackground(resumeRequest.targetPath);
         } else {
           void get().requestAutoTag();
         }
@@ -821,6 +862,27 @@ function handleExtractTextTerminalUpdate(snapshot: AiJobSnapshot) {
   }
   if (snapshot.status === 'failed') {
     notifyAiToast(snapshot.error || 'Failed to extract text from image.', 'error');
+  }
+}
+
+function handleRemoveBackgroundTerminalUpdate(snapshot: AiJobSnapshot) {
+  if (snapshot.status === 'completed') {
+    const fileName = snapshot.cutoutPath ? getFileName(snapshot.cutoutPath) : null;
+    notifyAiToast(
+      snapshot.message || (fileName ? `Saved cutout as ${fileName}` : 'Saved subject cutout.'),
+      'info'
+    );
+    return;
+  }
+  if (snapshot.status === 'cancelled') {
+    notifyAiToast('Subject cutout cancelled.', 'info');
+    return;
+  }
+  if (snapshot.status === 'failed') {
+    notifyAiToast(
+      snapshot.error ? `Subject cutout failed: ${snapshot.error}` : 'Subject cutout failed.',
+      'error'
+    );
   }
 }
 
@@ -1029,6 +1091,9 @@ function handleSearchTerminalUpdate(
   switch (snapshot.kind) {
     case 'extractText':
       handleExtractTextTerminalUpdate(snapshot);
+      return;
+    case 'removeBackground':
+      handleRemoveBackgroundTerminalUpdate(snapshot);
       return;
     case 'suggestSmartCrops':
       handleSmartCropTerminalUpdate(snapshot, set);

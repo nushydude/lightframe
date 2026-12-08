@@ -2,6 +2,7 @@ pub mod auto_tags;
 pub mod best_shots;
 pub mod clip_tokenizer;
 pub mod commands;
+pub mod cutout;
 pub mod duplicates;
 pub mod embedding_cache;
 pub mod faces;
@@ -28,6 +29,7 @@ pub enum AiJobKind {
     RankBestShots,
     DetectFaces,
     SuggestSmartCrops,
+    RemoveBackground,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,6 +154,8 @@ pub struct AiJobSnapshot {
     pub face_analyses: Option<Vec<ImageFaceAnalysis>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smart_crop_suggestions: Option<Vec<SmartCropSuggestion>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutout_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,10 +170,12 @@ pub struct AiStatus {
     pub ready: bool,
     pub semantic_search_ready: bool,
     pub face_detection_ready: bool,
+    pub cutout_ready: bool,
     pub model_installed: bool,
     pub text_model_installed: bool,
     pub tokenizer_installed: bool,
     pub face_model_installed: bool,
+    pub cutout_model_installed: bool,
     pub runtime_installed: bool,
     pub model_id: String,
     pub model_name: String,

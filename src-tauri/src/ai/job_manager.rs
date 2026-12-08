@@ -326,6 +326,23 @@ impl AiJobHandle {
         }
     }
 
+    pub fn finish_completed_cutout(mut self, cutout_path: String, message: Option<String>) {
+        self.finished = true;
+        self.clear_terminate_hook();
+        let snapshot = self.manager.finish_job(&self.job_id, |job| {
+            job.status = AiJobStatus::Completed;
+            job.phase = "Complete".to_string();
+            job.completed = job.total.max(1);
+            job.total = job.total.max(1);
+            job.message = message;
+            job.error = None;
+            job.cutout_path = Some(cutout_path);
+        });
+        if let Some(snapshot) = snapshot {
+            self.emit(&snapshot);
+        }
+    }
+
     pub fn finish_cancelled(mut self, message: Option<String>) {
         self.finished = true;
         self.clear_terminate_hook();
@@ -422,6 +439,7 @@ impl AiJobManager {
             best_shot_scores: None,
             face_analyses: None,
             smart_crop_suggestions: None,
+            cutout_path: None,
         };
 
         {
@@ -546,6 +564,7 @@ fn strip_heavy_payloads(job: &mut AiJobSnapshot) {
     job.face_analyses = None;
     job.smart_crop_suggestions = None;
     job.extracted_text = None;
+    job.cutout_path = None;
 }
 
 fn prune_older_history_payloads(history: &mut VecDeque<AiJobSnapshot>) {

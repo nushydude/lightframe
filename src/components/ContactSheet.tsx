@@ -2884,6 +2884,7 @@ export function ContactSheet({
               }}
               onOpenInViewer={() => handleOpenInViewer(targetResult)}
               onFindSimilar={() => useAiStore.getState().requestFindSimilar(targetPath)}
+              onRemoveBackground={() => useAiStore.getState().requestRemoveBackground(targetPath)}
               onCopyImage={() => copyCurrentImage(targetPath)}
               onCopyText={() => useAiStore.getState().requestExtractText(targetPath)}
               onCopyFullPath={() => copyCurrentImagePath(targetPath)}

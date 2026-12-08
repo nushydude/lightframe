@@ -3,13 +3,14 @@
 
 use super::auto_tags::run_auto_tag_job;
 use super::best_shots::run_rank_best_shots_job;
+use super::cutout::run_remove_background_job;
 use super::duplicates::{clamp_duplicate_threshold, run_find_duplicates_job};
 use super::embedding_cache::{clear_embedding_cache, embedding_cache_dir};
 use super::faces::run_detect_faces_job;
 use super::job_manager::{set_current_thread_below_normal, AiJobManager};
 use super::model_manager::{
     delete_ai_models, download_missing_artifacts, get_ai_status as read_ai_status, is_ai_ready,
-    is_face_detection_ready, is_semantic_search_ready,
+    is_cutout_ready, is_face_detection_ready, is_semantic_search_ready,
 };
 use super::ocr::run_extract_text_job;
 use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
@@ -510,6 +511,52 @@ pub async fn suggest_smart_crops(
             run_suggest_smart_crops_job(&cache_dir, target_path, &performance_mode, handle);
         })
         .map_err(|e| format!("Failed to spawn AI smart crop thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn remove_image_background(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    target_image_id: String,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+
+    if !is_cutout_ready(&cache_dir) {
+        return Err("AI_MODEL_NOT_INSTALLED".to_string());
+    }
+
+    let target_path = authority.image(window.label(), &session_id, &target_image_id, true)?;
+
+    let performance_mode = read_settings_sync(&app)
+        .map(|s| s.performance_mode)
+        .unwrap_or_else(|_| "balanced".to_string());
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::RemoveBackground,
+        "Preparing subject cutout",
+        4,
+        Some(target_path.to_string_lossy().into_owned()),
+        None,
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-cutout".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_remove_background_job(&cache_dir, target_path, &performance_mode, handle);
+        })
+        .map_err(|e| format!("Failed to spawn AI subject cutout thread: {e}"))?;
 
     Ok(AiJobStartResponse { job_id })
 }

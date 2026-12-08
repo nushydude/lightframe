@@ -13,6 +13,7 @@ describe('ContactSheetContextMenu', () => {
     const onQuickPreview = vi.fn();
     const onOpenInViewer = vi.fn();
     const onFindSimilar = vi.fn();
+    const onRemoveBackground = vi.fn();
     const onCopyImage = vi.fn();
     const onCopyText = vi.fn();
     const onCopyFullPath = vi.fn();
@@ -36,6 +37,7 @@ describe('ContactSheetContextMenu', () => {
         onQuickPreview={onQuickPreview}
         onOpenInViewer={onOpenInViewer}
         onFindSimilar={onFindSimilar}
+        onRemoveBackground={onRemoveBackground}
         onCopyImage={onCopyImage}
         onCopyText={onCopyText}
         onCopyFullPath={onCopyFullPath}
@@ -85,6 +87,9 @@ describe('ContactSheetContextMenu', () => {
 
     fireEvent.click(screen.getByRole('menuitem', { name: /Edit in Paint\.NET/ }));
     expect(onOpenInEditor).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Save subject cutout \(PNG\)/ }));
+    expect(onRemoveBackground).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
     expect(onDelete).toHaveBeenCalledTimes(1);
