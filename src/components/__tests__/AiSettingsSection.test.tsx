@@ -24,9 +24,11 @@ describe('AiSettingsSection', () => {
       status: {
         ready: false,
         semanticSearchReady: false,
+        faceDetectionReady: false,
         modelInstalled: false,
         textModelInstalled: false,
         tokenizerInstalled: false,
+        faceModelInstalled: false,
         runtimeInstalled: false,
         modelId: 'clip-vit-base-patch32-int8',
         modelName: 'CLIP ViT-B/32 Vision + Text (INT8 CPU)',
@@ -55,9 +57,11 @@ describe('AiSettingsSection', () => {
       status: {
         ready: true,
         semanticSearchReady: true,
+        faceDetectionReady: true,
         modelInstalled: true,
         textModelInstalled: true,
         tokenizerInstalled: true,
+        faceModelInstalled: true,
         runtimeInstalled: true,
         modelId: 'clip-vit-base-patch32-int8',
         modelName: 'CLIP ViT-B/32 Vision + Text (INT8 CPU)',

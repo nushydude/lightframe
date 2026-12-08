@@ -5075,7 +5075,8 @@ body,
 }
 
 .grid-autotag-badge,
-.grid-bestshot-badge {
+.grid-bestshot-badge,
+.grid-face-badge {
   max-width: calc(100% - 12px);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5090,4 +5091,19 @@ body,
 .grid-bestshot-badge--top {
   background: rgba(21, 128, 61, 0.9);
   border-color: rgba(134, 239, 172, 0.65);
+}
+
+/* ===== Contact Sheet Face Detection Mode ===== */
+.contact-sheet-face-bar {
+  align-items: center;
+}
+
+.grid-face-badge--sharp {
+  background: rgba(21, 128, 61, 0.9);
+  border-color: rgba(134, 239, 172, 0.65);
+}
+
+.grid-face-badge--soft {
+  background: rgba(180, 83, 9, 0.92);
+  border-color: rgba(253, 186, 116, 0.7);
 }

@@ -23,6 +23,7 @@ vi.mock('../../services/tauriCommands', async () => {
     findDuplicateClusters: vi.fn(),
     autoTagImages: vi.fn(),
     rankBestShots: vi.fn(),
+    detectFaces: vi.fn(),
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
   };
@@ -31,9 +32,11 @@ vi.mock('../../services/tauriCommands', async () => {
 const MOCK_NOT_READY_STATUS: tauriCommands.AiStatus = {
   ready: false,
   semanticSearchReady: false,
+  faceDetectionReady: false,
   modelInstalled: false,
   textModelInstalled: false,
   tokenizerInstalled: false,
+  faceModelInstalled: false,
   runtimeInstalled: false,
   modelId: 'clip-vit-base-patch32-int8',
   modelName: 'CLIP ViT-B/32 Vision + Text (INT8 CPU)',
@@ -51,9 +54,11 @@ const MOCK_READY_STATUS: tauriCommands.AiStatus = {
   ...MOCK_NOT_READY_STATUS,
   ready: true,
   semanticSearchReady: true,
+  faceDetectionReady: true,
   modelInstalled: true,
   textModelInstalled: true,
   tokenizerInstalled: true,
+  faceModelInstalled: true,
   runtimeInstalled: true,
   modelSizeBytes: 155_800_000,
   runtimeSizeBytes: 28_500_000,
@@ -100,6 +105,11 @@ describe('aiStore', () => {
         isActive: false,
         results: [],
         slice: 'all',
+      },
+      faceMode: {
+        isActive: false,
+        results: [],
+        filter: 'all',
       },
       contextMenu: null,
     });
@@ -955,6 +965,143 @@ describe('aiStore', () => {
     });
 
     expect(useAiStore.getState().bestShotMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('prompts for download when face model is missing for detectFaces, then resumes on completion', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce({
+        ...MOCK_READY_STATUS,
+        faceDetectionReady: false,
+        faceModelInstalled: false,
+      })
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-face-1' });
+    vi.mocked(tauriCommands.detectFaces).mockResolvedValue({ jobId: 'face-1' });
+
+    await useAiStore.getState().requestDetectFaces();
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({ kind: 'detectFaces' });
+    expect(tauriCommands.detectFaces).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-face-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.detectFaces).toHaveBeenCalledWith('session-1');
+    });
+  });
+
+  it('activates faceMode mutually exclusively, strips faceAnalyses in job history, and toasts when no faces found', () => {
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+
+    useAiStore.setState({
+      bestShotMode: {
+        isActive: true,
+        results: [],
+        slice: 'top25',
+      },
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'face-2',
+      kind: 'detectFaces',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      faceAnalyses: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          faceCount: 1,
+          faces: [
+            { x: 0.2, y: 0.2, width: 0.3, height: 0.3, confidence: 0.92, sharpnessScore: 140 },
+          ],
+          bestFaceSharpness: 140,
+          overallSharpness: 120,
+        },
+      ],
+    });
+
+    const state = useAiStore.getState();
+    expect(state.faceMode.isActive).toBe(true);
+    expect(state.faceMode.results).toHaveLength(1);
+    expect(state.faceMode.filter).toBe('all');
+    expect(state.bestShotMode.isActive).toBe(false);
+    expect(useViewerStore.getState().viewMode).toBe('grid');
+    expect(state.jobs.find((job) => job.jobId === 'face-2')?.faceAnalyses).toBeUndefined();
+
+    useAiStore.getState().setFaceFilter('sharpFaces');
+    expect(useAiStore.getState().faceMode.filter).toBe('sharpFaces');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'face-3',
+      kind: 'detectFaces',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      faceAnalyses: [
+        {
+          path: 'C:\\Photos\\landscape.jpg',
+          faceCount: 0,
+          faces: [],
+          bestFaceSharpness: 0,
+          overallSharpness: 95,
+        },
+      ],
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'No faces detected in this folder.',
+    });
+
+    useAiStore.getState().exitFaceMode();
+    expect(useAiStore.getState().faceMode.isActive).toBe(false);
+  });
+
+  it('cancels active detectFaces job on folder switch and ignores stale completions', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'face-stale',
+        kind: 'detectFaces',
+        status: 'running',
+        phase: 'Detecting faces',
+        completed: 1,
+        total: 5,
+      },
+    });
+
+    await useAiStore.getState().cancelActiveSimilarityJob();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('face-stale');
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'face-stale',
+      kind: 'detectFaces',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 5,
+      total: 5,
+      faceAnalyses: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          faceCount: 1,
+          faces: [],
+          bestFaceSharpness: 150,
+          overallSharpness: 120,
+        },
+      ],
+    });
+
+    expect(useAiStore.getState().faceMode.isActive).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
   });
 });

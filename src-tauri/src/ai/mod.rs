@@ -4,6 +4,7 @@ pub mod clip_tokenizer;
 pub mod commands;
 pub mod duplicates;
 pub mod embedding_cache;
+pub mod faces;
 pub mod job_manager;
 pub mod model_manager;
 pub mod ocr;
@@ -24,6 +25,7 @@ pub enum AiJobKind {
     FindDuplicates,
     AutoTag,
     RankBestShots,
+    DetectFaces,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +88,27 @@ pub struct BestShotScore {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct DetectedFace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence: f32,
+    pub sharpness_score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageFaceAnalysis {
+    pub path: String,
+    pub face_count: usize,
+    pub faces: Vec<DetectedFace>,
+    pub best_face_sharpness: f32,
+    pub overall_sharpness: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AiJobSnapshot {
     pub job_id: String,
     pub kind: AiJobKind,
@@ -111,6 +134,8 @@ pub struct AiJobSnapshot {
     pub auto_tags: Option<Vec<ImageAutoTags>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_shot_scores: Option<Vec<BestShotScore>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_analyses: Option<Vec<ImageFaceAnalysis>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,9 +149,11 @@ pub struct AiJobStartResponse {
 pub struct AiStatus {
     pub ready: bool,
     pub semantic_search_ready: bool,
+    pub face_detection_ready: bool,
     pub model_installed: bool,
     pub text_model_installed: bool,
     pub tokenizer_installed: bool,
+    pub face_model_installed: bool,
     pub runtime_installed: bool,
     pub model_id: String,
     pub model_name: String,
