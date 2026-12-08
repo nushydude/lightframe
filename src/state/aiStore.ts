@@ -13,6 +13,7 @@ import {
   getAiStatus,
   rankBestShots,
   searchImagesByText,
+  suggestSmartCrops,
   type AiJobSnapshot,
   type AiStatus,
   type BestShotScore,
@@ -20,6 +21,7 @@ import {
   type ImageAutoTags,
   type ImageFaceAnalysis,
   type SimilarityMatch,
+  type SmartCropSuggestion,
 } from '../services/tauriCommands';
 import type { BestShotSlice } from '../services/bestShotFilter';
 import type { FaceFilterMode } from '../services/faceFilter';
@@ -40,7 +42,10 @@ type PendingAiRequest =
   | { kind: 'rankBestShots' }
   | { kind: 'detectFaces' };
 
-type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
+type PendingJobRequest =
+  | PendingAiRequest
+  | { kind: 'extractText'; targetPath: string }
+  | { kind: 'suggestSmartCrops'; imagePath: string };
 
 interface SimilarityModeState {
   isActive: boolean;
@@ -73,6 +78,11 @@ interface FaceModeState {
   isActive: boolean;
   results: ImageFaceAnalysis[];
   filter: FaceFilterMode;
+}
+
+interface SmartCropSuggestionsState {
+  imagePath: string | null;
+  suggestions: SmartCropSuggestion[];
 }
 
 export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
@@ -115,6 +125,11 @@ const EMPTY_FACE_MODE: FaceModeState = {
   filter: 'all',
 };
 
+const EMPTY_SMART_CROP_SUGGESTIONS: SmartCropSuggestionsState = {
+  imagePath: null,
+  suggestions: [],
+};
+
 function clampDuplicateThreshold(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) {
     return DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
@@ -145,7 +160,7 @@ function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
 }
 
 function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return isSearchJobKind(kind) || kind === 'extractText';
+  return isSearchJobKind(kind) || kind === 'extractText' || kind === 'suggestSmartCrops';
 }
 
 function recordSupersededJobId(existing: string[], jobId: string): string[] {
@@ -171,6 +186,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
     snapshot.autoTags === undefined &&
     snapshot.bestShotScores === undefined &&
     snapshot.faceAnalyses === undefined &&
+    snapshot.smartCropSuggestions === undefined &&
     snapshot.extractedText === undefined
   ) {
     return snapshot;
@@ -181,6 +197,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
   delete compacted.autoTags;
   delete compacted.bestShotScores;
   delete compacted.faceAnalyses;
+  delete compacted.smartCropSuggestions;
   delete compacted.extractedText;
   return compacted;
 }
@@ -211,6 +228,7 @@ interface AiStoreState {
   autoTagMode: AutoTagModeState;
   bestShotMode: BestShotModeState;
   faceMode: FaceModeState;
+  smartCropSuggestions: SmartCropSuggestionsState;
   contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
@@ -223,6 +241,8 @@ interface AiStoreState {
   requestRankBestShots: () => Promise<void>;
   requestDetectFaces: () => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
+  requestSmartCrops: (imagePath: string) => Promise<void>;
+  clearSmartCropSuggestions: () => void;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
   startDownloadModel: () => Promise<void>;
@@ -375,6 +395,15 @@ async function startExtractTextScan(targetPath: string): Promise<void> {
   }
 }
 
+async function startSuggestSmartCropsScan(imagePath: string): Promise<void> {
+  try {
+    await suggestSmartCrops(imagePath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    notifyAiToast(`Could not suggest smart crops: ${message}`, 'error');
+  }
+}
+
 async function startPendingRequest(
   request: PendingJobRequest,
   onMissingModel: (missing: PendingAiRequest) => void
@@ -391,6 +420,8 @@ async function startPendingRequest(
     await startRankBestShotsScan(onMissingModel);
   } else if (request.kind === 'detectFaces') {
     await startDetectFacesScan(onMissingModel);
+  } else if (request.kind === 'suggestSmartCrops') {
+    await startSuggestSmartCropsScan(request.imagePath);
   } else {
     await startExtractTextScan(request.targetPath);
   }
@@ -436,6 +467,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   autoTagMode: EMPTY_AUTO_TAG_MODE,
   bestShotMode: EMPTY_BEST_SHOT_MODE,
   faceMode: EMPTY_FACE_MODE,
+  smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS,
   contextMenu: null,
 
   refreshStatus: async () => {
@@ -566,6 +598,31 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       return;
     }
     await startExtractTextScan(targetPath);
+  },
+
+  requestSmartCrops: async (imagePath) => {
+    set({ contextMenu: null });
+    const existing = get().activeJob;
+    if (existing && existing.kind === 'downloadModel') {
+      notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
+      return;
+    }
+    if (existing && isReplaceableJobKind(existing.kind)) {
+      set((state) => ({
+        pendingSearchRequest: { kind: 'suggestSmartCrops', imagePath },
+        supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
+      }));
+      await get().cancelJob(existing.jobId);
+      return;
+    }
+    await startSuggestSmartCropsScan(imagePath);
+  },
+
+  clearSmartCropSuggestions: () => {
+    const current = get().smartCropSuggestions;
+    if (current.imagePath !== null || current.suggestions.length > 0) {
+      set({ smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS });
+    }
   },
 
   confirmDownloadAndContinue: async () => {
@@ -767,6 +824,25 @@ function handleExtractTextTerminalUpdate(snapshot: AiJobSnapshot) {
   }
 }
 
+function handleSmartCropTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed') {
+    const suggestions = snapshot.smartCropSuggestions ?? [];
+    set({
+      smartCropSuggestions: {
+        imagePath: snapshot.targetPath ?? null,
+        suggestions,
+      },
+    });
+    return;
+  }
+  if (snapshot.status === 'failed' && snapshot.error) {
+    notifyAiToast(`Smart crop failed: ${snapshot.error}`, 'error');
+  }
+}
+
 function handleFindDuplicatesTerminalUpdate(
   snapshot: AiJobSnapshot,
   get: () => AiStoreState,
@@ -953,6 +1029,9 @@ function handleSearchTerminalUpdate(
   switch (snapshot.kind) {
     case 'extractText':
       handleExtractTextTerminalUpdate(snapshot);
+      return;
+    case 'suggestSmartCrops':
+      handleSmartCropTerminalUpdate(snapshot, set);
       return;
     case 'findDuplicates':
       handleFindDuplicatesTerminalUpdate(snapshot, get, set);

@@ -12,6 +12,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { ImageCaptionOverlay } from './ImageCaptionOverlay';
 import { LazySurface } from './LazySurface';
+import { SmartCropControls } from './SmartCropControls';
 import { parseComfyPrompt } from '../services/comfyPrompt';
 import {
   closeSecondaryWindow,
@@ -25,6 +26,7 @@ import {
   saveCroppedCopy,
 } from '../services/tauriCommands';
 import { useViewerStore } from '../state/viewerStore';
+import { useAiStore } from '../state/aiStore';
 import {
   chooseQuickDestinationFolder,
   canSaveRotationForPath,
@@ -307,6 +309,11 @@ export function ViewerChrome({
   );
   const updateSettings = useSettingsStore((state) => state.updateSettings);
   const pushToast = useToastStore((state) => state.pushToast);
+  const clearSmartCropSuggestions = useAiStore((state) => state.clearSmartCropSuggestions);
+
+  useEffect(() => {
+    clearSmartCropSuggestions();
+  }, [clearSmartCropSuggestions, currentImagePath, isCropMode]);
 
   const [showExif, setShowExif] = useState(false);
   const [exifRefreshToken, setExifRefreshToken] = useState(0);
@@ -2511,6 +2518,9 @@ export function ViewerChrome({
                     <option value="16:9">16:9</option>
                   </select>
                 </label>
+                {isCropMode && (
+                  <SmartCropControls currentImagePath={currentImagePath} isCropMode={isCropMode} />
+                )}
                 <div className="crop-actions-grid">
                   <button
                     className="setting-button-secondary"

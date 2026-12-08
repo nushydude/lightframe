@@ -781,7 +781,8 @@ export type AiJobKind =
   | 'findDuplicates'
   | 'autoTag'
   | 'rankBestShots'
-  | 'detectFaces';
+  | 'detectFaces'
+  | 'suggestSmartCrops';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -837,6 +838,16 @@ export interface ImageFaceAnalysis {
   overallSharpness: number;
 }
 
+export interface SmartCropSuggestion {
+  preset: 'free' | '1:1' | '4:3' | '3:2' | '16:9';
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  strategy: 'face' | 'saliency';
+}
+
 export interface AiJobSnapshot {
   jobId: string;
   kind: AiJobKind;
@@ -854,6 +865,7 @@ export interface AiJobSnapshot {
   autoTags?: ImageAutoTags[] | null;
   bestShotScores?: BestShotScore[] | null;
   faceAnalyses?: ImageFaceAnalysis[] | null;
+  smartCropSuggestions?: SmartCropSuggestion[] | null;
 }
 
 export interface AiJobStartResponse {
@@ -1011,6 +1023,14 @@ export async function detectFaces(
   return invoke<AiJobStartResponse>('detect_faces', {
     sessionId,
     candidateImageIds,
+  });
+}
+
+export async function suggestSmartCrops(imagePath: string): Promise<AiJobStartResponse> {
+  const targetRef = imageReference(imagePath);
+  return invoke<AiJobStartResponse>('suggest_smart_crops', {
+    sessionId: targetRef.sessionId,
+    targetImageId: targetRef.imageId,
   });
 }
 

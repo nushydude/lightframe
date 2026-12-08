@@ -10,6 +10,7 @@ pub mod model_manager;
 pub mod ocr;
 pub mod semantic_search;
 pub mod similarity;
+pub mod smart_crop;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,7 @@ pub enum AiJobKind {
     AutoTag,
     RankBestShots,
     DetectFaces,
+    SuggestSmartCrops,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +111,18 @@ pub struct ImageFaceAnalysis {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct SmartCropSuggestion {
+    pub preset: String,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub strategy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AiJobSnapshot {
     pub job_id: String,
     pub kind: AiJobKind,
@@ -136,6 +150,8 @@ pub struct AiJobSnapshot {
     pub best_shot_scores: Option<Vec<BestShotScore>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face_analyses: Option<Vec<ImageFaceAnalysis>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_crop_suggestions: Option<Vec<SmartCropSuggestion>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

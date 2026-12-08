@@ -26,6 +26,7 @@ vi.mock('../../services/tauriCommands', async () => {
     detectFaces: vi.fn(),
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
+    suggestSmartCrops: vi.fn(),
   };
 });
 
@@ -110,6 +111,10 @@ describe('aiStore', () => {
         isActive: false,
         results: [],
         filter: 'all',
+      },
+      smartCropSuggestions: {
+        imagePath: null,
+        suggestions: [],
       },
       contextMenu: null,
     });
@@ -1103,5 +1108,89 @@ describe('aiStore', () => {
 
     expect(useAiStore.getState().faceMode.isActive).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('starts suggestSmartCrops without requiring model download, stores suggestions, compacts job history, and clears cleanly', async () => {
+    vi.mocked(tauriCommands.suggestSmartCrops).mockResolvedValue({ jobId: 'crop-1' });
+
+    await useAiStore.getState().requestSmartCrops('C:\\Photos\\portrait.jpg');
+    expect(tauriCommands.suggestSmartCrops).toHaveBeenCalledWith('C:\\Photos\\portrait.jpg');
+    expect(useAiStore.getState().downloadPromptRequest).toBeNull();
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'crop-1',
+      kind: 'suggestSmartCrops',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      targetPath: 'C:\\Photos\\portrait.jpg',
+      message: 'Smart crop ready (face-aware)',
+      smartCropSuggestions: [
+        {
+          preset: '1:1',
+          label: '1:1',
+          x: 0.1,
+          y: 0.05,
+          width: 0.625,
+          height: 1.0,
+          strategy: 'face',
+        },
+        {
+          preset: 'free',
+          label: 'Subject',
+          x: 0.08,
+          y: 0.06,
+          width: 0.85,
+          height: 0.85,
+          strategy: 'face',
+        },
+      ],
+    });
+
+    const state = useAiStore.getState();
+    expect(state.smartCropSuggestions.imagePath).toBe('C:\\Photos\\portrait.jpg');
+    expect(state.smartCropSuggestions.suggestions).toHaveLength(2);
+    expect(state.jobs.find((job) => job.jobId === 'crop-1')?.smartCropSuggestions).toBeUndefined();
+
+    useAiStore.getState().clearSmartCropSuggestions();
+    expect(useAiStore.getState().smartCropSuggestions).toEqual({
+      imagePath: null,
+      suggestions: [],
+    });
+  });
+
+  it('surfaces error toast when suggestSmartCrops fails and blocks during active model download', async () => {
+    useAiStore.setState({
+      activeJob: {
+        jobId: 'dl-active',
+        kind: 'downloadModel',
+        status: 'running',
+        phase: 'Downloading',
+        completed: 25,
+        total: 100,
+      },
+    });
+    await useAiStore.getState().requestSmartCrops('C:\\Photos\\a.jpg');
+    expect(tauriCommands.suggestSmartCrops).not.toHaveBeenCalled();
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Wait for model download to finish or cancel it first.',
+    });
+
+    useAiStore.setState({ activeJob: null });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'crop-fail',
+      kind: 'suggestSmartCrops',
+      status: 'failed',
+      phase: 'Failed',
+      completed: 0,
+      total: 1,
+      error: 'Unsupported image',
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'error',
+      message: 'Smart crop failed: Unsupported image',
+    });
   });
 });

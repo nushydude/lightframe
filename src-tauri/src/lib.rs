@@ -190,6 +190,7 @@ pub fn run() {
             ai::commands::auto_tag_images,
             ai::commands::rank_best_shots,
             ai::commands::detect_faces,
+            ai::commands::suggest_smart_crops,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,
