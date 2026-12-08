@@ -14,6 +14,7 @@ use super::model_manager::{
 use super::ocr::run_extract_text_job;
 use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
 use super::similarity::run_find_similar_job;
+use super::smart_crop::run_suggest_smart_crops_job;
 use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
 use crate::authority::{main_only, Authority};
 use crate::commands::read_settings_sync;
@@ -468,6 +469,47 @@ pub async fn detect_faces(
             run_detect_faces_job(&cache_dir, candidate_paths, &performance_mode, handle);
         })
         .map_err(|e| format!("Failed to spawn AI face detection thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn suggest_smart_crops(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    target_image_id: String,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
+
+    let performance_mode = read_settings_sync(&app)
+        .map(|s| s.performance_mode)
+        .unwrap_or_else(|_| "balanced".to_string());
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::SuggestSmartCrops,
+        "Analyzing composition",
+        1,
+        Some(target_path.to_string_lossy().into_owned()),
+        None,
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-smart-crop".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_suggest_smart_crops_job(&cache_dir, target_path, &performance_mode, handle);
+        })
+        .map_err(|e| format!("Failed to spawn AI smart crop thread: {e}"))?;
 
     Ok(AiJobStartResponse { job_id })
 }

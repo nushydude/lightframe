@@ -9,7 +9,7 @@ function formatDownloadMb(bytes: number): string {
 }
 
 function formatProgressLabel(job: AiJobSnapshot): string {
-  if (job.total <= 0 || job.kind === 'extractText') return '';
+  if (job.total <= 0 || job.kind === 'extractText' || job.kind === 'suggestSmartCrops') return '';
   if (job.kind === 'downloadModel') {
     const percent = Math.max(0, Math.min(100, Math.round((job.completed / job.total) * 100)));
     return `${percent}%`;
@@ -116,6 +116,7 @@ function useAiJobLifecycle() {
   const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
   const exitBestShotMode = useAiStore((state) => state.exitBestShotMode);
   const exitFaceMode = useAiStore((state) => state.exitFaceMode);
+  const clearSmartCropSuggestions = useAiStore((state) => state.clearSmartCropSuggestions);
   const folderPath = useViewerStore((state) => state.folderPath);
 
   useEffect(() => {
@@ -145,8 +146,10 @@ function useAiJobLifecycle() {
     exitAutoTagMode();
     exitBestShotMode();
     exitFaceMode();
+    clearSmartCropSuggestions();
   }, [
     cancelActiveSimilarityJob,
+    clearSmartCropSuggestions,
     exitAutoTagMode,
     exitBestShotMode,
     exitDuplicateMode,
