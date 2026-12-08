@@ -20,6 +20,7 @@ pub const DEFAULT_MODEL_NAME: &str = "CLIP ViT-B/32 Vision + Text (INT8 CPU)";
 pub const MODEL_FILE_NAME: &str = "vision_model_quantized.onnx";
 pub const TEXT_MODEL_FILE_NAME: &str = "text_model_quantized.onnx";
 pub const TOKENIZER_FILE_NAME: &str = "clip_tokenizer.json";
+pub const FACE_MODEL_FILE_NAME: &str = "face_detection_yunet_2023mar.onnx";
 
 #[cfg(target_os = "windows")]
 pub const RUNTIME_LIB_FILE_NAME: &str = "onnxruntime.dll";
@@ -78,6 +79,18 @@ pub fn tokenizer_spec() -> AiArtifactSpec {
     }
 }
 
+pub fn face_model_spec() -> AiArtifactSpec {
+    AiArtifactSpec {
+        id: "yunet-face-detection-2023mar",
+        display_name: "YuNet Face Detector (ONNX CPU)",
+        url: "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+        target_filename: FACE_MODEL_FILE_NAME,
+        expected_sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+        expected_bytes: 232_589,
+        archive_member_suffix: None,
+    }
+}
+
 pub fn runtime_library_spec() -> Option<AiArtifactSpec> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -113,6 +126,10 @@ pub fn tokenizer_file_path(app_cache_dir: &Path) -> PathBuf {
     ai_models_dir(app_cache_dir).join(TOKENIZER_FILE_NAME)
 }
 
+pub fn face_model_file_path(app_cache_dir: &Path) -> PathBuf {
+    ai_models_dir(app_cache_dir).join(FACE_MODEL_FILE_NAME)
+}
+
 pub fn runtime_file_path(app_cache_dir: &Path) -> PathBuf {
     ai_models_dir(app_cache_dir).join(RUNTIME_LIB_FILE_NAME)
 }
@@ -134,10 +151,17 @@ pub fn is_semantic_search_ready(app_cache_dir: &Path) -> bool {
         && is_non_empty_file(&tokenizer_file_path(app_cache_dir))
 }
 
+/// Fast readiness check for CPU face detection (YuNet model + ONNX Runtime).
+pub fn is_face_detection_ready(app_cache_dir: &Path) -> bool {
+    is_non_empty_file(&face_model_file_path(app_cache_dir))
+        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+}
+
 pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
     let model_path = model_file_path(app_cache_dir);
     let text_model_path = text_model_file_path(app_cache_dir);
     let tokenizer_path = tokenizer_file_path(app_cache_dir);
+    let face_model_path = face_model_file_path(app_cache_dir);
     let runtime_path = runtime_file_path(app_cache_dir);
 
     let vision_size_bytes =
@@ -146,25 +170,32 @@ pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
         fs::metadata(&text_model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
     let tokenizer_size_bytes =
         fs::metadata(&tokenizer_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    let face_size_bytes =
+        fs::metadata(&face_model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
     let runtime_size_bytes =
         fs::metadata(&runtime_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
 
     let model_installed = vision_size_bytes > 0;
     let text_model_installed = text_size_bytes > 0;
     let tokenizer_installed = tokenizer_size_bytes > 0;
+    let face_model_installed = face_size_bytes > 0;
     let runtime_installed = runtime_size_bytes > 0;
-    let model_size_bytes =
-        vision_size_bytes.saturating_add(text_size_bytes).saturating_add(tokenizer_size_bytes);
+    let model_size_bytes = vision_size_bytes
+        .saturating_add(text_size_bytes)
+        .saturating_add(tokenizer_size_bytes)
+        .saturating_add(face_size_bytes);
 
     let emb_stats = embedding_cache_stats(&embedding_cache_dir(app_cache_dir));
     let vision_spec = vision_model_spec();
     let text_spec = text_model_spec();
     let tok_spec = tokenizer_spec();
+    let face_spec = face_model_spec();
     let runtime_spec = runtime_library_spec();
     let expected_download_bytes = vision_spec
         .expected_bytes
         .saturating_add(text_spec.expected_bytes)
         .saturating_add(tok_spec.expected_bytes)
+        .saturating_add(face_spec.expected_bytes)
         .saturating_add(runtime_spec.as_ref().map_or(0, |spec| spec.expected_bytes));
 
     AiStatus {
@@ -173,9 +204,11 @@ pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
             && text_model_installed
             && tokenizer_installed
             && runtime_installed,
+        face_detection_ready: face_model_installed && runtime_installed,
         model_installed,
         text_model_installed,
         tokenizer_installed,
+        face_model_installed,
         runtime_installed,
         model_id: DEFAULT_MODEL_ID.to_string(),
         model_name: DEFAULT_MODEL_NAME.to_string(),
@@ -442,6 +475,7 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
     let vision_spec = vision_model_spec();
     let text_spec = text_model_spec();
     let tok_spec = tokenizer_spec();
+    let face_spec = face_model_spec();
     let runtime_spec = runtime_library_spec();
 
     if !status.runtime_installed && runtime_spec.is_none() {
@@ -465,6 +499,9 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
     }
     if !status.tokenizer_installed {
         plan.push((tok_spec, tokenizer_file_path(app_cache_dir)));
+    }
+    if !status.face_model_installed {
+        plan.push((face_spec, face_model_file_path(app_cache_dir)));
     }
 
     if plan.is_empty() {
@@ -527,6 +564,7 @@ pub fn delete_ai_models(app_cache_dir: &Path) -> Result<AiStatus, String> {
             model_file_path(app_cache_dir),
             text_model_file_path(app_cache_dir),
             tokenizer_file_path(app_cache_dir),
+            face_model_file_path(app_cache_dir),
             runtime_file_path(app_cache_dir),
         ] {
             if path.exists() {
@@ -672,17 +710,25 @@ mod tests {
 
         fs::write(tokenizer_file_path(dir.path()), b"{}").unwrap();
         assert!(is_semantic_search_ready(dir.path()));
+        assert!(!is_face_detection_ready(dir.path()));
+
+        fs::write(face_model_file_path(dir.path()), b"yunet-onnx-bytes").unwrap();
+        assert!(is_face_detection_ready(dir.path()));
 
         let status = get_ai_status(dir.path());
         assert!(status.ready);
         assert!(status.semantic_search_ready);
+        assert!(status.face_detection_ready);
         assert!(status.text_model_installed);
         assert!(status.tokenizer_installed);
+        assert!(status.face_model_installed);
 
         let after_delete = delete_ai_models(dir.path()).unwrap();
         assert!(!after_delete.ready);
         assert!(!after_delete.semantic_search_ready);
+        assert!(!after_delete.face_detection_ready);
         assert!(!after_delete.text_model_installed);
         assert!(!after_delete.tokenizer_installed);
+        assert!(!after_delete.face_model_installed);
     }
 }

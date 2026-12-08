@@ -4,6 +4,7 @@ import {
   cancelAiJob,
   clearAiEmbeddingCache,
   deleteAiModel,
+  detectFaces,
   downloadAiModel,
   extractTextFromImage,
   findDuplicateClusters,
@@ -17,9 +18,11 @@ import {
   type BestShotScore,
   type DuplicateCluster,
   type ImageAutoTags,
+  type ImageFaceAnalysis,
   type SimilarityMatch,
 } from '../services/tauriCommands';
 import type { BestShotSlice } from '../services/bestShotFilter';
+import type { FaceFilterMode } from '../services/faceFilter';
 import { useViewerStore } from './viewerStore';
 import { useToastStore } from './toastStore';
 
@@ -34,7 +37,8 @@ type PendingAiRequest =
   | { kind: 'semanticSearch'; query: string }
   | { kind: 'findDuplicates'; minSimilarity: number }
   | { kind: 'autoTag' }
-  | { kind: 'rankBestShots' };
+  | { kind: 'rankBestShots' }
+  | { kind: 'detectFaces' };
 
 type PendingJobRequest = PendingAiRequest | { kind: 'extractText'; targetPath: string };
 
@@ -63,6 +67,12 @@ interface BestShotModeState {
   isActive: boolean;
   results: BestShotScore[];
   slice: BestShotSlice;
+}
+
+interface FaceModeState {
+  isActive: boolean;
+  results: ImageFaceAnalysis[];
+  filter: FaceFilterMode;
 }
 
 export const DEFAULT_MIN_SIMILARITY_SCORE = 0.5;
@@ -99,6 +109,12 @@ const EMPTY_BEST_SHOT_MODE: BestShotModeState = {
   slice: 'all',
 };
 
+const EMPTY_FACE_MODE: FaceModeState = {
+  isActive: false,
+  results: [],
+  filter: 'all',
+};
+
 function clampDuplicateThreshold(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) {
     return DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
@@ -123,7 +139,8 @@ function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
     kind === 'semanticSearch' ||
     kind === 'findDuplicates' ||
     kind === 'autoTag' ||
-    kind === 'rankBestShots'
+    kind === 'rankBestShots' ||
+    kind === 'detectFaces'
   );
 }
 
@@ -153,6 +170,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
     snapshot.duplicateClusters === undefined &&
     snapshot.autoTags === undefined &&
     snapshot.bestShotScores === undefined &&
+    snapshot.faceAnalyses === undefined &&
     snapshot.extractedText === undefined
   ) {
     return snapshot;
@@ -162,6 +180,7 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
   delete compacted.duplicateClusters;
   delete compacted.autoTags;
   delete compacted.bestShotScores;
+  delete compacted.faceAnalyses;
   delete compacted.extractedText;
   return compacted;
 }
@@ -191,6 +210,7 @@ interface AiStoreState {
   duplicateMode: DuplicateModeState;
   autoTagMode: AutoTagModeState;
   bestShotMode: BestShotModeState;
+  faceMode: FaceModeState;
   contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
@@ -201,6 +221,7 @@ interface AiStoreState {
   requestFindDuplicates: (minSimilarity?: number) => Promise<void>;
   requestAutoTag: () => Promise<void>;
   requestRankBestShots: () => Promise<void>;
+  requestDetectFaces: () => Promise<void>;
   requestExtractText: (targetPath: string) => Promise<void>;
   confirmDownloadAndContinue: () => Promise<void>;
   dismissDownloadPrompt: () => void;
@@ -212,10 +233,12 @@ interface AiStoreState {
   setSimilarityMinScore: (minScore: number) => void;
   selectAutoTag: (label: string | null) => void;
   setBestShotSlice: (slice: BestShotSlice) => void;
+  setFaceFilter: (filter: FaceFilterMode) => void;
   exitSimilarityMode: () => void;
   exitDuplicateMode: () => void;
   exitAutoTagMode: () => void;
   exitBestShotMode: () => void;
+  exitFaceMode: () => void;
   openContextMenu: (x: number, y: number, imagePath: string) => void;
   closeContextMenu: () => void;
 }
@@ -322,6 +345,27 @@ async function startRankBestShotsScan(
   }
 }
 
+async function startDetectFacesScan(
+  onMissingModel: (request: PendingAiRequest) => void
+): Promise<void> {
+  const sessionId = useViewerStore.getState().sessionId;
+  if (!sessionId) {
+    notifyAiToast('Open a folder before detecting faces.', 'info');
+    return;
+  }
+
+  try {
+    await detectFaces(sessionId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
+      onMissingModel({ kind: 'detectFaces' });
+      return;
+    }
+    notifyAiToast(`Could not start face detection: ${message}`, 'error');
+  }
+}
+
 async function startExtractTextScan(targetPath: string): Promise<void> {
   try {
     await extractTextFromImage(targetPath);
@@ -345,6 +389,8 @@ async function startPendingRequest(
     await startAutoTagScan(onMissingModel);
   } else if (request.kind === 'rankBestShots') {
     await startRankBestShotsScan(onMissingModel);
+  } else if (request.kind === 'detectFaces') {
+    await startDetectFacesScan(onMissingModel);
   } else {
     await startExtractTextScan(request.targetPath);
   }
@@ -389,6 +435,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   duplicateMode: EMPTY_DUPLICATE_MODE,
   autoTagMode: EMPTY_AUTO_TAG_MODE,
   bestShotMode: EMPTY_BEST_SHOT_MODE,
+  faceMode: EMPTY_FACE_MODE,
   contextMenu: null,
 
   refreshStatus: async () => {
@@ -493,6 +540,16 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     );
   },
 
+  requestDetectFaces: async () => {
+    set({ contextMenu: null });
+    await queueOrStartSearchRequest(
+      { kind: 'detectFaces' },
+      (status) => Boolean(status?.faceDetectionReady),
+      get,
+      set
+    );
+  },
+
   requestExtractText: async (targetPath) => {
     set({ contextMenu: null });
     const existing = get().activeJob;
@@ -543,6 +600,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         duplicateMode: EMPTY_DUPLICATE_MODE,
         autoTagMode: EMPTY_AUTO_TAG_MODE,
         bestShotMode: EMPTY_BEST_SHOT_MODE,
+        faceMode: EMPTY_FACE_MODE,
       });
       notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
@@ -613,6 +671,15 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     }));
   },
 
+  setFaceFilter: (filter) => {
+    set((state) => ({
+      faceMode: {
+        ...state.faceMode,
+        filter,
+      },
+    }));
+  },
+
   exitSimilarityMode: () => {
     set({ similarityMode: EMPTY_SIMILARITY_MODE });
   },
@@ -627,6 +694,10 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   exitBestShotMode: () => {
     set({ bestShotMode: EMPTY_BEST_SHOT_MODE });
+  },
+
+  exitFaceMode: () => {
+    set({ faceMode: EMPTY_FACE_MODE });
   },
 
   openContextMenu: (x, y, imagePath) => {
@@ -660,6 +731,8 @@ function handleDownloadJobUpdate(
           void get().requestFindDuplicates(resumeRequest.minSimilarity);
         } else if (resumeRequest.kind === 'rankBestShots') {
           void get().requestRankBestShots();
+        } else if (resumeRequest.kind === 'detectFaces') {
+          void get().requestDetectFaces();
         } else {
           void get().requestAutoTag();
         }
@@ -705,6 +778,7 @@ function handleFindDuplicatesTerminalUpdate(
       similarityMode: EMPTY_SIMILARITY_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
+      faceMode: EMPTY_FACE_MODE,
       duplicateMode: {
         isActive: true,
         clusters,
@@ -735,6 +809,7 @@ function handleAutoTagTerminalUpdate(
       similarityMode: EMPTY_SIMILARITY_MODE,
       duplicateMode: EMPTY_DUPLICATE_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
+      faceMode: EMPTY_FACE_MODE,
       autoTagMode: {
         isActive: true,
         results,
@@ -765,6 +840,7 @@ function handleBestShotTerminalUpdate(
       similarityMode: EMPTY_SIMILARITY_MODE,
       duplicateMode: EMPTY_DUPLICATE_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
+      faceMode: EMPTY_FACE_MODE,
       bestShotMode: {
         isActive: true,
         results,
@@ -784,6 +860,37 @@ function handleBestShotTerminalUpdate(
   }
 }
 
+function handleDetectFacesTerminalUpdate(
+  snapshot: AiJobSnapshot,
+  get: () => AiStoreState,
+  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+) {
+  if (snapshot.status === 'completed') {
+    const results = snapshot.faceAnalyses ?? [];
+    set({
+      similarityMode: EMPTY_SIMILARITY_MODE,
+      duplicateMode: EMPTY_DUPLICATE_MODE,
+      autoTagMode: EMPTY_AUTO_TAG_MODE,
+      bestShotMode: EMPTY_BEST_SHOT_MODE,
+      faceMode: {
+        isActive: true,
+        results,
+        filter: 'all',
+      },
+    });
+    useViewerStore.getState().setViewMode('grid');
+    if (!results.some((entry) => entry.faceCount > 0)) {
+      notifyAiToast('No faces detected in this folder.', 'info');
+    }
+    void get().refreshStatus();
+    return;
+  }
+
+  if (snapshot.status === 'failed' && snapshot.error) {
+    notifyAiToast(`Face detection failed: ${snapshot.error}`, 'error');
+  }
+}
+
 function handleSimilarityTerminalUpdate(
   snapshot: AiJobSnapshot,
   get: () => AiStoreState,
@@ -798,6 +905,7 @@ function handleSimilarityTerminalUpdate(
       duplicateMode: EMPTY_DUPLICATE_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
+      faceMode: EMPTY_FACE_MODE,
       similarityMode: {
         isActive: true,
         mode: nextMode,
@@ -854,6 +962,9 @@ function handleSearchTerminalUpdate(
       return;
     case 'rankBestShots':
       handleBestShotTerminalUpdate(snapshot, get, set);
+      return;
+    case 'detectFaces':
+      handleDetectFacesTerminalUpdate(snapshot, get, set);
       return;
     case 'findSimilar':
     case 'semanticSearch':

@@ -27,6 +27,7 @@ import {
   type BestShotScore,
   type DuplicateCluster,
   type ImageAutoTags,
+  type ImageFaceAnalysis,
 } from '../services/tauriCommands';
 import { useThumbnailRefreshSignal } from '../hooks/useThumbnailRefreshSignal';
 import { useBurstGrouping } from '../hooks/useBurstAnalysis';
@@ -76,6 +77,7 @@ import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
 import { AutoTagModeBar } from './AutoTagModeBar';
 import { BestShotModeBar } from './BestShotModeBar';
 import { DuplicateModeBar } from './DuplicateModeBar';
+import { FaceModeBar } from './FaceModeBar';
 import { SimilarityModeBar } from './SimilarityModeBar';
 import { ToolbarIcon } from './ToolbarIcon';
 import {
@@ -90,6 +92,15 @@ import {
   formatBestShotBadgeLabel,
   type BestShotSlice,
 } from '../services/bestShotFilter';
+import {
+  buildFaceLookup,
+  computeFaceFilterCounts,
+  filterFaceImages,
+  formatFaceBadgeLabel,
+  isFaceAnalysisSharp,
+  type FaceFilterCounts,
+  type FaceFilterMode,
+} from '../services/faceFilter';
 import {
   applyDuplicateClusterFilter,
   formatDuplicateBadgeLabel,
@@ -303,6 +314,33 @@ function mapBestShotResults(
   };
 }
 
+function mapFaceResults(
+  baseResults: ContactSheetSearchResult[],
+  faceAnalyses: ImageFaceAnalysis[],
+  filter: FaceFilterMode
+): {
+  results: ContactSheetSearchResult[];
+  analysisByPath: Record<string, ImageFaceAnalysis>;
+  counts: FaceFilterCounts;
+} {
+  const baseImages = baseResults.map((entry) => entry.image);
+  const lookup = buildFaceLookup(faceAnalyses);
+  const counts = computeFaceFilterCounts(baseImages, faceAnalyses);
+  const filteredImages = filterFaceImages(baseImages, faceAnalyses, filter);
+  const analysisByPath: Record<string, ImageFaceAnalysis> = {};
+  for (const image of filteredImages) {
+    const analysis = lookup.get(normalizeContactSheetPath(image.path));
+    if (analysis) {
+      analysisByPath[image.path] = analysis;
+    }
+  }
+  return {
+    results: remapFilteredImagesToResults(baseResults, filteredImages),
+    analysisByPath,
+    counts,
+  };
+}
+
 /**
  * A full-screen grid view of all images in the current folder.
  * Windowed rendering keeps large folders responsive.
@@ -459,11 +497,14 @@ export function ContactSheet({
   const duplicateMode = useAiStore((state) => state.duplicateMode);
   const autoTagMode = useAiStore((state) => state.autoTagMode);
   const bestShotMode = useAiStore((state) => state.bestShotMode);
+  const faceMode = useAiStore((state) => state.faceMode);
   const requestFindDuplicates = useAiStore((state) => state.requestFindDuplicates);
   const requestAutoTag = useAiStore((state) => state.requestAutoTag);
   const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
   const requestRankBestShots = useAiStore((state) => state.requestRankBestShots);
   const exitBestShotMode = useAiStore((state) => state.exitBestShotMode);
+  const requestDetectFaces = useAiStore((state) => state.requestDetectFaces);
+  const exitFaceMode = useAiStore((state) => state.exitFaceMode);
   useEffect(() => {
     if (!similarityMode.isActive) return;
     pendingScrollTopRef.current = 0;
@@ -496,6 +537,14 @@ export function ContactSheet({
       contentRef.current.scrollTop = 0;
     }
   }, [bestShotMode.isActive, bestShotMode.results, bestShotMode.slice]);
+  useEffect(() => {
+    if (!faceMode.isActive) return;
+    pendingScrollTopRef.current = 0;
+    setScrollTop(0);
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [faceMode.isActive, faceMode.results, faceMode.filter]);
   const searchCatalog = useMemo(() => createContactSheetSearch(images), [images]);
   const baseSearchResults = useMemo(
     () => searchCatalog(normalizedQuery, searchContext),
@@ -533,6 +582,22 @@ export function ContactSheet({
     }
     return mapBestShotResults(baseSearchResults, bestShotMode.results, bestShotMode.slice);
   }, [baseSearchResults, bestShotMode.isActive, bestShotMode.results, bestShotMode.slice]);
+  const faceFilterResult = useMemo(() => {
+    if (!faceMode.isActive) {
+      return {
+        results: baseSearchResults,
+        analysisByPath: {} as Record<string, ImageFaceAnalysis>,
+        counts: {
+          all: 0,
+          withFaces: 0,
+          sharpFaces: 0,
+          softFaces: 0,
+          softFacePaths: [] as string[],
+        },
+      };
+    }
+    return mapFaceResults(baseSearchResults, faceMode.results, faceMode.filter);
+  }, [baseSearchResults, faceMode.filter, faceMode.isActive, faceMode.results]);
   const { results: searchResults, scoreByPath: similarityScoreByPath } = useMemo(() => {
     if (duplicateMode.isActive) {
       return { results: duplicateFilterResult.results, scoreByPath: new Map<string, number>() };
@@ -542,6 +607,9 @@ export function ContactSheet({
     }
     if (bestShotMode.isActive) {
       return { results: bestShotFilterResult.results, scoreByPath: new Map<string, number>() };
+    }
+    if (faceMode.isActive) {
+      return { results: faceFilterResult.results, scoreByPath: new Map<string, number>() };
     }
     if (!similarityMode.isActive) {
       return { results: baseSearchResults, scoreByPath: new Map<string, number>() };
@@ -559,6 +627,8 @@ export function ContactSheet({
     bestShotMode.isActive,
     duplicateFilterResult.results,
     duplicateMode.isActive,
+    faceFilterResult.results,
+    faceMode.isActive,
     similarityMode,
   ]);
   const resultIndexByPath = useMemo(
@@ -569,7 +639,8 @@ export function ContactSheet({
     similarityMode.isActive ||
     duplicateMode.isActive ||
     autoTagMode.isActive ||
-    bestShotMode.isActive;
+    bestShotMode.isActive ||
+    faceMode.isActive;
   const displayedImages = useMemo(
     () => (normalizedQuery || isAiFiltered ? searchResults.map(({ image }) => image) : images),
     [images, isAiFiltered, normalizedQuery, searchResults]
@@ -2134,6 +2205,16 @@ export function ContactSheet({
             >
               Best
             </button>
+            <button
+              className={`contact-sheet-mode-toggle ${faceMode.isActive ? 'active' : ''}`}
+              type="button"
+              aria-pressed={faceMode.isActive}
+              disabled={images.length === 0}
+              title="Detect faces and score face focus sharpness"
+              onClick={() => (faceMode.isActive ? exitFaceMode() : void requestDetectFaces())}
+            >
+              Faces
+            </button>
             {markingMode && (
               <span className="contact-sheet-mark-help">
                 Click images to mark or unmark. Enter opens the image.
@@ -2558,6 +2639,9 @@ export function ContactSheet({
           onSelectTop={handleSelectDuplicates}
         />
       )}
+      {faceMode.isActive && (
+        <FaceModeBar counts={faceFilterResult.counts} onSelectSoftFaces={handleSelectDuplicates} />
+      )}
       <div
         className={`contact-sheet-content ${marqueeRect ? 'is-marquee-dragging' : ''}`}
         ref={contentRef}
@@ -2573,11 +2657,13 @@ export function ContactSheet({
                 ? 'No images match the selected category tag.'
                 : bestShotMode.isActive
                   ? 'No ranked photos match the current filter.'
-                  : similarityMode.isActive
-                    ? similarityMode.mode === 'semantic'
-                      ? 'No images meet the current AI match threshold.'
-                      : 'No images meet the current similarity threshold.'
-                    : `No filenames match “${searchQuery.trim()}”.`}
+                  : faceMode.isActive
+                    ? 'No photos match the selected face filter.'
+                    : similarityMode.isActive
+                      ? similarityMode.mode === 'semantic'
+                        ? 'No images meet the current AI match threshold.'
+                        : 'No images meet the current similarity threshold.'
+                      : `No filenames match “${searchQuery.trim()}”.`}
           </div>
         ) : (
           <div
@@ -2703,6 +2789,24 @@ export function ContactSheet({
                         {formatBestShotBadgeLabel(bestShotFilterResult.scoreByPath[image.path])}
                       </span>
                     )}
+                    {faceMode.isActive &&
+                      faceFilterResult.analysisByPath[image.path] &&
+                      faceFilterResult.analysisByPath[image.path].faceCount > 0 && (
+                        <span
+                          className={`grid-similarity-badge grid-face-badge ${
+                            isFaceAnalysisSharp(faceFilterResult.analysisByPath[image.path])
+                              ? 'grid-face-badge--sharp'
+                              : 'grid-face-badge--soft'
+                          }`}
+                          title={`Detected ${faceFilterResult.analysisByPath[image.path].faceCount} ${
+                            faceFilterResult.analysisByPath[image.path].faceCount === 1
+                              ? 'face'
+                              : 'faces'
+                          } · best face sharpness ${Math.round(faceFilterResult.analysisByPath[image.path].bestFaceSharpness)}`}
+                        >
+                          {formatFaceBadgeLabel(faceFilterResult.analysisByPath[image.path])}
+                        </span>
+                      )}
                     {url ? (
                       <img src={url} alt="" draggable={false} />
                     ) : (

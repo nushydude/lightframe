@@ -780,7 +780,8 @@ export type AiJobKind =
   | 'extractText'
   | 'findDuplicates'
   | 'autoTag'
-  | 'rankBestShots';
+  | 'rankBestShots'
+  | 'detectFaces';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -819,6 +820,23 @@ export interface BestShotScore {
   rank: number;
 }
 
+export interface DetectedFace {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number;
+  sharpnessScore: number;
+}
+
+export interface ImageFaceAnalysis {
+  path: string;
+  faceCount: number;
+  faces: DetectedFace[];
+  bestFaceSharpness: number;
+  overallSharpness: number;
+}
+
 export interface AiJobSnapshot {
   jobId: string;
   kind: AiJobKind;
@@ -835,6 +853,7 @@ export interface AiJobSnapshot {
   duplicateClusters?: DuplicateCluster[] | null;
   autoTags?: ImageAutoTags[] | null;
   bestShotScores?: BestShotScore[] | null;
+  faceAnalyses?: ImageFaceAnalysis[] | null;
 }
 
 export interface AiJobStartResponse {
@@ -844,9 +863,11 @@ export interface AiJobStartResponse {
 export interface AiStatus {
   ready: boolean;
   semanticSearchReady: boolean;
+  faceDetectionReady: boolean;
   modelInstalled: boolean;
   textModelInstalled: boolean;
   tokenizerInstalled: boolean;
+  faceModelInstalled: boolean;
   runtimeInstalled: boolean;
   modelId: string;
   modelName: string;
@@ -976,6 +997,18 @@ export async function rankBestShots(
   const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
 
   return invoke<AiJobStartResponse>('rank_best_shots', {
+    sessionId,
+    candidateImageIds,
+  });
+}
+
+export async function detectFaces(
+  sessionId: string,
+  candidatePaths?: string[]
+): Promise<AiJobStartResponse> {
+  const candidateImageIds = resolveSessionCandidateImageIds(sessionId, candidatePaths);
+
+  return invoke<AiJobStartResponse>('detect_faces', {
     sessionId,
     candidateImageIds,
   });

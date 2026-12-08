@@ -5,7 +5,7 @@
 
 use super::{
     AiJobKind, AiJobSnapshot, AiJobStatus, BestShotScore, DuplicateCluster, ImageAutoTags,
-    SimilarityMatch, AI_JOB_UPDATE_EVENT,
+    ImageFaceAnalysis, SimilarityMatch, AI_JOB_UPDATE_EVENT,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,6 +284,27 @@ impl AiJobHandle {
         }
     }
 
+    pub fn finish_completed_faces(
+        mut self,
+        analyses: Vec<ImageFaceAnalysis>,
+        message: Option<String>,
+    ) {
+        self.finished = true;
+        self.clear_terminate_hook();
+        let snapshot = self.manager.finish_job(&self.job_id, |job| {
+            job.status = AiJobStatus::Completed;
+            job.phase = "Complete".to_string();
+            job.completed = job.total.max(1);
+            job.total = job.total.max(1);
+            job.message = message;
+            job.error = None;
+            job.face_analyses = Some(analyses);
+        });
+        if let Some(snapshot) = snapshot {
+            self.emit(&snapshot);
+        }
+    }
+
     pub fn finish_cancelled(mut self, message: Option<String>) {
         self.finished = true;
         self.clear_terminate_hook();
@@ -378,6 +399,7 @@ impl AiJobManager {
             duplicate_clusters: None,
             auto_tags: None,
             best_shot_scores: None,
+            face_analyses: None,
         };
 
         {
@@ -499,6 +521,7 @@ fn strip_heavy_payloads(job: &mut AiJobSnapshot) {
     job.duplicate_clusters = None;
     job.auto_tags = None;
     job.best_shot_scores = None;
+    job.face_analyses = None;
     job.extracted_text = None;
 }
 

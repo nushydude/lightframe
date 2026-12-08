@@ -170,6 +170,7 @@ describe('ContactSheet', () => {
     });
     useViewerStore.getState().reset();
     useAiStore.getState().exitBestShotMode();
+    useAiStore.getState().exitFaceMode();
     useViewerStore.setState({
       currentIndex: 0,
       viewMode: 'grid',
@@ -2842,5 +2843,119 @@ describe('ContactSheet', () => {
     expect(screen.getAllByRole('gridcell')).toHaveLength(4);
 
     requestRankBestShotsSpy.mockRestore();
+  });
+
+  it('triggers AI face detection from the Faces button, renders FaceModeBar chips and badges, selects soft faces, and exits cleanly', () => {
+    const images = createContactSheetImages(4);
+    const requestDetectFacesSpy = vi
+      .spyOn(useAiStore.getState(), 'requestDetectFaces')
+      .mockResolvedValue(undefined);
+
+    useViewerStore.setState({
+      currentIndex: 0,
+      viewMode: 'grid',
+      images,
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn(async () => true)}
+        onGoHome={() => undefined}
+        onOpenFile={() => undefined}
+        onOpenFolder={() => undefined}
+        onRefreshFolder={() => undefined}
+        onStartSlideshow={() => undefined}
+      />
+    );
+
+    const facesButton = screen.getByRole('button', { name: 'Faces' });
+    fireEvent.click(facesButton);
+    expect(requestDetectFacesSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useAiStore.setState({
+        faceMode: {
+          isActive: true,
+          filter: 'all',
+          results: [
+            {
+              path: 'C:/images/0.jpg',
+              faceCount: 0,
+              faces: [],
+              bestFaceSharpness: 0,
+              overallSharpness: 120,
+            },
+            {
+              path: 'C:/images/1.jpg',
+              faceCount: 1,
+              faces: [
+                { x: 0.2, y: 0.2, width: 0.3, height: 0.3, confidence: 0.9, sharpnessScore: 30 },
+              ],
+              bestFaceSharpness: 30,
+              overallSharpness: 90,
+            },
+            {
+              path: 'C:/images/2.jpg',
+              faceCount: 2,
+              faces: [
+                { x: 0.1, y: 0.2, width: 0.2, height: 0.2, confidence: 0.95, sharpnessScore: 180 },
+                { x: 0.5, y: 0.2, width: 0.2, height: 0.2, confidence: 0.88, sharpnessScore: 140 },
+              ],
+              bestFaceSharpness: 180,
+              overallSharpness: 150,
+            },
+            {
+              path: 'C:/images/3.jpg',
+              faceCount: 1,
+              faces: [
+                {
+                  x: 0.3,
+                  y: 0.2,
+                  width: 0.25,
+                  height: 0.25,
+                  confidence: 0.91,
+                  sharpnessScore: 110,
+                },
+              ],
+              bestFaceSharpness: 110,
+              overallSharpness: 115,
+            },
+          ],
+        },
+      });
+    });
+
+    const modeBar = screen.getByRole('region', { name: 'AI face detection filter' });
+    expect(within(modeBar).getByText('Faces')).toBeInTheDocument();
+    expect(within(modeBar).getByText('3 photos with faces')).toBeInTheDocument();
+    expect(within(modeBar).getByRole('button', { name: 'With Faces (3)' })).toBeInTheDocument();
+    expect(within(modeBar).getByRole('button', { name: 'Sharp Faces (2)' })).toBeInTheDocument();
+    expect(within(modeBar).getByRole('button', { name: 'Soft Faces (1)' })).toBeInTheDocument();
+
+    expect(screen.getByText('2 faces · Sharp')).toBeInTheDocument();
+    expect(screen.getByText('1 face · Sharp')).toBeInTheDocument();
+    expect(screen.getByText('1 face · Soft')).toBeInTheDocument();
+
+    // Filter to Sharp Faces -> sorted by bestFaceSharpness desc: 2.jpg then 3.jpg
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Sharp Faces (2)' }));
+    const sharpCells = screen.getAllByRole('gridcell');
+    expect(sharpCells.map((cell) => cell.getAttribute('aria-label'))).toEqual(['2.jpg', '3.jpg']);
+
+    // Filter to Soft Faces -> 1.jpg, then click Select soft faces (1)
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Soft Faces (1)' }));
+    const softCells = screen.getAllByRole('gridcell');
+    expect(softCells.map((cell) => cell.getAttribute('aria-label'))).toEqual(['1.jpg']);
+
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Select soft faces (1)' }));
+    expect(softCells[0]).toHaveAttribute('aria-selected', 'true');
+
+    // Exit faces restores normal grid
+    fireEvent.click(within(modeBar).getByRole('button', { name: 'Exit faces' }));
+    expect(
+      screen.queryByRole('region', { name: 'AI face detection filter' })
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole('gridcell')).toHaveLength(4);
+
+    requestDetectFacesSpy.mockRestore();
   });
 });

@@ -189,6 +189,7 @@ pub fn run() {
             ai::commands::find_duplicate_clusters,
             ai::commands::auto_tag_images,
             ai::commands::rank_best_shots,
+            ai::commands::detect_faces,
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,

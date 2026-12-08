@@ -5,10 +5,11 @@ use super::auto_tags::run_auto_tag_job;
 use super::best_shots::run_rank_best_shots_job;
 use super::duplicates::{clamp_duplicate_threshold, run_find_duplicates_job};
 use super::embedding_cache::{clear_embedding_cache, embedding_cache_dir};
+use super::faces::run_detect_faces_job;
 use super::job_manager::{set_current_thread_below_normal, AiJobManager};
 use super::model_manager::{
     delete_ai_models, download_missing_artifacts, get_ai_status as read_ai_status, is_ai_ready,
-    is_semantic_search_ready,
+    is_face_detection_ready, is_semantic_search_ready,
 };
 use super::ocr::run_extract_text_job;
 use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
@@ -420,6 +421,53 @@ pub async fn rank_best_shots(
             run_rank_best_shots_job(&cache_dir, candidate_paths, &performance_mode, handle);
         })
         .map_err(|e| format!("Failed to spawn AI best shot ranking thread: {e}"))?;
+
+    Ok(AiJobStartResponse { job_id })
+}
+
+#[tauri::command]
+pub async fn detect_faces(
+    app: AppHandle,
+    window: WebviewWindow,
+    authority: State<'_, Authority>,
+    ai_jobs: State<'_, AiJobManager>,
+    session_id: String,
+    candidate_image_ids: Option<Vec<String>>,
+) -> Result<AiJobStartResponse, String> {
+    main_only(window.label())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
+
+    if !is_face_detection_ready(&cache_dir) {
+        return Err("AI_MODEL_NOT_INSTALLED".to_string());
+    }
+
+    let candidate_paths =
+        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+
+    let performance_mode = read_settings_sync(&app)
+        .map(|s| s.performance_mode)
+        .unwrap_or_else(|_| "balanced".to_string());
+
+    let handle = ai_jobs.try_start_job(
+        AiJobKind::DetectFaces,
+        "Preparing face detection",
+        candidate_paths.len().max(1),
+        None,
+        None,
+        Some(app.clone()),
+    )?;
+    let job_id = handle.job_id().to_string();
+
+    std::thread::Builder::new()
+        .name("lightframe-ai-faces".to_string())
+        .spawn(move || {
+            set_current_thread_below_normal();
+            run_detect_faces_job(&cache_dir, candidate_paths, &performance_mode, handle);
+        })
+        .map_err(|e| format!("Failed to spawn AI face detection thread: {e}"))?;
 
     Ok(AiJobStartResponse { job_id })
 }
