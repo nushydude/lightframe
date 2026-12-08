@@ -41,7 +41,7 @@ pub fn preprocess_u2netp_image(image: &DynamicImage) -> Option<Vec<f32>> {
     let (r_plane, rest) = tensor.split_at_mut(plane_size);
     let (g_plane, b_plane) = rest.split_at_mut(plane_size);
 
-    for (idx, pixel) in resized.as_raw().chunks_exact(3).enumerate() {
+    for (idx, pixel) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
         r_plane[idx] = (f32::from(pixel[0]) / 255.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
         g_plane[idx] = (f32::from(pixel[1]) / 255.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
         b_plane[idx] = (f32::from(pixel[2]) / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
@@ -117,7 +117,7 @@ pub fn apply_matte_to_rgba(rgba: &mut RgbaImage, matte: &GrayImage) {
     };
 
     for (rgba_px, &mask_alpha) in
-        rgba.as_mut().chunks_exact_mut(4).zip(aligned_matte.as_raw().iter())
+        rgba.as_mut().as_chunks_mut::<4>().0.iter_mut().zip(aligned_matte.as_raw().iter())
     {
         let combined_alpha = ((u16::from(rgba_px[3]) * u16::from(mask_alpha) + 127) / 255) as u8;
         rgba_px[3] = combined_alpha;
