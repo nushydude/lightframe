@@ -27,6 +27,7 @@ vi.mock('../../services/tauriCommands', async () => {
     searchImagesByText: vi.fn(),
     extractTextFromImage: vi.fn(),
     suggestSmartCrops: vi.fn(),
+    removeImageBackground: vi.fn(),
   };
 });
 
@@ -34,10 +35,12 @@ const MOCK_NOT_READY_STATUS: tauriCommands.AiStatus = {
   ready: false,
   semanticSearchReady: false,
   faceDetectionReady: false,
+  cutoutReady: false,
   modelInstalled: false,
   textModelInstalled: false,
   tokenizerInstalled: false,
   faceModelInstalled: false,
+  cutoutModelInstalled: false,
   runtimeInstalled: false,
   modelId: 'clip-vit-base-patch32-int8',
   modelName: 'CLIP ViT-B/32 Vision + Text (INT8 CPU)',
@@ -56,10 +59,12 @@ const MOCK_READY_STATUS: tauriCommands.AiStatus = {
   ready: true,
   semanticSearchReady: true,
   faceDetectionReady: true,
+  cutoutReady: true,
   modelInstalled: true,
   textModelInstalled: true,
   tokenizerInstalled: true,
   faceModelInstalled: true,
+  cutoutModelInstalled: true,
   runtimeInstalled: true,
   modelSizeBytes: 155_800_000,
   runtimeSizeBytes: 28_500_000,
@@ -1191,6 +1196,87 @@ describe('aiStore', () => {
     expect(lastToast()).toMatchObject({
       kind: 'error',
       message: 'Smart crop failed: Unsupported image',
+    });
+  });
+
+  it('prompts for download when cutout model is missing, then resumes removeBackground on completion', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce({
+        ...MOCK_READY_STATUS,
+        cutoutReady: false,
+        cutoutModelInstalled: false,
+      })
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValue({ jobId: 'dl-cutout-1' });
+    vi.mocked(tauriCommands.removeImageBackground).mockResolvedValue({ jobId: 'cutout-1' });
+
+    await useAiStore.getState().requestRemoveBackground('C:\\Photos\\portrait.jpg');
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({
+      kind: 'removeBackground',
+      targetPath: 'C:\\Photos\\portrait.jpg',
+    });
+    expect(tauriCommands.removeImageBackground).not.toHaveBeenCalled();
+
+    await useAiStore.getState().confirmDownloadAndContinue();
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-cutout-1',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.removeImageBackground).toHaveBeenCalledWith('C:\\Photos\\portrait.jpg');
+    });
+  });
+
+  it('strips cutoutPath from terminal job history and shows success, cancel, and error toasts', () => {
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'cutout-ok',
+      kind: 'removeBackground',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 4,
+      total: 4,
+      targetPath: 'C:\\Photos\\portrait.jpg',
+      cutoutPath: 'C:\\Photos\\portrait_cutout.png',
+    });
+
+    expect(
+      useAiStore.getState().jobs.find((job) => job.jobId === 'cutout-ok')?.cutoutPath
+    ).toBeUndefined();
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Saved cutout as portrait_cutout.png',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'cutout-cancel',
+      kind: 'removeBackground',
+      status: 'cancelled',
+      phase: 'Cancelled',
+      completed: 1,
+      total: 4,
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'info',
+      message: 'Subject cutout cancelled.',
+    });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'cutout-fail',
+      kind: 'removeBackground',
+      status: 'failed',
+      phase: 'Failed',
+      completed: 1,
+      total: 4,
+      error: 'Corrupt image',
+    });
+    expect(lastToast()).toMatchObject({
+      kind: 'error',
+      message: 'Subject cutout failed: Corrupt image',
     });
   });
 });

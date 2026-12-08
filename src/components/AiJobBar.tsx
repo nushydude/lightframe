@@ -9,13 +9,39 @@ function formatDownloadMb(bytes: number): string {
 }
 
 function formatProgressLabel(job: AiJobSnapshot): string {
-  if (job.total <= 0 || job.kind === 'extractText' || job.kind === 'suggestSmartCrops') return '';
+  if (
+    job.total <= 0 ||
+    job.kind === 'extractText' ||
+    job.kind === 'suggestSmartCrops' ||
+    job.kind === 'removeBackground'
+  ) {
+    return '';
+  }
   if (job.kind === 'downloadModel') {
     const percent = Math.max(0, Math.min(100, Math.round((job.completed / job.total) * 100)));
     return `${percent}%`;
   }
   return `${job.completed} / ${job.total}`;
 }
+
+type DownloadPromptKind =
+  | 'findSimilar'
+  | 'semanticSearch'
+  | 'findDuplicates'
+  | 'autoTag'
+  | 'rankBestShots'
+  | 'detectFaces'
+  | 'removeBackground';
+
+const DOWNLOAD_CONFIRM_LABELS: Record<DownloadPromptKind, string> = {
+  findSimilar: 'Download & Scan',
+  semanticSearch: 'Download & Search',
+  findDuplicates: 'Download & Scan',
+  autoTag: 'Download & Tag',
+  rankBestShots: 'Download & Rank',
+  detectFaces: 'Download & Detect Faces',
+  removeBackground: 'Download & Cut Out',
+};
 
 function AiDownloadPrompt({
   expectedBytes,
@@ -24,13 +50,7 @@ function AiDownloadPrompt({
   onDismiss,
 }: {
   expectedBytes: number;
-  requestKind:
-    | 'findSimilar'
-    | 'semanticSearch'
-    | 'findDuplicates'
-    | 'autoTag'
-    | 'rankBestShots'
-    | 'detectFaces';
+  requestKind: DownloadPromptKind;
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
@@ -56,24 +76,17 @@ function AiDownloadPrompt({
       <div className="ai-download-prompt">
         <h3>Download CPU AI Models</h3>
         <p>
-          Find Similar Images, AI Search, Duplicates, AI Tags, Best Shots, and Face Detection run
-          100% locally on your CPU using CLIP ViT-B/32 (INT8), YuNet, and ONNX Runtime (
-          {formatDownloadMb(expectedBytes)}, SHA-256 verified). Nothing is sent to the cloud.
+          Find Similar Images, AI Search, Duplicates, AI Tags, Best Shots, Face Detection, and
+          Subject Cutout run 100% locally on your CPU using CLIP ViT-B/32 (INT8), YuNet, U²-Net-p,
+          and ONNX Runtime ({formatDownloadMb(expectedBytes)}, SHA-256 verified). Nothing is sent to
+          the cloud.
         </p>
         <div className="ai-download-prompt-actions">
           <button type="button" className="setting-button-secondary" onClick={onDismiss}>
             Cancel
           </button>
           <button type="button" className="ai-primary-button" onClick={onConfirm}>
-            {requestKind === 'semanticSearch'
-              ? 'Download & Search'
-              : requestKind === 'autoTag'
-                ? 'Download & Tag'
-                : requestKind === 'rankBestShots'
-                  ? 'Download & Rank'
-                  : requestKind === 'detectFaces'
-                    ? 'Download & Detect Faces'
-                    : 'Download & Scan'}
+            {DOWNLOAD_CONFIRM_LABELS[requestKind]}
           </button>
         </div>
       </div>

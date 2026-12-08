@@ -782,7 +782,8 @@ export type AiJobKind =
   | 'autoTag'
   | 'rankBestShots'
   | 'detectFaces'
-  | 'suggestSmartCrops';
+  | 'suggestSmartCrops'
+  | 'removeBackground';
 export type AiJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export interface SimilarityMatch {
@@ -866,6 +867,7 @@ export interface AiJobSnapshot {
   bestShotScores?: BestShotScore[] | null;
   faceAnalyses?: ImageFaceAnalysis[] | null;
   smartCropSuggestions?: SmartCropSuggestion[] | null;
+  cutoutPath?: string | null;
 }
 
 export interface AiJobStartResponse {
@@ -876,10 +878,12 @@ export interface AiStatus {
   ready: boolean;
   semanticSearchReady: boolean;
   faceDetectionReady: boolean;
+  cutoutReady: boolean;
   modelInstalled: boolean;
   textModelInstalled: boolean;
   tokenizerInstalled: boolean;
   faceModelInstalled: boolean;
+  cutoutModelInstalled: boolean;
   runtimeInstalled: boolean;
   modelId: string;
   modelName: string;
@@ -1029,6 +1033,14 @@ export async function detectFaces(
 export async function suggestSmartCrops(imagePath: string): Promise<AiJobStartResponse> {
   const targetRef = imageReference(imagePath);
   return invoke<AiJobStartResponse>('suggest_smart_crops', {
+    sessionId: targetRef.sessionId,
+    targetImageId: targetRef.imageId,
+  });
+}
+
+export async function removeImageBackground(imagePath: string): Promise<AiJobStartResponse> {
+  const targetRef = imageReference(imagePath);
+  return invoke<AiJobStartResponse>('remove_image_background', {
     sessionId: targetRef.sessionId,
     targetImageId: targetRef.imageId,
   });

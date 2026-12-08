@@ -11,6 +11,7 @@ export function ImageContextMenu() {
   const closeContextMenu = useAiStore((state) => state.closeContextMenu);
   const requestFindSimilar = useAiStore((state) => state.requestFindSimilar);
   const requestExtractText = useAiStore((state) => state.requestExtractText);
+  const requestRemoveBackground = useAiStore((state) => state.requestRemoveBackground);
   const menuRef = useRef<HTMLDivElement>(null);
   const [measuredSize, setMeasuredSize] = useState({
     width: DEFAULT_MENU_WIDTH,
@@ -79,6 +80,12 @@ export function ImageContextMenu() {
     void requestExtractText(path);
   };
 
+  const handleRemoveBackground = () => {
+    const path = contextMenu.imagePath;
+    closeContextMenu();
+    void requestRemoveBackground(path);
+  };
+
   const handleCopyImage = () => {
     const path = contextMenu.imagePath;
     closeContextMenu();
@@ -114,6 +121,14 @@ export function ImageContextMenu() {
         onClick={handleCopyText}
       >
         Copy text from image
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="image-context-menu-item"
+        onClick={handleRemoveBackground}
+      >
+        Save subject cutout (PNG)
       </button>
       <div className="image-context-menu-divider" role="separator" />
       <button
