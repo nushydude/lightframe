@@ -1409,7 +1409,10 @@ fn try_decode_reduced_jpeg_bytes(
     )
     .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
 
-    decoder.set_scale(libjpeg_turbo_rs::ScalingFactor::new(1, factor));
+    let Ok(scale) = libjpeg_turbo_rs::ScalingFactor::try_new(1, factor) else {
+        return Ok(ReducedJpegDecode::Fallback);
+    };
+    decoder.set_scale(scale);
     decoder.set_output_format(pixel_format);
     image_checkpoint()?;
     let decoded = match decoder.decode_image() {
