@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,6 +58,7 @@ import { CurationFilterMenu } from './CurationFilterMenu';
 import { ToolbarIcon } from './ToolbarIcon';
 import { FolderSortMenu } from './FolderSortMenu';
 import { MenuLabel, SlideshowOptions } from './ViewerChromeMenus';
+import { clampMenuPosition } from '../services/contextMenuPosition';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
 
 const loadExifPanel = () => import('./ExifPanel').then(({ ExifPanel }) => ({ default: ExifPanel }));
@@ -339,6 +341,7 @@ export function ViewerChrome({
     open: false,
     path: null,
   });
+  const [contextMenuSize, setContextMenuSize] = useState({ width: 240, height: 340 });
   const { isProjectorOpen, refreshProjectorState } = useProjectorState();
   const chromeRootRef = useRef<HTMLDivElement | null>(null);
   const markedActionsMenuRef = useRef<HTMLDetailsElement | null>(null);
@@ -559,16 +562,35 @@ export function ViewerChrome({
     showProjectorGridPrompt,
   ]);
 
+  useLayoutEffect(() => {
+    if (!contextMenu.open || !contextMenuRef.current) {
+      return;
+    }
+
+    const rect = contextMenuRef.current.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      setContextMenuSize((current) =>
+        current.width === rect.width && current.height === rect.height
+          ? current
+          : { width: rect.width, height: rect.height }
+      );
+    }
+  }, [contextMenu.open, contextMenu.path]);
+
   useEffect(() => {
     const handleContextMenu = (event: MouseEvent) => {
-      if (!currentImagePath || viewMode !== 'viewer') {
+      if (!currentImagePath || viewMode !== 'viewer' || isCropMode) {
         return;
       }
 
       const target = event.target as HTMLElement | null;
+      const thumbnailItem = target?.closest('.thumbnail-item');
       if (
         !target ||
-        target.closest('input, textarea, select, button, summary, .settings-panel, .context-menu')
+        (!thumbnailItem &&
+          target.closest(
+            'input, textarea, select, button, summary, .settings-panel, .context-menu'
+          ))
       ) {
         return;
       }
@@ -583,12 +605,10 @@ export function ViewerChrome({
 
       event.preventDefault();
       closeOverflowMenus();
-      const menuWidth = 240;
-      const menuHeight = 260;
-      const thumbnailPath = target.closest('.thumbnail-item')?.getAttribute('data-image-path');
+      const thumbnailPath = thumbnailItem?.getAttribute('data-image-path');
       setContextMenu({
-        x: Math.min(event.clientX, window.innerWidth - menuWidth - 12),
-        y: Math.min(event.clientY, window.innerHeight - menuHeight - 12),
+        x: event.clientX,
+        y: event.clientY,
         open: true,
         path: thumbnailPath || currentImagePath,
       });
@@ -602,7 +622,7 @@ export function ViewerChrome({
       document.removeEventListener('contextmenu', handleContextMenu);
       window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [closeContextMenu, closeOverflowMenus, currentImagePath, viewMode]);
+  }, [closeContextMenu, closeOverflowMenus, currentImagePath, isCropMode, viewMode]);
 
   const togglePinnedAction = async (actionId: PinnableToolbarActionId) => {
     const nextPinnedActions = pinnedToolbarActions.includes(actionId)
@@ -1941,119 +1961,180 @@ export function ViewerChrome({
         </div>
       </div>
 
-      {contextMenu.open && (
-        <div
-          className="context-menu"
-          role="menu"
-          aria-label="Image actions"
-          ref={contextMenuRef}
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-        >
-          <div className="context-menu-section" role="presentation" aria-label="Selection actions">
-            <div className="context-menu-section-label">Selection</div>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={() => {
-                if (currentImagePath) {
-                  toggleMarkFromUi(contextMenuPath ?? currentImagePath);
-                }
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
+      {contextMenu.open &&
+        (() => {
+          const menuPosition = clampMenuPosition(
+            contextMenu.x,
+            contextMenu.y,
+            contextMenuSize.width,
+            contextMenuSize.height,
+            window.innerWidth,
+            window.innerHeight
+          );
+          return (
+            <div
+              className="context-menu"
+              role="menu"
+              aria-label="Image actions"
+              ref={contextMenuRef}
+              style={{ left: menuPosition.left, top: menuPosition.top }}
             >
-              <MenuLabel
-                label={isContextMenuPathMarked ? 'Unmark Current Image' : 'Mark Current Image'}
-                icon="pin"
-                shortcut="M"
-              />
-            </button>
-          </div>
-          <div className="context-menu-divider" role="separator" />
-          <div className="context-menu-section" role="presentation" aria-label="Copy actions">
-            <div className="context-menu-section-label">Copy</div>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={async () => {
-                await copyCurrentImage(contextMenuPath);
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel label="Copy Image" icon="copy" />
-            </button>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={async () => {
-                await copyCurrentImageFileName(contextMenuPath);
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel label="Copy Filename" icon="file" />
-            </button>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={async () => {
-                await copyCurrentImagePath(contextMenuPath);
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel label="Copy Path" icon="copy" shortcut="Ctrl+Shift+C" />
-            </button>
-          </div>
-          <div className="context-menu-divider" role="separator" />
-          <div className="context-menu-section" role="presentation" aria-label="Open actions">
-            <div className="context-menu-section-label">Open</div>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={async () => {
-                await revealCurrentImage(contextMenuPath);
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel label="Reveal" icon="reveal" shortcut="Ctrl+Shift+O" />
-            </button>
-            <button
-              className="top-bar-menu-item context-menu-item"
-              onClick={async () => {
-                await openCurrentImageInEditor(
-                  contextMenuPath,
-                  externalEditorPath,
-                  externalEditorLabel
-                );
-                closeContextMenu();
-              }}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel
-                label={externalEditorLabel ? `Edit in ${externalEditorLabel}` : 'Edit'}
-                icon="edit"
-                shortcut="Ctrl+E"
-              />
-            </button>
-          </div>
-          <div className="context-menu-divider" role="separator" />
-          <div className="context-menu-section" role="presentation" aria-label="Danger actions">
-            <div className="context-menu-section-label">Danger</div>
-            <button
-              className="top-bar-menu-item context-menu-item context-menu-item-danger"
-              onClick={() => void handleContextMenuDelete()}
-              role="menuitem"
-              type="button"
-            >
-              <MenuLabel label="Delete" icon="delete" shortcut="Delete" />
-            </button>
-          </div>
-        </div>
-      )}
+              <div
+                className="context-menu-section"
+                role="presentation"
+                aria-label="Selection actions"
+              >
+                <div className="context-menu-section-label">Selection</div>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={() => {
+                    if (currentImagePath) {
+                      toggleMarkFromUi(contextMenuPath ?? currentImagePath);
+                    }
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel
+                    label={isContextMenuPathMarked ? 'Unmark Current Image' : 'Mark Current Image'}
+                    icon="pin"
+                    shortcut="M"
+                  />
+                </button>
+              </div>
+              <div className="context-menu-divider" role="separator" />
+              <div className="context-menu-section" role="presentation" aria-label="Copy actions">
+                <div className="context-menu-section-label">Copy</div>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={async () => {
+                    await copyCurrentImage(contextMenuPath);
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Copy Image" icon="copy" />
+                </button>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={() => {
+                    const targetPath = contextMenuPath ?? currentImagePath;
+                    closeContextMenu();
+                    if (targetPath) {
+                      void useAiStore.getState().requestExtractText(targetPath);
+                    }
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Copy Text from Image" icon="caption" />
+                </button>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={async () => {
+                    await copyCurrentImageFileName(contextMenuPath);
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Copy Filename" icon="file" />
+                </button>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={async () => {
+                    await copyCurrentImagePath(contextMenuPath);
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Copy Path" icon="copy" shortcut="Ctrl+Shift+C" />
+                </button>
+              </div>
+              <div className="context-menu-divider" role="separator" />
+              <div className="context-menu-section" role="presentation" aria-label="AI actions">
+                <div className="context-menu-section-label">AI</div>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={() => {
+                    const targetPath = contextMenuPath ?? currentImagePath;
+                    closeContextMenu();
+                    if (targetPath) {
+                      void useAiStore.getState().requestFindSimilar(targetPath);
+                    }
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Find Similar Images" icon="favorites" />
+                </button>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={() => {
+                    const targetPath = contextMenuPath ?? currentImagePath;
+                    closeContextMenu();
+                    if (targetPath) {
+                      void useAiStore.getState().requestRemoveBackground(targetPath);
+                    }
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Save Subject Cutout (PNG)" icon="edit" />
+                </button>
+              </div>
+              <div className="context-menu-divider" role="separator" />
+              <div className="context-menu-section" role="presentation" aria-label="Open actions">
+                <div className="context-menu-section-label">Open</div>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={async () => {
+                    await revealCurrentImage(contextMenuPath);
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Reveal" icon="reveal" shortcut="Ctrl+Shift+O" />
+                </button>
+                <button
+                  className="top-bar-menu-item context-menu-item"
+                  onClick={async () => {
+                    await openCurrentImageInEditor(
+                      contextMenuPath,
+                      externalEditorPath,
+                      externalEditorLabel
+                    );
+                    closeContextMenu();
+                  }}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel
+                    label={externalEditorLabel ? `Edit in ${externalEditorLabel}` : 'Edit'}
+                    icon="edit"
+                    shortcut="Ctrl+E"
+                  />
+                </button>
+              </div>
+              <div className="context-menu-divider" role="separator" />
+              <div className="context-menu-section" role="presentation" aria-label="Danger actions">
+                <div className="context-menu-section-label">Danger</div>
+                <button
+                  className="top-bar-menu-item context-menu-item context-menu-item-danger"
+                  onClick={() => void handleContextMenuDelete()}
+                  role="menuitem"
+                  type="button"
+                >
+                  <MenuLabel label="Delete" icon="delete" shortcut="Delete" />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
       {showProjectorGridPrompt && (
         <div className="projector-grid-prompt-overlay" role="presentation">

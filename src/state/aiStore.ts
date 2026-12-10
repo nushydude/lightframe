@@ -30,12 +30,6 @@ import type { FaceFilterMode } from '../services/faceFilter';
 import { useViewerStore } from './viewerStore';
 import { useToastStore } from './toastStore';
 
-interface ImageContextMenuState {
-  x: number;
-  y: number;
-  imagePath: string;
-}
-
 type PendingAiRequest =
   | { kind: 'findSimilar'; targetPath: string }
   | { kind: 'semanticSearch'; query: string }
@@ -239,7 +233,6 @@ interface AiStoreState {
   bestShotMode: BestShotModeState;
   faceMode: FaceModeState;
   smartCropSuggestions: SmartCropSuggestionsState;
-  contextMenu: ImageContextMenuState | null;
 
   refreshStatus: () => Promise<AiStatus | null>;
   hydrateJobs: () => Promise<void>;
@@ -270,8 +263,6 @@ interface AiStoreState {
   exitAutoTagMode: () => void;
   exitBestShotMode: () => void;
   exitFaceMode: () => void;
-  openContextMenu: (x: number, y: number, imagePath: string) => void;
-  closeContextMenu: () => void;
 }
 
 async function startFindSimilarScan(
@@ -497,7 +488,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   bestShotMode: EMPTY_BEST_SHOT_MODE,
   faceMode: EMPTY_FACE_MODE,
   smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS,
-  contextMenu: null,
 
   refreshStatus: async () => {
     set({ statusLoading: true, statusError: null });
@@ -540,7 +530,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestFindSimilar: async (targetPath) => {
-    set({ contextMenu: null });
     await queueOrStartSearchRequest(
       { kind: 'findSimilar', targetPath },
       (status) => Boolean(status?.ready),
@@ -564,7 +553,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestFindDuplicates: async (minSimilarity) => {
-    set({ contextMenu: null });
     const threshold = clampDuplicateThreshold(minSimilarity ?? get().duplicateMode.minSimilarity);
     set((state) => ({
       duplicateMode: {
@@ -582,7 +570,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestAutoTag: async () => {
-    set({ contextMenu: null });
     await queueOrStartSearchRequest(
       { kind: 'autoTag' },
       (status) => Boolean(status?.semanticSearchReady),
@@ -592,7 +579,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestRankBestShots: async () => {
-    set({ contextMenu: null });
     await queueOrStartSearchRequest(
       { kind: 'rankBestShots' },
       (status) => Boolean(status?.semanticSearchReady),
@@ -602,7 +588,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestDetectFaces: async () => {
-    set({ contextMenu: null });
     await queueOrStartSearchRequest(
       { kind: 'detectFaces' },
       (status) => Boolean(status?.faceDetectionReady),
@@ -612,7 +597,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestExtractText: async (targetPath) => {
-    set({ contextMenu: null });
     const existing = get().activeJob;
     if (existing && existing.kind === 'downloadModel') {
       notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
@@ -630,7 +614,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestSmartCrops: async (imagePath) => {
-    set({ contextMenu: null });
     const existing = get().activeJob;
     if (existing && existing.kind === 'downloadModel') {
       notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
@@ -648,7 +631,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestRemoveBackground: async (targetPath) => {
-    set({ contextMenu: null });
     await queueOrStartSearchRequest(
       { kind: 'removeBackground', targetPath },
       (status) => Boolean(status?.cutoutReady),
@@ -794,16 +776,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   exitFaceMode: () => {
     set({ faceMode: EMPTY_FACE_MODE });
-  },
-
-  openContextMenu: (x, y, imagePath) => {
-    set({ contextMenu: { x, y, imagePath } });
-  },
-
-  closeContextMenu: () => {
-    if (get().contextMenu !== null) {
-      set({ contextMenu: null });
-    }
   },
 }));
 

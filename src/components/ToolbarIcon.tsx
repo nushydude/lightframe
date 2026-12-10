@@ -1,4 +1,4 @@
-type ToolbarIconName =
+export type ToolbarIconName =
   | 'caption'
   | 'copy'
   | 'delete'

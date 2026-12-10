@@ -11,7 +11,6 @@ import {
   type SyntheticEvent,
 } from 'react';
 import { useViewerStore, type ZoomMode } from '../state/viewerStore';
-import { useAiStore } from '../state/aiStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerAnalysisStore } from '../state/viewerAnalysisStore';
 import { buildLookPreviewFilter } from '../services/visualAnalysis';
@@ -1177,11 +1176,6 @@ export function ImageCanvas({
       onPointerUp={handleVirtualNavPointerUp}
       onDoubleClick={handleVirtualNavDoubleClick}
       onWheel={handleWheel}
-      onContextMenu={(event) => {
-        if (isCropMode || !currentImagePath) return;
-        event.preventDefault();
-        useAiStore.getState().openContextMenu(event.clientX, event.clientY, currentImagePath);
-      }}
     >
       {isTiledRendererActive && metadata && (
         <TiledImageRenderer
