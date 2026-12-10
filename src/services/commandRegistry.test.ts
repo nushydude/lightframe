@@ -425,4 +425,45 @@ describe('createViewerCommands', () => {
     await projectorCommand?.run();
     expect(toggleProjector).toHaveBeenCalledTimes(1);
   });
+
+  it('assigns a category and icon to every viewer command', () => {
+    const commands = createViewerCommands({
+      openFilePicker: vi.fn(),
+      openFolderPicker: vi.fn(),
+      goNext: vi.fn(),
+      goPrev: vi.fn(),
+      goFirst: vi.fn(),
+      goLast: vi.fn(),
+      toggleFullscreen: vi.fn().mockResolvedValue(undefined),
+      saveRotation: vi.fn().mockResolvedValue(undefined),
+      revealCurrentImage: vi.fn().mockResolvedValue(undefined),
+      openCurrentImageInEditor: vi.fn().mockResolvedValue(undefined),
+      copyCurrentImage: vi.fn().mockResolvedValue(undefined),
+      copyCurrentImagePath: vi.fn().mockResolvedValue(undefined),
+      deleteCurrentImage: vi.fn().mockResolvedValue(undefined),
+      undoLastDelete: vi.fn().mockResolvedValue(undefined),
+      toggleProjector: vi.fn().mockResolvedValue(undefined),
+      enterCropMode: vi.fn(),
+      startSlideshow: vi.fn(),
+      toggleCompareMode: vi.fn(),
+      toggleMarkedCurrent: vi.fn(),
+      toggleBurstAnalysis: vi.fn(),
+      jumpToSharpestInBurst: vi.fn(),
+      markNonSharpestInBurst: vi.fn(),
+      toggleHistogram: vi.fn(),
+      toggleFocusPeaking: vi.fn(),
+      toggleClippingOverlay: vi.fn(),
+      toggleLoupe: vi.fn(),
+      toggleLookPreview: vi.fn(),
+      smartFocusZoom: vi.fn(),
+      togglePerformanceTelemetry: vi.fn(),
+      resetPerformanceTelemetry: vi.fn(),
+    });
+
+    expect(commands.length).toBeGreaterThan(20);
+    for (const command of commands) {
+      expect(command.category, `command ${command.id} should have a category`).toBeTruthy();
+      expect(command.icon, `command ${command.id} should have an icon`).toBeTruthy();
+    }
+  });
 });

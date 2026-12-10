@@ -266,6 +266,7 @@ interface ViewerState {
   showControls: boolean;
   showSettings: boolean;
   showCommandPalette: boolean;
+  recentCommandIds: string[];
   showPerformanceTelemetry: boolean;
   errorMessage: string | null;
   viewMode: ViewMode;
@@ -341,6 +342,7 @@ interface ViewerState {
   setShowControls: (show: boolean) => void;
   setShowSettings: (show: boolean) => void;
   setShowCommandPalette: (show: boolean) => void;
+  recordRecentCommand: (commandId: string) => void;
   setShowPerformanceTelemetry: (show: boolean) => void;
   setError: (msg: string | null) => void;
   saveRotation: () => Promise<void>;
@@ -386,6 +388,7 @@ const initialState = {
   showControls: true,
   showSettings: false,
   showCommandPalette: false,
+  recentCommandIds: [] as string[],
   showPerformanceTelemetry: false,
   errorMessage: null,
   cacheBuster: 0,
@@ -1417,6 +1420,13 @@ export const useViewerStore = create<ViewerState>((set, get) => {
     setShowControls: (show) => set({ showControls: show }),
     setShowSettings: (show) => set({ showSettings: show }),
     setShowCommandPalette: (show) => set({ showCommandPalette: show }),
+    recordRecentCommand: (commandId) =>
+      set((state) => ({
+        recentCommandIds: [
+          commandId,
+          ...state.recentCommandIds.filter((id) => id !== commandId),
+        ].slice(0, 4),
+      })),
     setShowPerformanceTelemetry: (show) => set({ showPerformanceTelemetry: show }),
     setError: (msg) => set({ errorMessage: msg }),
 

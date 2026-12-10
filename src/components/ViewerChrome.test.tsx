@@ -2,6 +2,7 @@ import { render, screen, fireEvent, act, waitFor, within } from '@testing-librar
 import { Profiler } from 'react';
 import { ViewerChrome } from './ViewerChrome';
 import { useViewerStore } from '../state/viewerStore';
+import { useAiStore } from '../state/aiStore';
 import { useCurationStore } from '../state/curationStore';
 import { useEditQueueStore } from '../state/editQueueStore';
 import { useSettingsStore } from '../state/settingsStore';
@@ -1611,6 +1612,120 @@ describe('ViewerChrome', () => {
 
     expect(useViewerStore.getState().currentImagePath).toBe('C:/Images/photo.jpg');
     expect(useViewerStore.getState().markedPaths).toEqual(['C:/Images/next.jpg']);
+  });
+
+  it('opens a single unified context menu with AI actions on image canvas right-click', async () => {
+    const requestFindSimilar = vi.fn().mockResolvedValue(undefined);
+    const requestExtractText = vi.fn().mockResolvedValue(undefined);
+    const requestRemoveBackground = vi.fn().mockResolvedValue(undefined);
+    useAiStore.setState({
+      requestFindSimilar,
+      requestExtractText,
+      requestRemoveBackground,
+    });
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+    });
+
+    const { container } = render(<ViewerChrome {...defaultProps} />);
+    const imageCanvas = document.createElement('div');
+    imageCanvas.className = 'image-canvas';
+    container.appendChild(imageCanvas);
+
+    fireEvent.contextMenu(imageCanvas);
+    const menus = await screen.findAllByRole('menu', { name: 'Image actions' });
+    expect(menus).toHaveLength(1);
+    const menu = menus[0];
+    expect(menu).toHaveTextContent('AI');
+
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Copy Text from Image/i }));
+    expect(requestExtractText).toHaveBeenCalledWith('C:/Images/photo.jpg');
+
+    fireEvent.contextMenu(imageCanvas);
+    const menu2 = await screen.findByRole('menu', { name: 'Image actions' });
+    fireEvent.click(within(menu2).getByRole('menuitem', { name: /Find Similar Images/i }));
+    expect(requestFindSimilar).toHaveBeenCalledWith('C:/Images/photo.jpg');
+
+    fireEvent.contextMenu(imageCanvas);
+    const menu3 = await screen.findByRole('menu', { name: 'Image actions' });
+    fireEvent.click(within(menu3).getByRole('menuitem', { name: /Save Subject Cutout \(PNG\)/i }));
+    expect(requestRemoveBackground).toHaveBeenCalledWith('C:/Images/photo.jpg');
+  });
+
+  it('opens unified context menu when right-clicking a button thumbnail item', async () => {
+    const requestFindSimilar = vi.fn().mockResolvedValue(undefined);
+    useAiStore.setState({ requestFindSimilar });
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+        {
+          path: 'C:/Images/next.jpg',
+          file_name: 'next.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '2',
+        },
+      ],
+      currentIndex: 0,
+    });
+
+    const { container } = render(<ViewerChrome {...defaultProps} />);
+    const thumbnailStrip = document.createElement('div');
+    thumbnailStrip.className = 'thumbnail-strip';
+    const thumbnailButton = document.createElement('button');
+    thumbnailButton.type = 'button';
+    thumbnailButton.className = 'thumbnail-item';
+    thumbnailButton.setAttribute('data-image-path', 'C:/Images/next.jpg');
+    thumbnailStrip.appendChild(thumbnailButton);
+    container.appendChild(thumbnailStrip);
+
+    fireEvent.contextMenu(thumbnailButton);
+
+    const menu = await screen.findByRole('menu', { name: 'Image actions' });
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Find Similar Images/i }));
+    expect(requestFindSimilar).toHaveBeenCalledWith('C:/Images/next.jpg');
+  });
+
+  it('does not open the context menu while crop mode is active', () => {
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+      isCropMode: true,
+    });
+
+    const { container } = render(<ViewerChrome {...defaultProps} />);
+    const imageCanvas = document.createElement('div');
+    imageCanvas.className = 'image-canvas';
+    container.appendChild(imageCanvas);
+
+    fireEvent.contextMenu(imageCanvas);
+    expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
   });
 
   it('keeps marked actions tucked away until opened', () => {

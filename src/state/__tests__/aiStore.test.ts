@@ -121,7 +121,6 @@ describe('aiStore', () => {
         imagePath: null,
         suggestions: [],
       },
-      contextMenu: null,
     });
     useViewerStore.setState({ viewMode: 'viewer', sessionId: 'session-1' });
     useToastStore.setState({ toasts: [] });
