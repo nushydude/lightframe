@@ -288,7 +288,7 @@ describe('CompareView', () => {
     const slider = screen.getByLabelText('Split wipe position');
     fireEvent.change(slider, { target: { value: '25' } });
     const primaryImg = document.querySelector<HTMLImageElement>('.compare-wipe-primary');
-    expect(primaryImg?.style.clipPath).toBe('inset(0 75% 0 0)');
+    expect(primaryImg?.style.clipPath).toBe('inset(0px 75% 0px 0px)');
   });
 
   it('supports Flicker A/B toggle and Difference blend mode', async () => {

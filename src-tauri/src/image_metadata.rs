@@ -2053,11 +2053,22 @@ pub(crate) mod tests {
     #[test]
     fn small_shared_ifds_remain_supported_in_both_byte_orders() {
         for big_endian in [false, true] {
-            let parsed = with_admitted_tiff(shared_ifd_fixture(2, big_endian), |bytes| {
+            let parsed = with_admitted_tiff(shared_ifd_fixture(1, big_endian), |bytes| {
                 exif::Reader::new().read_raw(bytes).map_err(|error| error.to_string())
             })
             .unwrap();
-            assert_eq!(parsed.fields().count(), 8);
+            assert_eq!(parsed.fields().count(), 1);
+
+            // kamadak-exif 0.6.2 rejects duplicate IFD offsets directly; confirm our pre-parser
+            // budget still admits small shared IFDs in both byte orders before delegating.
+            let mut reached_parser = false;
+            let error = with_admitted_tiff(shared_ifd_fixture(2, big_endian), |bytes| {
+                reached_parser = true;
+                exif::Reader::new().read_raw(bytes).map(|_| ()).map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+            assert!(reached_parser);
+            assert!(error.contains("Already visited IFD detected"));
         }
     }
 

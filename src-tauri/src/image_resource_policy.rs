@@ -439,7 +439,7 @@ impl ImageSource {
                 FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
             },
         };
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // This addresses the admitted original by handle while the no-delete-sharing lease
         // still holds. Closing that handle removes only that object, never a concurrent name.
         unsafe {
@@ -485,7 +485,7 @@ impl ImageSource {
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         unsafe {
             // Explicit for both publication and rollback: a destination collision must fail.
-            (*info).Anonymous.ReplaceIfExists = false;
+            (*info).Anonymous.ReplaceIfExists = 0;
             (*info).FileNameLength = name_bytes_u32;
             std::ptr::copy_nonoverlapping(
                 name.as_ptr(),
