@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "lightframe"
-version = "9.5.0"
+version = "9.5.1"
 dependencies = [
  "arboard",
  "base64 0.23.1",
