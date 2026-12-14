@@ -160,7 +160,8 @@ export interface CodecHealthReport {
   runtimeStats: GeneratedAssetRuntimeStats;
 }
 
-export type GeneratedCacheCommandScope = 'all' | 'thumbnails' | 'previews' | 'tiles';
+export type GeneratedCacheCommandScope =
+  'all' | 'thumbnails' | 'previews' | 'tiles' | 'animationFrames';
 
 export interface ImageCurationUpdate {
   filePath: string;
@@ -314,9 +315,16 @@ export async function retryNativeCodecs(): Promise<number> {
   return invoke<number>('retry_native_codecs');
 }
 
+export type WebviewMemoryTarget = 'normal' | 'low';
+
 /** Trim idle in-memory native media caches when the window is backgrounded. */
 export async function trimIdleMediaCaches(): Promise<void> {
   return invoke('trim_idle_media_caches');
+}
+
+/** Hint WebView2 to release or restore working-set memory usage level. */
+export async function setWebviewMemoryUsageTarget(target: WebviewMemoryTarget): Promise<void> {
+  return invoke('set_webview_memory_usage_target', { target });
 }
 
 /** Generate a downscaled preview image and return a cached file-backed asset */
@@ -576,9 +584,13 @@ export async function getAnimationInfo(filePath: string): Promise<AnimationInfo>
   return invoke<AnimationInfo>('get_animation_info', { ...imageReference(filePath) });
 }
 
-/** Decode a single composited animation frame as a PNG data URL */
+/** Decode a single composited animation frame into the generated file cache */
 export async function getAnimationFrame(filePath: string, frameIndex: number): Promise<string> {
-  return invoke<string>('get_animation_frame', { ...imageReference(filePath), frameIndex });
+  const asset = await invoke<GeneratedImageAsset>('get_animation_frame', {
+    ...imageReference(filePath),
+    frameIndex,
+  });
+  return generatedImageAssetToUrl(asset);
 }
 
 /** Search bounded .txt sidecar captions alongside images in the active session */

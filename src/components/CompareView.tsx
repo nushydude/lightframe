@@ -81,7 +81,7 @@ function ComparePaneContent({
   imageStyle: CSSProperties;
 }) {
   if (src) {
-    return <img src={src} alt="" draggable={false} style={imageStyle} />;
+    return <img src={src} alt="" decoding="async" draggable={false} style={imageStyle} />;
   }
   return (
     <div className="compare-pane-placeholder">
@@ -212,6 +212,7 @@ function CompareWipeStage({
             src={secondary.src}
             alt=""
             className="compare-wipe-layer compare-wipe-secondary"
+            decoding="async"
             draggable={false}
             style={imageStyle}
           />
@@ -221,6 +222,7 @@ function CompareWipeStage({
             src={primary.src}
             alt=""
             className="compare-wipe-layer compare-wipe-primary"
+            decoding="async"
             draggable={false}
             style={{
               ...imageStyle,
@@ -254,41 +256,44 @@ function CompareFlickerCanvas({
   diffBlend: boolean;
   imageStyle: CSSProperties;
 }) {
-  if (diffBlend) {
-    return (
-      <div className="compare-flicker-canvas">
-        {primarySrc && (
-          <img
-            src={primarySrc}
-            alt=""
-            className="compare-wipe-layer"
-            draggable={false}
-            style={imageStyle}
-          />
-        )}
-        {secondarySrc && (
-          <img
-            src={secondarySrc}
-            alt=""
-            className="compare-wipe-layer compare-diff-layer"
-            draggable={false}
-            style={{ ...imageStyle, mixBlendMode: 'difference' }}
-          />
-        )}
-      </div>
-    );
-  }
+  const showPrimary = diffBlend || activeSide === 'primary';
+  const showSecondary = diffBlend || activeSide === 'secondary';
+  const primaryStyle: CSSProperties = {
+    ...imageStyle,
+    opacity: showPrimary ? 1 : 0,
+    pointerEvents: 'none',
+  };
+  const secondaryStyle: CSSProperties = {
+    ...imageStyle,
+    opacity: showSecondary ? 1 : 0,
+    pointerEvents: 'none',
+    ...(diffBlend ? { mixBlendMode: 'difference' } : null),
+  };
 
-  const activeSrc = activeSide === 'primary' ? primarySrc : secondarySrc;
   return (
     <div className="compare-flicker-canvas">
-      {activeSrc && (
+      {primarySrc && (
         <img
-          src={activeSrc}
+          src={primarySrc}
           alt=""
-          className="compare-wipe-layer"
+          className="compare-wipe-layer compare-flicker-primary"
+          decoding="async"
           draggable={false}
-          style={imageStyle}
+          style={primaryStyle}
+        />
+      )}
+      {secondarySrc && (
+        <img
+          src={secondarySrc}
+          alt=""
+          className={
+            diffBlend
+              ? 'compare-wipe-layer compare-diff-layer'
+              : 'compare-wipe-layer compare-flicker-secondary'
+          }
+          decoding="async"
+          draggable={false}
+          style={secondaryStyle}
         />
       )}
     </div>
@@ -391,7 +396,7 @@ function CompareQuadGrid({
         if (!img) return null;
         return (
           <ComparePane
-            key={`${slot}:${img.path}`}
+            key={slot}
             roleLabel={slot === 0 ? 'Primary' : `Candidate ${slot}`}
             isFocused={focusedSlot === slot}
             imagePath={img.path}

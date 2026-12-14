@@ -119,6 +119,7 @@ import {
 } from '../services/contactSheetLayout';
 
 const THUMBNAIL_PRELOAD_IDLE_DELAY_MS = 100;
+const SCROLL_FLING_PRELOAD_DEBOUNCE_MS = 50;
 const CAPTION_SEARCH_DEBOUNCE_MS = 250;
 
 interface MarqueeDragSession {
@@ -417,6 +418,11 @@ export function ContactSheet({
   const markedActionsMenuRef = useRef<HTMLDetailsElement>(null);
   const scrollRafRef = useRef<number | null>(null);
   const thumbnailPreloadTimeoutRef = useRef<number | null>(null);
+  const foregroundPreloadTimeoutRef = useRef<number | null>(null);
+  const lastScrollRowCommitRef = useRef<{ row: number; timestamp: number }>({
+    row: -1,
+    timestamp: Number.NEGATIVE_INFINITY,
+  });
   const pendingScrollTopRef = useRef(0);
   const visibleThumbnailPathsRef = useRef<ReadonlySet<string>>(new Set());
   const bulkCurationPendingRef = useRef(false);
@@ -903,11 +909,40 @@ export function ContactSheet({
       sizeBytes: image.size_bytes,
       modifiedAt: image.modified_at,
     });
-    preloadThumbnails(immediateResults.map(toRequest), {
-      onLoaded: handleVisibleThumbnailLoaded,
-      isActive: isThumbnailConsumerActive,
-      priority: 'foreground-thumbnail',
-    });
+    const admitImmediate = () => {
+      preloadThumbnails(immediateResults.map(toRequest), {
+        onLoaded: handleVisibleThumbnailLoaded,
+        isActive: isThumbnailConsumerActive,
+        priority: 'foreground-thumbnail',
+      });
+    };
+
+    if (foregroundPreloadTimeoutRef.current !== null) {
+      window.clearTimeout(foregroundPreloadTimeoutRef.current);
+      foregroundPreloadTimeoutRef.current = null;
+    }
+
+    const now = Date.now();
+    const lastCommit = lastScrollRowCommitRef.current;
+    const isScrollFling =
+      lastCommit.row >= 0 &&
+      lastCommit.row !== layout.firstVisibleRow &&
+      now - lastCommit.timestamp < SCROLL_FLING_PRELOAD_DEBOUNCE_MS;
+    if (lastCommit.row !== layout.firstVisibleRow) {
+      lastScrollRowCommitRef.current = {
+        row: layout.firstVisibleRow,
+        timestamp: lastCommit.row < 0 ? Number.NEGATIVE_INFINITY : now,
+      };
+    }
+
+    if (isScrollFling) {
+      foregroundPreloadTimeoutRef.current = window.setTimeout(() => {
+        foregroundPreloadTimeoutRef.current = null;
+        admitImmediate();
+      }, SCROLL_FLING_PRELOAD_DEBOUNCE_MS);
+    } else {
+      admitImmediate();
+    }
 
     if (thumbnailPreloadTimeoutRef.current !== null) {
       window.clearTimeout(thumbnailPreloadTimeoutRef.current);
@@ -925,6 +960,10 @@ export function ContactSheet({
     }, THUMBNAIL_PRELOAD_IDLE_DELAY_MS);
 
     return () => {
+      if (foregroundPreloadTimeoutRef.current !== null) {
+        window.clearTimeout(foregroundPreloadTimeoutRef.current);
+        foregroundPreloadTimeoutRef.current = null;
+      }
       if (thumbnailPreloadTimeoutRef.current !== null) {
         window.clearTimeout(thumbnailPreloadTimeoutRef.current);
         thumbnailPreloadTimeoutRef.current = null;
@@ -2808,7 +2847,7 @@ export function ContactSheet({
                         </span>
                       )}
                     {url ? (
-                      <img src={url} alt="" draggable={false} />
+                      <img src={url} alt="" decoding="async" draggable={false} />
                     ) : (
                       <div className="grid-placeholder" />
                     )}

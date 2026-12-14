@@ -134,6 +134,9 @@ export const consumeDropSession = () => open('consume_drop_session');
 export async function getFolderSession(sessionId: string) {
   return invoke<FolderSessionSnapshot>('get_folder_session', { sessionId });
 }
+export async function getSessionImage(sessionId: string, imageId: string) {
+  return invoke<ImageFile>('get_session_image', { sessionId, imageId });
+}
 export async function refreshFolderSession(sessionId: string) {
   return invoke<FolderSessionSnapshot>('refresh_folder_session', { sessionId });
 }

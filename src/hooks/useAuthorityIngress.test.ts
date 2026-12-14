@@ -82,8 +82,14 @@ describe('native drop and projector authority', () => {
     expect(viewerSnapshot()).toMatchObject({ sessionId: 'session', currentImageId: 'a' });
     expect(() => imageReference('C:/secret.png')).toThrow();
   });
-  it('projector resolves a shared session snapshot then selects the same image ID', async () => {
+  it('projector resolves a single shared image record then selects that image ID', async () => {
     const openImage = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'get_session_image') {
+        return snapshot.images[1];
+      }
+      return snapshot;
+    });
     renderHook(() =>
       useProjectorSyncLifecycle({
         appWindow: { label: 'secondary' } as Window,
@@ -97,12 +103,17 @@ describe('native drop and projector authority', () => {
         payload: { sessionId: 'session', imageId: 'b', source: 'main' } as never,
       });
     });
-    expect(invoke).toHaveBeenCalledWith('get_folder_session', { sessionId: 'session' });
+    expect(invoke).toHaveBeenCalledWith('get_session_image', {
+      sessionId: 'session',
+      imageId: 'b',
+    });
+    expect(invoke).not.toHaveBeenCalledWith('get_folder_session', expect.anything());
     expect(viewerSnapshot()).toMatchObject({
       sessionId: 'session',
       currentImageId: 'b',
       currentImagePath: 'C:/Images/b.png',
     });
+    expect(useViewerStore.getState().images).toHaveLength(1);
     expect(imageReference('C:/Images/b.png')).toEqual({ sessionId: 'session', imageId: 'b' });
     expect(openImage).not.toHaveBeenCalled();
   });
@@ -279,13 +290,16 @@ describe('native drop and projector authority', () => {
     window.removeEventListener('lightframe-refresh-session', refreshEvent);
   });
 
-  it('ignores an older projector failure after the newer snapshot succeeds', async () => {
-    const previous = deferred<FolderSessionSnapshot>();
-    vi.mocked(invoke).mockImplementation(async (_command, args) =>
-      (args as { sessionId?: string } | undefined)?.sessionId === 'old-session'
-        ? previous.promise
-        : nextSnapshot()
-    );
+  it('ignores an older projector failure after the newer single-image sync succeeds', async () => {
+    const previous = deferred<FolderSessionSnapshot['images'][number]>();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'get_session_image') {
+        return (args as { sessionId?: string } | undefined)?.sessionId === 'old-session'
+          ? previous.promise
+          : { ...snapshot.images[0], image_id: 'new-image' };
+      }
+      return nextSnapshot();
+    });
     renderHook(() =>
       useProjectorSyncLifecycle({
         appWindow: { label: 'secondary' } as Window,
@@ -314,6 +328,7 @@ describe('native drop and projector authority', () => {
       currentImageId: 'new-image',
       errorMessage: null,
     });
+    expect(useViewerStore.getState().images).toHaveLength(1);
     expect(imageReference(snapshot.images[0].path)).toEqual({
       sessionId: 'new-session',
       imageId: 'new-image',

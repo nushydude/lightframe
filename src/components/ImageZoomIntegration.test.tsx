@@ -56,6 +56,10 @@ vi.mock('../services/imageAssetCache', () => ({
   requestFullAsset: requestFullAssetMock,
   preloadPreviewAsset: preloadPreviewAssetMock,
   preloadFullAsset: preloadFullAssetMock,
+  setPreviewRetentionWindow: vi.fn(),
+  releaseRetainedPreviewHandle: vi.fn(),
+  clearPreviewRetentionWindow: vi.fn(),
+  trimFullImageAssetCache: vi.fn(),
   trimImageAssetCache: trimImageAssetCacheMock,
   invalidateImageAsset: invalidateImageAssetMock,
 }));

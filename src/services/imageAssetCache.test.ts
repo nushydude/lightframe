@@ -391,14 +391,21 @@ describe('imageAssetCache', () => {
     expect(retainDecodedImageMock).toHaveBeenCalledTimes(1);
   });
 
-  it('does not create a throwaway image for preview preloads', async () => {
+  it('does not retain decoded bitmaps for cold-start background preloads and skips throwaway Image()', async () => {
     const originalImage = globalThis.Image;
     const imageConstructor = vi.fn();
     globalThis.Image = imageConstructor as unknown as typeof Image;
 
     try {
-      const { preloadPreviewAsset } = await loadCacheModule();
-      await preloadPreviewAsset('C:/images/preload-retained-only.jpg');
+      const { preloadPreviewAsset, setPreviewRetentionWindow } = await loadCacheModule();
+      await preloadPreviewAsset('C:/images/cold-start-preload.jpg');
+
+      expect(retainDecodedImageMock).not.toHaveBeenCalled();
+      expect(imageConstructor).not.toHaveBeenCalled();
+
+      const windowedPath = 'C:/images/preload-retained-only.jpg';
+      setPreviewRetentionWindow(new Set([windowedPath]));
+      await preloadPreviewAsset(windowedPath);
 
       expect(retainDecodedImageMock).toHaveBeenCalledTimes(1);
       expect(imageConstructor).not.toHaveBeenCalled();
@@ -548,5 +555,71 @@ describe('imageAssetCache', () => {
     expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleB);
     await getPreviewAsset(pathB);
     expect(getPreviewImageMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('bounds fullImageAssetCache by entry cap and estimated byte budget', async () => {
+    const { configureImageAssetCache, requestFullAsset, trimFullImageAssetCache } =
+      await loadCacheModule();
+
+    const per40MpBytes = 8000 * 5000 * 4;
+    configureImageAssetCache({
+      fullAssetCacheBudgetBytes: per40MpBytes + 16_384,
+      maxFullAssetEntries: 2,
+    });
+
+    await requestFullAsset('C:/images/full-a.jpg', { width: 8000, height: 5000 });
+    vi.setSystemTime(new Date('2026-01-01T00:00:01.000Z'));
+    await requestFullAsset('C:/images/full-b.jpg', { width: 8000, height: 5000 });
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(2);
+
+    // full-a was evicted by the byte budget when full-b arrived; requesting full-b hits cache.
+    await requestFullAsset('C:/images/full-b.jpg', { width: 8000, height: 5000 });
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(2);
+    await requestFullAsset('C:/images/full-a.jpg', { width: 8000, height: 5000 });
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(3);
+
+    trimFullImageAssetCache(new Set(), 0);
+    await requestFullAsset('C:/images/full-a.jpg', { width: 8000, height: 5000 });
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('trimIdleImageAssetCache evicts non-current full assets and all full assets on null', async () => {
+    const { requestFullAsset, trimIdleImageAssetCache } = await loadCacheModule();
+    const pathA = 'C:/images/idle-full-a.jpg';
+    const pathB = 'C:/images/idle-full-b.jpg';
+
+    await requestFullAsset(pathA);
+    await requestFullAsset(pathB);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(2);
+
+    trimIdleImageAssetCache(pathB);
+    await requestFullAsset(pathB);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(2);
+
+    await requestFullAsset(pathA);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(3);
+
+    trimIdleImageAssetCache(null);
+    await requestFullAsset(pathB);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('releases single retained preview handles and clears the retention window on unmount', async () => {
+    const { clearPreviewRetentionWindow, getPreviewAsset, releaseRetainedPreviewHandle } =
+      await loadCacheModule();
+
+    const pathA = 'C:/images/release-a.jpg';
+    const pathB = 'C:/images/release-b.jpg';
+    await getPreviewAsset(pathA);
+    await getPreviewAsset(pathB);
+    const handleA = retainDecodedImageMock.mock.results[0]?.value;
+    const handleB = retainDecodedImageMock.mock.results[1]?.value;
+
+    releaseRetainedPreviewHandle(pathA);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledTimes(1);
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleA);
+
+    clearPreviewRetentionWindow();
+    expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleB);
   });
 });

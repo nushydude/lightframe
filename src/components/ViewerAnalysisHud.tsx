@@ -128,6 +128,20 @@ function AnalysisCanvasOverlay({
   showClippingOverlay: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const scratchBufferRef = useRef<Uint8ClampedArray | null>(null);
+  const scratchImageDataRef = useRef<{
+    width: number;
+    height: number;
+    imageData: ImageData;
+  } | null>(null);
+
+  useEffect(
+    () => () => {
+      scratchBufferRef.current = null;
+      scratchImageDataRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -139,10 +153,15 @@ function AnalysisCanvasOverlay({
     if (!ctx) return;
 
     ctx.clearRect(0, 0, sample.width, sample.height);
-    const merged = new Uint8ClampedArray(sample.width * sample.height * 4);
-
+    const requiredBytes = sample.width * sample.height * 4;
+    if (!scratchBufferRef.current || scratchBufferRef.current.length !== requiredBytes) {
+      scratchBufferRef.current = new Uint8ClampedArray(requiredBytes);
+    }
+    const merged = scratchBufferRef.current;
     if (showClippingOverlay) {
       merged.set(computeClippingMask(sample.data, sample.width, sample.height));
+    } else {
+      merged.fill(0);
     }
     if (showFocusPeaking) {
       const peaking = computeFocusPeakingMask(sample.data, sample.width, sample.height);
@@ -156,7 +175,18 @@ function AnalysisCanvasOverlay({
       }
     }
 
-    const imageData = ctx.createImageData(sample.width, sample.height);
+    if (
+      !scratchImageDataRef.current ||
+      scratchImageDataRef.current.width !== sample.width ||
+      scratchImageDataRef.current.height !== sample.height
+    ) {
+      scratchImageDataRef.current = {
+        width: sample.width,
+        height: sample.height,
+        imageData: ctx.createImageData(sample.width, sample.height),
+      };
+    }
+    const { imageData } = scratchImageDataRef.current;
     imageData.data.set(merged);
     ctx.putImageData(imageData, 0, 0);
   }, [sample, showClippingOverlay, showFocusPeaking]);
@@ -338,17 +368,29 @@ function useSampledImage(
   enabled: boolean
 ): SampledRgba | null {
   const [sample, setSample] = useState<SampledRgba | null>(null);
+  const lastSampleSignatureRef = useRef<string | null>(null);
 
   useEffect(() => {
     const img = enabled ? imgRef.current : null;
     if (!img) {
+      lastSampleSignatureRef.current = null;
       setSample(null);
       return;
     }
 
-    const runSample = () => setSample(sampleImageRgbaBounded(img, 256));
+    const runSample = () => {
+      const signature = `${img.currentSrc || img.src}::${img.naturalWidth}x${img.naturalHeight}`;
+      if (signature === lastSampleSignatureRef.current) {
+        return;
+      }
+      lastSampleSignatureRef.current = signature;
+      setSample(sampleImageRgbaBounded(img, 256));
+    };
     if (img.complete && img.naturalWidth > 0) runSample();
-    else setSample(null);
+    else {
+      lastSampleSignatureRef.current = null;
+      setSample(null);
+    }
 
     img.addEventListener('load', runSample);
     return () => img.removeEventListener('load', runSample);

@@ -60,6 +60,21 @@ export function estimatePreviewAssetBytes(options: {
   );
 }
 
+export function estimateFullAssetBytes(options: {
+  url: string;
+  width?: number | null;
+  height?: number | null;
+}): number {
+  return (
+    estimateDecodedPixelWeightBytes({
+      width: options.width,
+      height: options.height,
+      fallbackWidth: 4096,
+      fallbackHeight: 3072,
+    }) + estimateObjectUrlBytes(options.url)
+  );
+}
+
 export function estimateThumbnailAssetBytes(options: {
   url: string;
   width?: number | null;

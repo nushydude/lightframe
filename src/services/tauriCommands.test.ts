@@ -3,9 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { registerSession } from './folderSession';
 import {
   acquireSlideshowDisplayInhibition,
+  getAnimationFrame,
   getImageCaption,
   getParentFolder,
   releaseSlideshowDisplayInhibition,
+  setWebviewMemoryUsageTarget,
   updateRecentFoldersJumpList,
 } from './tauriCommands';
 
@@ -93,5 +95,43 @@ describe('tauriCommands recent folder wrappers', () => {
         recentFolders: [{ path: 'C:/Images', label: 'Images', opened_at: 123 }],
       },
     ]);
+  });
+});
+
+describe('tauriCommands memory target and animation frame cache wrappers', () => {
+  it('invokes set_webview_memory_usage_target and converts cached animation frames', async () => {
+    registerSession({
+      sessionId: 'anim-session',
+      folderPath: 'C:/Images',
+      images: [
+        {
+          image_id: 'anim-img',
+          session_id: 'anim-session',
+          path: 'C:/Images/anim.gif',
+          file_name: 'anim.gif',
+          extension: 'gif',
+          size_bytes: 100,
+          modified_at: null,
+        },
+      ],
+    });
+    vi.mocked(invoke).mockResolvedValueOnce(undefined).mockResolvedValueOnce({
+      file_path: 'C:/cache/animation-frames/frame-0.png',
+      cache_key: 'k0',
+    });
+
+    await setWebviewMemoryUsageTarget('low');
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('set_webview_memory_usage_target', {
+      target: 'low',
+    });
+
+    const url = await getAnimationFrame('C:/Images/anim.gif', 0);
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('get_animation_frame', {
+      sessionId: 'anim-session',
+      imageId: 'anim-img',
+      frameIndex: 0,
+    });
+    expect(url).toContain('frame-0.png');
+    expect(url).toContain('v=k0');
   });
 });

@@ -5,6 +5,7 @@ interface BurstAnalysisState {
   enabled: boolean;
   folderPath: string | null;
   metricsByPath: Record<string, ThumbnailMetricsResult>;
+  metricsVersion: number;
   isAnalyzing: boolean;
   toggleEnabled: () => void;
   setEnabled: (enabled: boolean) => void;
@@ -18,6 +19,7 @@ export const useBurstAnalysisStore = create<BurstAnalysisState>((set) => ({
   enabled: false,
   folderPath: null,
   metricsByPath: {},
+  metricsVersion: 0,
   isAnalyzing: false,
 
   toggleEnabled: () =>
@@ -25,6 +27,7 @@ export const useBurstAnalysisStore = create<BurstAnalysisState>((set) => ({
       enabled: !state.enabled,
       isAnalyzing: false,
       metricsByPath: state.enabled ? {} : state.metricsByPath,
+      metricsVersion: state.enabled ? 0 : state.metricsVersion,
     })),
 
   setEnabled: (enabled) =>
@@ -32,6 +35,7 @@ export const useBurstAnalysisStore = create<BurstAnalysisState>((set) => ({
       enabled,
       isAnalyzing: false,
       metricsByPath: enabled ? state.metricsByPath : {},
+      metricsVersion: enabled ? state.metricsVersion : 0,
     })),
 
   setAnalyzing: (isAnalyzing) => set({ isAnalyzing }),
@@ -42,6 +46,7 @@ export const useBurstAnalysisStore = create<BurstAnalysisState>((set) => ({
       return {
         folderPath,
         metricsByPath: {},
+        metricsVersion: 0,
         isAnalyzing: false,
       };
     }),
@@ -51,12 +56,11 @@ export const useBurstAnalysisStore = create<BurstAnalysisState>((set) => ({
       if (!state.enabled || state.folderPath !== folderPath || results.length === 0) {
         return state;
       }
-      const next = { ...state.metricsByPath };
       for (const item of results) {
-        next[item.path] = item;
+        state.metricsByPath[item.path] = item;
       }
-      return { metricsByPath: next };
+      return { metricsVersion: state.metricsVersion + 1 };
     }),
 
-  clearMetrics: () => set({ metricsByPath: {}, isAnalyzing: false }),
+  clearMetrics: () => set({ metricsByPath: {}, metricsVersion: 0, isAnalyzing: false }),
 }));

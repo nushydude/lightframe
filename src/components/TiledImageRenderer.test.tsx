@@ -130,4 +130,138 @@ describe('TiledImageRenderer', () => {
       cache_key: 'stale',
     });
   });
+
+  it('bounds tile requests using performanceMode profile limits', async () => {
+    rectSpy.mockImplementation(
+      () =>
+        ({
+          width: 4000,
+          height: 3000,
+          left: 0,
+          top: 0,
+          right: 4000,
+          bottom: 3000,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect
+    );
+
+    function LowMemoryHarness() {
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={containerRef}>
+          <TiledImageRenderer
+            containerRef={containerRef}
+            filePath="C:/images/huge-lowmem.jpg"
+            metadata={metadata()}
+            previewSrc="asset://localhost/preview.jpg"
+            zoomMode="custom"
+            zoomLevel={1}
+            panX={0}
+            panY={0}
+            performanceMode="lowMemory"
+            onPreviewLoad={vi.fn()}
+            onPreviewError={vi.fn()}
+            onTileError={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(<LowMemoryHarness />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getImageTileMock.mock.calls.length).toBeLessThanOrEqual(24);
+  });
+
+  it('evicts off-viewport cached tile URLs on idle trim even when few visible tiles loaded', async () => {
+    function ZoomedHarness({ panX }: { panX: number }) {
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={containerRef}>
+          <TiledImageRenderer
+            containerRef={containerRef}
+            filePath="C:/images/huge-idle.jpg"
+            metadata={metadata()}
+            previewSrc="asset://localhost/preview.jpg"
+            zoomMode="custom"
+            zoomLevel={8}
+            panX={panX}
+            panY={0}
+            onPreviewLoad={vi.fn()}
+            onPreviewError={vi.fn()}
+            onTileError={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    getImageTileMock.mockImplementation(async (path, _w, _h, _tileSize, tileX, tileY) => ({
+      file_path: `${path}-${tileX}-${tileY}.png`,
+      cache_key: `${tileX}:${tileY}`,
+    }));
+
+    const { container, rerender } = render(<ZoomedHarness panX={0} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const firstCall = getImageTileMock.mock.calls[0];
+    expect(firstCall).toBeDefined();
+    const initialTileX = firstCall?.[4] as number;
+    const initialTileY = firstCall?.[5] as number;
+    expect(container.querySelectorAll('.tiled-image-tile').length).toBeGreaterThan(0);
+
+    // Pan far right so the initial tiles leave the viewport; hold new tiles pending in-flight
+    // (cancelling cleanly on abort so imageWorkScheduler slots free up when panning back).
+    getImageTileMock.mockImplementation(
+      (_path, _w, _h, _tileSize, _tileX, _tileY, context?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          const abort = () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (context?.signal?.aborted) {
+            abort();
+            return;
+          }
+          context?.signal?.addEventListener('abort', abort, { once: true });
+        })
+    );
+    rerender(<ZoomedHarness panX={-3000} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Dispatch idle trim while fewer than keepKeys.size tiles loaded in the new viewport.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('lightframe:idle-memory-trim'));
+    });
+
+    // Panning back to panX=0 aborts the pending viewport requests and must re-request the evicted tile.
+    getImageTileMock.mockImplementation(async (path, _w, _h, _tileSize, tileX, tileY) => ({
+      file_path: `${path}-${tileX}-${tileY}.png`,
+      cache_key: `${tileX}:${tileY}`,
+    }));
+    rerender(<ZoomedHarness panX={0} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const callsAfterReturn = getImageTileMock.mock.calls.filter(
+      (call) => call[4] === initialTileX && call[5] === initialTileY
+    ).length;
+    expect(callsAfterReturn).toBe(2);
+  });
 });

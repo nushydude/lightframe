@@ -8,10 +8,12 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { getPreviewAsset, requestFullAsset } from '../services/imageAssetCache';
+import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import { getCachedThumbnail } from '../services/thumbnailCache';
 import type { ContactSheetSearchResult } from '../services/contactSheetSearch';
 import { useViewerStore } from '../state/viewerStore';
 import type { ImageFile } from '../types/image';
+import { canRequestFullResolutionSafely } from './imagePreviewStrategy';
 import { ToolbarIcon } from './ToolbarIcon';
 
 const RAPID_PROMOTE_WINDOW_MS = 280;
@@ -98,13 +100,25 @@ function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | nu
     let cancelled = false;
     const controller = new AbortController();
 
-    void requestFullAsset(image.path, { signal: controller.signal })
-      .then((url) => {
+    void (async () => {
+      try {
+        const metadata = await getSharedImageMetadata(image.path);
+        if (cancelled || controller.signal.aborted || !canRequestFullResolutionSafely(metadata)) {
+          return;
+        }
+
+        const url = await requestFullAsset(image.path, {
+          signal: controller.signal,
+          width: metadata?.width,
+          height: metadata?.height,
+        });
         if (!cancelled) {
           setFullUrl(url);
         }
-      })
-      .catch(() => undefined);
+      } catch {
+        // Guarded fail-closed fallback stays on the bounded preview image.
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -515,6 +529,7 @@ function QuickPreviewStage({
         <img
           src={displaySrc}
           alt={fileName}
+          decoding="async"
           draggable={false}
           className={imageClassName}
           style={{ transform }}

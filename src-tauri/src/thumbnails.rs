@@ -290,6 +290,7 @@ pub enum GeneratedCacheClearScope {
     Thumbnails,
     Previews,
     Tiles,
+    AnimationFrames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2201,6 +2202,45 @@ fn temp_generated_asset_root() -> PathBuf {
     std::env::temp_dir().join("lightframe-generated-assets")
 }
 
+pub(crate) fn get_or_create_cached_png_asset(
+    file_path: &Path,
+    cache_root: &Path,
+    cache_key: &str,
+    encode_png: impl FnOnce() -> Result<(Vec<u8>, Option<(u32, u32)>), String>,
+) -> Result<GeneratedImageAsset, String> {
+    let metadata = resolve_source_metadata(file_path, None, None)?;
+    let generation = CacheGeneration::capture(cache_root)?.with_source(file_path, &metadata)?;
+    let versioned_key =
+        format!("{cache_key}|{}|{}", metadata.modified_epoch_nanos, metadata.size_bytes);
+    let cache_hash = hash_cache_key(&versioned_key);
+    let cache_available = ensure_cache_root(cache_root, cleanup_cache_best_effort);
+
+    if cache_available {
+        if let Some(asset) =
+            cached_asset_from_disk(cache_root, &cache_hash, &[GeneratedImageFormat::Png], None)
+        {
+            generation.checkpoint()?;
+            return Ok(asset);
+        }
+    }
+
+    generation.checkpoint()?;
+    let (png_bytes, dimensions) = encode_png()?;
+    cache_asset_bytes(
+        &generation,
+        cache_root,
+        cache_available,
+        &cache_hash,
+        GeneratedImageFormat::Png,
+        &png_bytes,
+        dimensions,
+    )
+    .map(|mut asset| {
+        asset.cache_key = cache_hash;
+        asset
+    })
+}
+
 fn cache_asset_bytes(
     generation: &CacheGeneration,
     cache_root: &Path,
@@ -2382,6 +2422,7 @@ fn generated_cache_scope_roots(app_cache_dir: &Path) -> Vec<(GeneratedCacheClear
         (GeneratedCacheClearScope::Thumbnails, app_cache_dir.join("thumbnails")),
         (GeneratedCacheClearScope::Previews, app_cache_dir.join("previews")),
         (GeneratedCacheClearScope::Tiles, app_cache_dir.join("tiles")),
+        (GeneratedCacheClearScope::AnimationFrames, app_cache_dir.join("animation-frames")),
     ]
 }
 
@@ -2495,6 +2536,7 @@ fn generated_cache_scope_label(scope: GeneratedCacheClearScope) -> &'static str 
         GeneratedCacheClearScope::Thumbnails => "thumbnails",
         GeneratedCacheClearScope::Previews => "previews",
         GeneratedCacheClearScope::Tiles => "tiles",
+        GeneratedCacheClearScope::AnimationFrames => "animationFrames",
     }
 }
 
@@ -4331,6 +4373,17 @@ mod tests {
         assert!(thumbnails_dir.join(cache_file_name_for_index(1, "jpg")).exists());
         assert!(!previews_dir.join(cache_file_name_for_index(2, "png")).exists());
         assert!(previews_dir.join("family-photo.jpg").exists());
+
+        let animation_dir = cache_root.join("animation-frames");
+        fs::create_dir_all(&animation_dir).unwrap();
+        fs::write(animation_dir.join(cache_file_name_for_index(3, "png")), b"anim").unwrap();
+        let summary_with_anim = generated_cache_summary(cache_root);
+        assert_eq!(summary_with_anim.total_file_count, 2);
+        let cleared_anim =
+            clear_generated_cache(cache_root, GeneratedCacheClearScope::AnimationFrames).unwrap();
+        assert_eq!(cleared_anim.total_file_count, 1);
+        assert!(thumbnails_dir.join(cache_file_name_for_index(1, "jpg")).exists());
+        assert!(!animation_dir.join(cache_file_name_for_index(3, "png")).exists());
     }
 
     #[test]

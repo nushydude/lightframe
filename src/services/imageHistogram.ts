@@ -89,6 +89,15 @@ export function computeHistogramFromRgba(
   };
 }
 
+let scratchSampleCanvas: HTMLCanvasElement | null = null;
+
+function getScratchSampleCanvas(): HTMLCanvasElement {
+  if (!scratchSampleCanvas) {
+    scratchSampleCanvas = document.createElement('canvas');
+  }
+  return scratchSampleCanvas;
+}
+
 export function sampleImageRgbaBounded(
   img: HTMLImageElement,
   maxDim = HARD_MAX_SAMPLE_DIM
@@ -102,8 +111,8 @@ export function sampleImageRgbaBounded(
   const width = Math.max(1, Math.round(naturalWidth * scale));
   const height = Math.max(1, Math.round(naturalHeight * scale));
 
+  const canvas = getScratchSampleCanvas();
   try {
-    const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -113,5 +122,8 @@ export function sampleImageRgbaBounded(
     return { data: imageData.data, width, height };
   } catch {
     return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }

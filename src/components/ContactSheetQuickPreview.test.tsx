@@ -4,9 +4,15 @@ import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
 import type { ContactSheetSearchResult } from '../services/contactSheetSearch';
 import { useViewerStore } from '../state/viewerStore';
 
-const { getCachedThumbnailMock, getPreviewAssetMock, requestFullAssetMock } = vi.hoisted(() => ({
+const {
+  getCachedThumbnailMock,
+  getPreviewAssetMock,
+  getSharedImageMetadataMock,
+  requestFullAssetMock,
+} = vi.hoisted(() => ({
   getCachedThumbnailMock: vi.fn(),
   getPreviewAssetMock: vi.fn(),
+  getSharedImageMetadataMock: vi.fn(),
   requestFullAssetMock: vi.fn(),
 }));
 
@@ -17,6 +23,10 @@ vi.mock('../services/thumbnailCache', () => ({
 vi.mock('../services/imageAssetCache', () => ({
   getPreviewAsset: getPreviewAssetMock,
   requestFullAsset: requestFullAssetMock,
+}));
+
+vi.mock('../services/imageMetadataCache', () => ({
+  getSharedImageMetadata: getSharedImageMetadataMock,
 }));
 
 function createResult(name: string, sourceIndex = 0): ContactSheetSearchResult {
@@ -38,6 +48,17 @@ describe('ContactSheetQuickPreview', () => {
     useViewerStore.getState().reset();
     getCachedThumbnailMock.mockReturnValue('blob:thumb-a');
     getPreviewAssetMock.mockResolvedValue('blob:preview-a');
+    getSharedImageMetadataMock.mockResolvedValue({
+      width: 1200,
+      height: 900,
+      file_size_bytes: 1024,
+      format: 'JPEG',
+      codec_backend: 'rust_image',
+      detail_backend: 'rust_image',
+      detail_supported: true,
+      native_decode_supported: true,
+      rust_decode_supported: true,
+    });
     requestFullAssetMock.mockResolvedValue('asset://full-a');
   });
 
@@ -77,6 +98,49 @@ describe('ContactSheetQuickPreview', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Reset zoom' }));
     expect(screen.getByRole('button', { name: 'Reset zoom' })).toHaveTextContent('100%');
+  });
+
+  it('blocks full-res decode when metadata fails full-resolution safety guards', async () => {
+    getSharedImageMetadataMock.mockResolvedValue({
+      width: 12000,
+      height: 8000,
+      file_size_bytes: 90_000_000,
+      format: 'JPEG',
+      codec_backend: 'rust_image',
+      detail_backend: 'rust_image',
+      detail_supported: true,
+      native_decode_supported: false,
+      rust_decode_supported: true,
+    });
+
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('huge.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const img = screen.getByRole('img', { name: 'huge.jpg' });
+    await waitFor(() => {
+      expect(img).toHaveAttribute('src', 'blob:preview-a');
+    });
+
+    fireEvent.doubleClick(img);
+    await waitFor(() => {
+      expect(getSharedImageMetadataMock).toHaveBeenCalledWith('C:/images/huge.jpg');
+    });
+    expect(requestFullAssetMock).not.toHaveBeenCalled();
+    expect(img).toHaveAttribute('src', 'blob:preview-a');
   });
 
   it('promotes immediately to Viewer on a rapid 2nd click within 280ms', async () => {

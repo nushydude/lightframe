@@ -1,6 +1,7 @@
 //! Bounded animated GIF and WebP inspection and on-demand composited frame decoding.
 use crate::image_resource_policy::{self, ImageSource, OperationClass, PolicyLimits};
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use crate::path_normalization::normalize_path_for_key;
+use crate::thumbnails::{self, GeneratedImageAsset};
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPDecoder;
@@ -10,6 +11,7 @@ use std::io::BufReader;
 use std::path::Path;
 
 pub(crate) const MAX_ANIMATION_FRAMES: usize = 600;
+const ANIMATION_FRAME_CACHE_VERSION: &str = "anim-frame-v1";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +72,9 @@ fn collect_frame_durations<'a, D: AnimationDecoder<'a>>(
     Ok(AnimationInfo { is_animated: true, frame_count: durations_ms.len(), durations_ms })
 }
 
-fn encode_frame_png_data_url(frame: image::Frame) -> Result<String, String> {
+type EncodedFramePng = (Vec<u8>, Option<(u32, u32)>);
+
+fn encode_frame_png_bytes(frame: image::Frame) -> Result<EncodedFramePng, String> {
     let buffer = frame.into_buffer();
     let (width, height) = buffer.dimensions();
     let mut png_bytes = Vec::new();
@@ -79,8 +83,50 @@ fn encode_frame_png_data_url(frame: image::Frame) -> Result<String, String> {
         .write_image(buffer.as_raw(), width, height, ExtendedColorType::Rgba8)
         .map_err(|error| format!("Failed to encode animation frame as PNG: {error}"))?;
     drop(buffer);
-    let encoded = BASE64_STANDARD.encode(&png_bytes);
-    Ok(format!("data:image/png;base64,{encoded}"))
+    Ok((png_bytes, Some((width, height))))
+}
+
+fn decode_animation_frame_png(
+    path: &Path,
+    ext: &str,
+    frame_index: usize,
+) -> Result<EncodedFramePng, String> {
+    let source = ImageSource::open(path, OperationClass::Preview).map_err(|error| {
+        image_resource_policy::record_rejection(OperationClass::Preview);
+        error.to_string()
+    })?;
+    let reader = BufReader::new(source.reader().map_err(|error| error.to_string())?.into_inner());
+
+    let frame = match ext {
+        "gif" => {
+            let decoder =
+                GifDecoder::new(reader).map_err(|error| format!("Invalid GIF image: {error}"))?;
+            let (width, height) = decoder.dimensions();
+            validate_animation_dimensions(width, height, OperationClass::Preview)?;
+            decoder
+                .into_frames()
+                .nth(frame_index)
+                .ok_or_else(|| format!("Animation frame index {frame_index} is out of bounds"))?
+                .map_err(|error| format!("Failed to decode GIF frame {frame_index}: {error}"))?
+        }
+        "webp" => {
+            let decoder =
+                WebPDecoder::new(reader).map_err(|error| format!("Invalid WebP image: {error}"))?;
+            if !decoder.has_animation() {
+                return Err("WebP image is not animated".into());
+            }
+            let (width, height) = decoder.dimensions();
+            validate_animation_dimensions(width, height, OperationClass::Preview)?;
+            decoder
+                .into_frames()
+                .nth(frame_index)
+                .ok_or_else(|| format!("Animation frame index {frame_index} is out of bounds"))?
+                .map_err(|error| format!("Failed to decode WebP frame {frame_index}: {error}"))?
+        }
+        _ => return Err("Unsupported animation format".into()),
+    };
+
+    encode_frame_png_bytes(frame)
 }
 
 pub(crate) fn get_animation_info_for_path(path: &Path) -> Result<AnimationInfo, String> {
@@ -122,7 +168,8 @@ pub(crate) fn get_animation_info_for_path(path: &Path) -> Result<AnimationInfo, 
 pub(crate) fn get_animation_frame_for_path(
     path: &Path,
     frame_index: usize,
-) -> Result<String, String> {
+    cache_root: &Path,
+) -> Result<GeneratedImageAsset, String> {
     if frame_index >= MAX_ANIMATION_FRAMES {
         return Err(format!(
             "Animation frame index {frame_index} exceeds maximum supported frame limit ({MAX_ANIMATION_FRAMES})"
@@ -136,42 +183,17 @@ pub(crate) fn get_animation_frame_for_path(
         return Err("Frame stepping is supported for animated GIF and WebP images".into());
     }
 
-    let source = ImageSource::open(path, OperationClass::Preview).map_err(|error| {
+    // Check file-size / source policy before reading cache or decoding.
+    image_resource_policy::validate_file_size(path, OperationClass::Preview).map_err(|error| {
         image_resource_policy::record_rejection(OperationClass::Preview);
         error.to_string()
     })?;
-    let reader = BufReader::new(source.reader().map_err(|error| error.to_string())?.into_inner());
 
-    let frame = match ext.as_str() {
-        "gif" => {
-            let decoder =
-                GifDecoder::new(reader).map_err(|error| format!("Invalid GIF image: {error}"))?;
-            let (width, height) = decoder.dimensions();
-            validate_animation_dimensions(width, height, OperationClass::Preview)?;
-            decoder
-                .into_frames()
-                .nth(frame_index)
-                .ok_or_else(|| format!("Animation frame index {frame_index} is out of bounds"))?
-                .map_err(|error| format!("Failed to decode GIF frame {frame_index}: {error}"))?
-        }
-        "webp" => {
-            let decoder =
-                WebPDecoder::new(reader).map_err(|error| format!("Invalid WebP image: {error}"))?;
-            if !decoder.has_animation() {
-                return Err("WebP image is not animated".into());
-            }
-            let (width, height) = decoder.dimensions();
-            validate_animation_dimensions(width, height, OperationClass::Preview)?;
-            decoder
-                .into_frames()
-                .nth(frame_index)
-                .ok_or_else(|| format!("Animation frame index {frame_index} is out of bounds"))?
-                .map_err(|error| format!("Failed to decode WebP frame {frame_index}: {error}"))?
-        }
-        _ => return Err("Unsupported animation format".into()),
-    };
-
-    encode_frame_png_data_url(frame)
+    let cache_key =
+        format!("{ANIMATION_FRAME_CACHE_VERSION}|{}|{frame_index}", normalize_path_for_key(path));
+    thumbnails::get_or_create_cached_png_asset(path, cache_root, &cache_key, || {
+        decode_animation_frame_png(path, &ext, frame_index)
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +220,7 @@ mod tests {
     fn animated_gif_info_and_frame_extraction_work_and_reject_oob() {
         let dir = tempfile::tempdir().unwrap();
         let gif_path = dir.path().join("anim.gif");
+        let cache_dir = dir.path().join("animation-frames");
         write_two_frame_gif(&gif_path);
 
         let info = get_animation_info_for_path(&gif_path).unwrap();
@@ -205,19 +228,26 @@ mod tests {
         assert_eq!(info.frame_count, 2);
         assert_eq!(info.durations_ms.len(), 2);
 
-        let frame0 = get_animation_frame_for_path(&gif_path, 0).unwrap();
-        let frame1 = get_animation_frame_for_path(&gif_path, 1).unwrap();
-        assert!(frame0.starts_with("data:image/png;base64,"));
-        assert!(frame1.starts_with("data:image/png;base64,"));
-        assert_ne!(frame0, frame1);
+        let frame0 = get_animation_frame_for_path(&gif_path, 0, &cache_dir).unwrap();
+        let frame1 = get_animation_frame_for_path(&gif_path, 1, &cache_dir).unwrap();
+        assert!(frame0.file_path.ends_with(".png"));
+        assert!(frame1.file_path.ends_with(".png"));
+        assert_ne!(frame0.cache_key, frame1.cache_key);
+        assert_ne!(frame0.file_path, frame1.file_path);
+        assert_eq!((frame0.width, frame0.height), (Some(8), Some(6)));
 
-        let png0 =
-            BASE64_STANDARD.decode(frame0.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
-        let img0 = image::load_from_memory_with_format(&png0, image::ImageFormat::Png).unwrap();
+        let img0 = image::open(&frame0.file_path).unwrap();
         assert_eq!((img0.width(), img0.height()), (8, 6));
 
-        assert!(get_animation_frame_for_path(&gif_path, 2).unwrap_err().contains("out of bounds"));
-        assert!(get_animation_frame_for_path(&gif_path, MAX_ANIMATION_FRAMES)
+        // Second lookup hits the cached PNG file on disk cleanly.
+        let frame0_cached = get_animation_frame_for_path(&gif_path, 0, &cache_dir).unwrap();
+        assert_eq!(frame0_cached.file_path, frame0.file_path);
+        assert_eq!(frame0_cached.cache_key, frame0.cache_key);
+
+        assert!(get_animation_frame_for_path(&gif_path, 2, &cache_dir)
+            .unwrap_err()
+            .contains("out of bounds"));
+        assert!(get_animation_frame_for_path(&gif_path, MAX_ANIMATION_FRAMES, &cache_dir)
             .unwrap_err()
             .contains("maximum supported frame limit"));
     }

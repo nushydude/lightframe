@@ -14,6 +14,7 @@ import {
   useViewerSynchronization,
 } from './useAppWindowEffects';
 import type { ImageCuration } from '../types/curation';
+import type { ViewMode } from '../state/viewerStore';
 
 type AppLifecycleOptions = Parameters<typeof useAppStartupLifecycle>[0] &
   Parameters<typeof useWindowPersistence>[0] & {
@@ -21,6 +22,7 @@ type AppLifecycleOptions = Parameters<typeof useAppStartupLifecycle>[0] &
     isMainWindow: boolean;
     isProjectorWindow: boolean;
     isSecondary: boolean;
+    viewMode: ViewMode;
     isLoaded: boolean;
     settingsLoadedRef: MutableRefObject<boolean>;
     theme: Parameters<typeof useThemePreference>[0];
@@ -51,6 +53,8 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     appWindow,
     isMainWindow,
     isProjectorWindow,
+    isSecondary,
+    viewMode,
     isLoaded,
     settingsLoadedRef,
     theme,
@@ -86,7 +90,7 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     updateSettings: options.updateSettings,
   });
   usePerformanceCacheConfiguration(performanceMode);
-  useIdleMemoryTrim({ isMainWindow, currentImagePath });
+  useIdleMemoryTrim({ isMainWindow, isSecondary, currentImagePath, viewMode });
   useEffect(() => {
     setDefaultZoomMode(isProjectorWindow ? 'fit' : defaultFitMode);
   }, [defaultFitMode, isProjectorWindow, setDefaultZoomMode]);

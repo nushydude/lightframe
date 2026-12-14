@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type RefObject, type SyntheticEvent } from 'react';
 import { generatedImageAssetToUrl, getImageTile } from '../services/tauriCommands';
 import { IMAGE_WORK_PRIORITY, imageWorkScheduler } from '../services/imageWorkScheduler';
+import { getPerformanceModeProfile } from '../services/performanceMode';
 import { measurePerformanceSpan } from '../services/performanceTelemetry';
+import type { PerformanceMode } from '../types/settings';
 import type { ZoomMode } from '../state/viewerStore';
 import type { ImageMetadata } from '../types/image';
 import {
@@ -20,6 +22,7 @@ type TiledImageRendererProps = {
   zoomLevel: number;
   panX: number;
   panY: number;
+  performanceMode?: PerformanceMode;
   onPreviewLoad: (event: SyntheticEvent<HTMLImageElement>) => void;
   onPreviewError: (event: SyntheticEvent<HTMLImageElement>) => void;
   onTileError: (error: unknown) => void;
@@ -84,6 +87,29 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
 }
 
+function pruneTileUrlCache(
+  current: Record<string, string>,
+  keepKeys: Set<string>,
+  maxEntries: number
+): Record<string, string> {
+  const entries = Object.entries(current);
+  if (entries.length <= maxEntries) {
+    return current;
+  }
+
+  let excessCount = entries.length - maxEntries;
+  const next: Record<string, string> = {};
+  for (const [tileKey, url] of entries) {
+    if (excessCount > 0 && !keepKeys.has(tileKey)) {
+      excessCount -= 1;
+      continue;
+    }
+    next[tileKey] = url;
+  }
+
+  return Object.keys(next).length === entries.length ? current : next;
+}
+
 // fallow-ignore-next-line complexity -- preserve the v8.7.5 tiled rendering orchestration during rollback
 export function TiledImageRenderer({
   containerRef,
@@ -94,10 +120,14 @@ export function TiledImageRenderer({
   zoomLevel,
   panX,
   panY,
+  performanceMode = 'balanced',
   onPreviewLoad,
   onPreviewError,
   onTileError,
 }: TiledImageRendererProps) {
+  const performanceProfile = getPerformanceModeProfile(performanceMode);
+  const maxVisibleTiles = performanceProfile.maxVisibleTiles;
+  const maxRetainedTiles = performanceMode === 'lowMemory' ? maxVisibleTiles : maxVisibleTiles + 32;
   const [containerSize, setContainerSize] = useState<ElementSize>(() =>
     measureElement(containerRef.current)
   );
@@ -159,6 +189,7 @@ export function TiledImageRenderer({
       inFlightTileWorkRef.current.clear();
       activeSourceKeyRef.current = null;
       visibleTileKeysRef.current = new Set();
+      tileUrlsRef.current = {};
     },
     []
   );
@@ -184,8 +215,9 @@ export function TiledImageRenderer({
         containerWidth: containerSize.width,
         containerHeight: containerSize.height,
         tileSize: TILE_SIZE,
+        maxVisibleTiles,
       }),
-    [containerSize.height, containerSize.width, layout]
+    [containerSize.height, containerSize.width, layout, maxVisibleTiles]
   );
   const requestKey = tileRequests.map((request) => request.key).join('|');
   tileRequestsRef.current = tileRequests;
@@ -194,18 +226,31 @@ export function TiledImageRenderer({
   useEffect(() => {
     const keepKeys = new Set(tileRequests.map((request) => request.key));
     setTileUrls((current) => {
-      const next = Object.fromEntries(
-        Object.entries(current).filter(([tileKey]) => keepKeys.has(tileKey))
-      );
-      const didPrune = Object.keys(next).length !== Object.keys(current).length;
-      if (!didPrune) {
-        return current;
+      const next = pruneTileUrlCache(current, keepKeys, maxRetainedTiles);
+      if (next !== current) {
+        tileUrlsRef.current = next;
       }
-
-      tileUrlsRef.current = next;
       return next;
     });
-  }, [requestKey, tileRequests]);
+  }, [maxRetainedTiles, requestKey, tileRequests]);
+
+  useEffect(() => {
+    const handleIdleTrim = () => {
+      const keepKeys = visibleTileKeysRef.current;
+      setTileUrls((current) => {
+        const next = pruneTileUrlCache(current, keepKeys, 0);
+        if (next !== current) {
+          tileUrlsRef.current = next;
+        }
+        return next;
+      });
+    };
+
+    window.addEventListener('lightframe:idle-memory-trim', handleIdleTrim);
+    return () => {
+      window.removeEventListener('lightframe:idle-memory-trim', handleIdleTrim);
+    };
+  }, []);
 
   useEffect(() => {
     const sourceWidth = metadata.width ?? 0;
@@ -293,7 +338,11 @@ export function TiledImageRenderer({
               return current;
             }
 
-            const next = { ...current, [request.key]: url };
+            const next = pruneTileUrlCache(
+              { ...current, [request.key]: url },
+              visibleTileKeysRef.current,
+              maxRetainedTiles
+            );
             tileUrlsRef.current = next;
             return next;
           });
@@ -319,7 +368,16 @@ export function TiledImageRenderer({
           onTileError(error);
         });
     }
-  }, [filePath, metadata, metadata.height, metadata.width, onTileError, requestKey, sourceKey]);
+  }, [
+    filePath,
+    maxRetainedTiles,
+    metadata,
+    metadata.height,
+    metadata.width,
+    onTileError,
+    requestKey,
+    sourceKey,
+  ]);
 
   if (!layout) {
     return null;
@@ -340,6 +398,7 @@ export function TiledImageRenderer({
           src={previewSrc}
           alt=""
           className="tiled-image-preview"
+          decoding="async"
           onLoad={onPreviewLoad}
           onError={onPreviewError}
           draggable={false}
@@ -357,6 +416,7 @@ export function TiledImageRenderer({
             src={tileUrl}
             alt=""
             className="tiled-image-tile"
+            decoding="async"
             style={{
               left: request.sourceX * layout.scale,
               top: request.sourceY * layout.scale,

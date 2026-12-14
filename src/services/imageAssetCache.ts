@@ -21,7 +21,7 @@ import {
   setPreviewAssetCacheEstimatedBytesTelemetry,
   setPreviewAssetCacheEntryCountTelemetry,
 } from './performanceTelemetry';
-import { estimatePreviewAssetBytes } from './cacheMemory';
+import { estimateFullAssetBytes, estimatePreviewAssetBytes } from './cacheMemory';
 import { getPerformanceModeProfile } from './performanceMode';
 import {
   releaseRetainedDecodedImage,
@@ -32,6 +32,7 @@ import {
 type ImageAssetEntry = {
   url: string;
   version: number;
+  estimatedBytes: number;
   lastUsedAt: number;
 };
 
@@ -49,6 +50,8 @@ type CacheStoreGuard = () => boolean;
 type CacheReadOptions = {
   canStore?: CacheStoreGuard;
   signal?: AbortSignal;
+  width?: number | null;
+  height?: number | null;
 };
 
 type ScheduledCacheReadOptions = CacheReadOptions & {
@@ -68,8 +71,12 @@ const latestMutationVersions = new Map<string, number>();
 const activeMutationVersionRefs = new Map<string, number>();
 const MAX_MUTATION_VERSION_ENTRIES = 2048;
 const DEFAULT_PREVIEW_MAX_DIMENSION = 2048;
-const MAX_RETAINED_PREVIEW_IMAGES = 3;
-let previewCacheBudgetBytes = getPerformanceModeProfile('balanced').previewCacheBudgetBytes;
+const BALANCED_PROFILE = getPerformanceModeProfile('balanced');
+let maxRetainedPreviewImages = BALANCED_PROFILE.maxRetainedPreviewImages;
+let maxFullAssetEntries = BALANCED_PROFILE.maxFullAssetEntries;
+let fullAssetCacheBudgetBytes = BALANCED_PROFILE.fullAssetCacheBudgetBytes;
+let fullImageAssetCacheEstimatedBytes = 0;
+let previewCacheBudgetBytes = BALANCED_PROFILE.previewCacheBudgetBytes;
 let previewImageAssetCacheEstimatedBytes = 0;
 let latestProtectedPreviewPaths = new Set<string>();
 let latestRetainedPreviewPaths = new Set<string>();
@@ -111,11 +118,21 @@ function updateUrlSearchParams(url: string, update: (params: URLSearchParams) =>
   }
 }
 
-function createCacheEntry(path: string, version: number): ImageAssetEntry {
+function createCacheEntry(
+  path: string,
+  version: number,
+  dimensions?: { width?: number | null; height?: number | null }
+): ImageAssetEntry {
   const baseUrl = convertFileSrc(path);
+  const url = applyVersionToUrl(baseUrl, version);
   return {
-    url: applyVersionToUrl(baseUrl, version),
+    url,
     version,
+    estimatedBytes: estimateFullAssetBytes({
+      url,
+      width: dimensions?.width,
+      height: dimensions?.height,
+    }),
     lastUsedAt: Date.now(),
   };
 }
@@ -142,13 +159,18 @@ function releaseMutationVersion(path: string, version: number): void {
 
 function pruneMutationVersionHistory(): void {
   if (latestMutationVersions.size <= MAX_MUTATION_VERSION_ENTRIES) return;
+  const activePaths = new Set<string>();
+  for (const key of activeMutationVersionRefs.keys()) {
+    const separatorIndex = key.indexOf('\u0000');
+    activePaths.add(separatorIndex >= 0 ? key.slice(0, separatorIndex) : key);
+  }
   const candidates = Array.from(latestMutationVersions.entries())
     .filter(([path]) => {
-      const hasActiveRequest = Array.from(activeMutationVersionRefs.keys()).some((key) =>
-        key.startsWith(`${path}\u0000`)
+      return (
+        !activePaths.has(path) &&
+        !fullImageAssetCache.has(path) &&
+        !previewImageAssetCache.has(path)
       );
-      const hasCachedAsset = fullImageAssetCache.has(path) || previewImageAssetCache.has(path);
-      return !hasActiveRequest && !hasCachedAsset;
     })
     .sort(([, left], [, right]) => left - right);
   for (const [path] of candidates) {
@@ -178,17 +200,73 @@ function getLeastRecentlyUsedEntries<T extends { lastUsedAt: number }>(
     });
 }
 
-function trimCacheEntries<T extends { lastUsedAt: number }>(
-  cache: Map<string, T>,
-  keepPaths: Set<string>,
-  maxEntries: number
-): void {
-  if (maxEntries < 0 || cache.size <= maxEntries) return;
-
-  for (const [path] of getLeastRecentlyUsedEntries(cache, keepPaths)) {
-    if (cache.size <= maxEntries) break;
-    cache.delete(path);
+function deleteFullAssetEntry(path: string): void {
+  const entry = fullImageAssetCache.get(path);
+  if (!entry) {
+    return;
   }
+
+  fullImageAssetCache.delete(path);
+  fullImageAssetCacheEstimatedBytes = Math.max(
+    0,
+    fullImageAssetCacheEstimatedBytes - entry.estimatedBytes
+  );
+}
+
+function setFullAssetEntry(path: string, entry: ImageAssetEntry): void {
+  deleteFullAssetEntry(path);
+  fullImageAssetCache.set(path, entry);
+  fullImageAssetCacheEstimatedBytes += entry.estimatedBytes;
+}
+
+function maybePruneFullAssetEntries(keepPaths: Set<string>): void {
+  for (const path of Array.from(fullImageAssetCache.keys())) {
+    if (!keepPaths.has(path)) {
+      deleteFullAssetEntry(path);
+    }
+  }
+}
+
+function trimFullAssetCacheEntries(keepPaths: Set<string>, maxEntries: number): void {
+  const effectiveMaxEntries = Number.isFinite(maxEntries)
+    ? Math.max(0, Math.floor(maxEntries))
+    : maxFullAssetEntries;
+
+  if (
+    fullImageAssetCache.size > effectiveMaxEntries ||
+    fullImageAssetCacheEstimatedBytes > fullAssetCacheBudgetBytes
+  ) {
+    for (const [path] of getLeastRecentlyUsedEntries(fullImageAssetCache, keepPaths)) {
+      if (
+        fullImageAssetCache.size <= effectiveMaxEntries &&
+        fullImageAssetCacheEstimatedBytes <= fullAssetCacheBudgetBytes
+      ) {
+        break;
+      }
+      deleteFullAssetEntry(path);
+    }
+  }
+
+  if (fullImageAssetCacheEstimatedBytes <= fullAssetCacheBudgetBytes) {
+    return;
+  }
+
+  const primaryKeepPath = firstSetValue(keepPaths);
+  const protectedSet = primaryKeepPath ? new Set([primaryKeepPath]) : new Set<string>();
+  for (const [path] of getLeastRecentlyUsedEntries(fullImageAssetCache, protectedSet)) {
+    if (fullImageAssetCacheEstimatedBytes <= fullAssetCacheBudgetBytes) {
+      break;
+    }
+    deleteFullAssetEntry(path);
+  }
+}
+
+function normalizePositiveCount(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+
+  return Math.max(1, Math.floor(value));
 }
 
 function normalizeBudgetBytes(value: number, fallback: number): number {
@@ -201,14 +279,6 @@ function normalizeBudgetBytes(value: number, fallback: number): number {
 
 function shouldStore(options?: CacheReadOptions): boolean {
   return options?.canStore?.() ?? true;
-}
-
-function maybePruneEntries<T>(cache: Map<string, T>, keepPaths: Set<string>): void {
-  for (const path of cache.keys()) {
-    if (!keepPaths.has(path)) {
-      cache.delete(path);
-    }
-  }
 }
 
 function releasePreviewAssetEntry(entry: PreviewAssetEntry): void {
@@ -226,7 +296,7 @@ function retainPreviewAssetEntry(entry: PreviewAssetEntry): void {
 function selectRetainedPreviewPaths(paths: Iterable<string>): Set<string> {
   const selected = new Set<string>();
   for (const path of paths) {
-    if (selected.size >= MAX_RETAINED_PREVIEW_IMAGES) {
+    if (selected.size >= maxRetainedPreviewImages) {
       break;
     }
     selected.add(path);
@@ -239,25 +309,25 @@ function shouldRetainPreview(path: string, priority: ImageWorkPriority): boolean
     return true;
   }
   if (latestRetainedPreviewPaths.size === 0) {
-    return true;
+    return false;
   }
   return latestRetainedPreviewPaths.has(path);
 }
 
-function enforceRetainedPreviewCap(preferredPaths: Set<string>): void {
+function enforceRetainedPreviewCap(preferredPaths: Set<string>, releaseAllWhenEmpty = false): void {
   const retainedEntries: Array<[string, PreviewAssetEntry]> = [];
   for (const [path, entry] of previewImageAssetCache.entries()) {
     if (!entry.retainedImage) {
       continue;
     }
-    if (preferredPaths.size > 0 && !preferredPaths.has(path)) {
+    if ((releaseAllWhenEmpty || preferredPaths.size > 0) && !preferredPaths.has(path)) {
       releasePreviewAssetEntry(entry);
       continue;
     }
     retainedEntries.push([path, entry]);
   }
 
-  if (retainedEntries.length <= MAX_RETAINED_PREVIEW_IMAGES) {
+  if (retainedEntries.length <= maxRetainedPreviewImages) {
     return;
   }
 
@@ -270,7 +340,7 @@ function enforceRetainedPreviewCap(preferredPaths: Set<string>): void {
 
   let remaining = retainedEntries.length;
   for (const [, entry] of retainedEntries) {
-    if (remaining <= MAX_RETAINED_PREVIEW_IMAGES) {
+    if (remaining <= maxRetainedPreviewImages) {
       break;
     }
     releasePreviewAssetEntry(entry);
@@ -314,14 +384,19 @@ function createAbortError(message: string): Error {
   return error;
 }
 
-function buildFullAssetEntry(path: string): ImageAssetEntry {
+function buildFullAssetEntry(path: string, options?: CacheReadOptions): ImageAssetEntry {
   const startVersion = currentVersion(path);
-  const entry = createCacheEntry(path, startVersion);
+  const entry = createCacheEntry(path, startVersion, options);
   const resolvedVersion = Math.max(startVersion, currentVersion(path));
 
   if (resolvedVersion !== entry.version) {
     entry.version = resolvedVersion;
     entry.url = applyVersionToUrl(entry.url, resolvedVersion);
+    entry.estimatedBytes = estimateFullAssetBytes({
+      url: entry.url,
+      width: options?.width,
+      height: options?.height,
+    });
   }
 
   return entry;
@@ -393,7 +468,7 @@ function storeFullAsset(path: string, entry: ImageAssetEntry, options?: CacheRea
     return current.url;
   }
 
-  fullImageAssetCache.set(path, entry);
+  setFullAssetEntry(path, entry);
   if (entry.version > 0) {
     latestMutationVersions.set(path, entry.version);
   }
@@ -402,6 +477,7 @@ function storeFullAsset(path: string, entry: ImageAssetEntry, options?: CacheRea
     pendingInvalidations.delete(path);
   }
 
+  trimFullAssetCacheEntries(new Set([path]), maxFullAssetEntries);
   syncImageAssetTelemetry();
   return entry.url;
 }
@@ -464,12 +540,27 @@ function enforcePreviewBudget(keepPaths: Set<string>): void {
   }
 }
 
-export function configureImageAssetCache(options: { previewCacheBudgetBytes?: number }): void {
+export function configureImageAssetCache(options: {
+  previewCacheBudgetBytes?: number;
+  fullAssetCacheBudgetBytes?: number;
+  maxFullAssetEntries?: number;
+  maxRetainedPreviewImages?: number;
+}): void {
   const previousBudgetBytes = previewCacheBudgetBytes;
   previewCacheBudgetBytes = normalizeBudgetBytes(
     options.previewCacheBudgetBytes ?? previewCacheBudgetBytes,
     previewCacheBudgetBytes
   );
+  fullAssetCacheBudgetBytes = normalizeBudgetBytes(
+    options.fullAssetCacheBudgetBytes ?? fullAssetCacheBudgetBytes,
+    fullAssetCacheBudgetBytes
+  );
+  maxFullAssetEntries = normalizePositiveCount(options.maxFullAssetEntries, maxFullAssetEntries);
+  maxRetainedPreviewImages = normalizePositiveCount(
+    options.maxRetainedPreviewImages,
+    maxRetainedPreviewImages
+  );
+
   const protectedPaths =
     previewCacheBudgetBytes < previousBudgetBytes
       ? new Set(latestPrimaryProtectedPreviewPath ? [latestPrimaryProtectedPreviewPath] : [])
@@ -478,6 +569,7 @@ export function configureImageAssetCache(options: { previewCacheBudgetBytes?: nu
   latestRetainedPreviewPaths = selectRetainedPreviewPaths(protectedPaths);
   enforcePreviewBudget(protectedPaths);
   enforceRetainedPreviewCap(latestRetainedPreviewPaths);
+  trimFullAssetCacheEntries(protectedPaths, maxFullAssetEntries);
   syncImageAssetTelemetry();
 }
 
@@ -509,7 +601,7 @@ async function loadFullAssetWithPriority(
         }
 
         recordFullAssetCacheMiss();
-        const entry = buildFullAssetEntry(path);
+        const entry = buildFullAssetEntry(path, options);
 
         if (signal.aborted) {
           throw createAbortError('Full asset work aborted after execution.');
@@ -657,10 +749,44 @@ export function invalidateImageAsset(path: string): void {
   latestMutationVersions.set(path, version);
 
   imageWorkScheduler.cancelQueued((job) => job.sourcePath === path);
-  fullImageAssetCache.delete(path);
+  deleteFullAssetEntry(path);
   deletePreviewAssetEntry(path);
   syncImageAssetTelemetry();
   pruneMutationVersionHistory();
+}
+
+export function setPreviewRetentionWindow(keepPaths: Set<string>): void {
+  latestProtectedPreviewPaths = new Set(keepPaths);
+  latestRetainedPreviewPaths = selectRetainedPreviewPaths(keepPaths);
+  latestPrimaryProtectedPreviewPath = firstSetValue(keepPaths);
+  enforceRetainedPreviewCap(latestRetainedPreviewPaths);
+  syncImageAssetTelemetry();
+}
+
+export function releaseRetainedPreviewHandle(path: string): void {
+  const entry = previewImageAssetCache.get(path);
+  if (!entry || !entry.retainedImage) {
+    return;
+  }
+
+  releasePreviewAssetEntry(entry);
+  syncImageAssetTelemetry();
+}
+
+export function clearPreviewRetentionWindow(): void {
+  latestProtectedPreviewPaths = new Set();
+  latestRetainedPreviewPaths = new Set();
+  latestPrimaryProtectedPreviewPath = null;
+  enforceRetainedPreviewCap(latestRetainedPreviewPaths, true);
+  syncImageAssetTelemetry();
+}
+
+export function trimFullImageAssetCache(
+  keepPaths: Set<string>,
+  maxEntries = maxFullAssetEntries
+): void {
+  trimFullAssetCacheEntries(keepPaths, maxEntries);
+  syncImageAssetTelemetry();
 }
 
 export function trimImageAssetCache(
@@ -670,7 +796,7 @@ export function trimImageAssetCache(
 ): void {
   if (options?.pruneMissing) {
     const prunePaths = options.pruneMissingPaths ?? keepPaths;
-    maybePruneEntries(fullImageAssetCache, prunePaths);
+    maybePruneFullAssetEntries(prunePaths);
     prunePreviewAssetEntries(prunePaths);
   }
 
@@ -680,7 +806,7 @@ export function trimImageAssetCache(
     latestPrimaryProtectedPreviewPath = firstSetValue(keepPaths);
   }
 
-  trimCacheEntries(fullImageAssetCache, keepPaths, maxEntries);
+  trimFullAssetCacheEntries(keepPaths, maxEntries);
   enforcePreviewBudget(latestProtectedPreviewPaths);
   enforceRetainedPreviewCap(latestRetainedPreviewPaths);
   const cancelKeepPaths = options?.cancelOutsidePaths ?? keepPaths;
@@ -696,6 +822,11 @@ export function trimImageAssetCache(
 }
 
 export function trimIdleImageAssetCache(keepCurrentPath: string | null): void {
+  for (const path of Array.from(fullImageAssetCache.keys())) {
+    if (path !== keepCurrentPath) {
+      deleteFullAssetEntry(path);
+    }
+  }
   for (const path of Array.from(previewImageAssetCache.keys())) {
     if (path !== keepCurrentPath) {
       deletePreviewAssetEntry(path);
@@ -705,4 +836,5 @@ export function trimIdleImageAssetCache(keepCurrentPath: string | null): void {
   latestRetainedPreviewPaths = new Set(keepCurrentPath ? [keepCurrentPath] : []);
   latestPrimaryProtectedPreviewPath = keepCurrentPath;
   syncImageAssetTelemetry();
+  pruneMutationVersionHistory();
 }

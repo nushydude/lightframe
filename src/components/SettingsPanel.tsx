@@ -1130,6 +1130,8 @@ function formatCacheScope(scope: string): string {
       return 'Previews';
     case 'tiles':
       return 'Tiles';
+    case 'animationFrames':
+      return 'Animation Frames';
     default:
       return scope;
   }

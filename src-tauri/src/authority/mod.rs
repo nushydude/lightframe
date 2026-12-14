@@ -575,6 +575,30 @@ impl Authority {
         validate_root(&root)?;
         validate_image(&root, &paths[0])
     }
+    /// O(1) read-only single-image lookup for synchronized projector updates, avoiding
+    /// cloning and sorting the entire folder catalog for every window sync.
+    pub fn session_image(
+        &self,
+        window: &str,
+        session_id: &str,
+        image_id: &str,
+    ) -> Result<SessionImage, String> {
+        let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, image) = {
+            let mut registry = self.lock()?;
+            let session = active(&mut registry, window, session_id, false)?;
+            let record = session.images.get(image_id).ok_or_else(|| error("IMAGE_DENIED"))?;
+            (
+                session.root.clone(),
+                SessionImage {
+                    image: record.source_metadata.clone(),
+                    image_id: image_id.to_owned(),
+                },
+            )
+        };
+        validate_root(&root)?;
+        Ok(image)
+    }
     /// Bulk read-only image path resolution for AI pipelines. Locks the session
     /// once, validates the root once, and validates each source image path without
     /// cloning/sorting a `Snapshot` or probing sidecar files.

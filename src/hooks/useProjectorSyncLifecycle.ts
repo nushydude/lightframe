@@ -2,8 +2,8 @@ import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { Window } from '@tauri-apps/api/window';
 import { useViewerStore } from '../state/viewerStore';
-import { emitStateSync, requestStateSync } from '../services/tauriCommands';
-import { getFolderSession } from '../services/folderSession';
+import { emitStateSync, getParentFolder, requestStateSync } from '../services/tauriCommands';
+import { getSessionImage, type FolderSessionSnapshot } from '../services/folderSession';
 
 type ProjectorSyncLifecycleOptions = {
   appWindow: Window;
@@ -28,13 +28,19 @@ async function selectSynchronizedImage(
     state.sessionId !== payload.sessionId ||
     !state.images.some((image) => image.image_id === payload.imageId);
   if (isSecondary && needsSnapshot) {
-    const snapshot = await getFolderSession(payload.sessionId);
+    const image = await getSessionImage(payload.sessionId, payload.imageId);
     if (!isCurrent()) return;
-    state.setSession(snapshot);
+    const singleSnapshot: FolderSessionSnapshot = {
+      sessionId: payload.sessionId,
+      folderPath: getParentFolder(image.path),
+      images: [image],
+      selectedImageId: image.image_id,
+    };
+    state.setSession(singleSnapshot);
     state = useViewerStore.getState();
   }
   const index = state.images.findIndex((image) => image.image_id === payload.imageId);
-  if (index >= 0 && state.currentIndex !== index)
+  if (index >= 0 && (state.currentIndex !== index || (isSecondary && needsSnapshot)))
     state.setCurrentIndex(index, isSecondary ? { zoomMode: 'fit' } : undefined);
 }
 

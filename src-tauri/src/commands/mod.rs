@@ -600,6 +600,7 @@ pub enum GeneratedCacheCommandScope {
     Thumbnails,
     Previews,
     Tiles,
+    AnimationFrames,
 }
 
 impl From<GeneratedCacheCommandScope> for thumbnails::GeneratedCacheClearScope {
@@ -609,6 +610,7 @@ impl From<GeneratedCacheCommandScope> for thumbnails::GeneratedCacheClearScope {
             GeneratedCacheCommandScope::Thumbnails => Self::Thumbnails,
             GeneratedCacheCommandScope::Previews => Self::Previews,
             GeneratedCacheCommandScope::Tiles => Self::Tiles,
+            GeneratedCacheCommandScope::AnimationFrames => Self::AnimationFrames,
         }
     }
 }
@@ -1209,6 +1211,48 @@ pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, 
 #[tauri::command]
 pub fn trim_idle_media_caches() {
     thumbnails::trim_tile_source_cache();
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WebviewMemoryTarget {
+    Normal,
+    Low,
+}
+
+#[tauri::command]
+pub fn set_webview_memory_usage_target(
+    window: tauri::WebviewWindow,
+    target: WebviewMemoryTarget,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        let level = match target {
+            WebviewMemoryTarget::Low => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            WebviewMemoryTarget::Normal => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        window
+            .with_webview(move |webview| unsafe {
+                let Ok(core) = webview.controller().CoreWebView2() else {
+                    return;
+                };
+                if let Ok(webview19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = webview19.SetMemoryUsageTargetLevel(level);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, target);
+    }
+    Ok(())
 }
 
 fn rotation_save_strategy(extension: &str, rotation_degrees: i32) -> Option<RotationSaveStrategy> {
@@ -4810,5 +4854,33 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("does not have a recognized executable extension"));
+    }
+
+    #[test]
+    fn test_generated_cache_command_scope_animation_frames_deserializes_and_clears_scoped_bucket() {
+        let scope: GeneratedCacheCommandScope = serde_json::from_str("\"animationFrames\"")
+            .expect("animationFrames should deserialize");
+        assert_eq!(scope, GeneratedCacheCommandScope::AnimationFrames);
+        assert_eq!(
+            thumbnails::GeneratedCacheClearScope::from(scope),
+            thumbnails::GeneratedCacheClearScope::AnimationFrames
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_file = dir.path().join("thumbnails").join(format!("{}.jpg", "a".repeat(64)));
+        let preview_file = dir.path().join("previews").join(format!("{}.jpg", "b".repeat(64)));
+        let tile_file = dir.path().join("tiles").join(format!("{}.png", "c".repeat(64)));
+        let anim_file = dir.path().join("animation-frames").join(format!("{}.png", "d".repeat(64)));
+        for path in [&thumb_file, &preview_file, &tile_file, &anim_file] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"cache-entry").unwrap();
+        }
+
+        let summary = thumbnails::clear_generated_cache(dir.path(), scope.into()).unwrap();
+        assert!(!anim_file.exists());
+        assert!(thumb_file.exists());
+        assert!(preview_file.exists());
+        assert!(tile_file.exists());
+        assert_eq!(summary.total_file_count, 3);
     }
 }

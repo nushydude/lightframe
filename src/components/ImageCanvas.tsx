@@ -15,9 +15,13 @@ import { useSettingsStore } from '../state/settingsStore';
 import { useViewerAnalysisStore } from '../state/viewerAnalysisStore';
 import { buildLookPreviewFilter } from '../services/visualAnalysis';
 import {
+  clearPreviewRetentionWindow,
   getPreviewAsset,
   preloadPreviewAsset,
+  releaseRetainedPreviewHandle,
   requestFullAsset,
+  setPreviewRetentionWindow,
+  trimFullImageAssetCache,
   trimImageAssetCache,
 } from '../services/imageAssetCache';
 import { pruneThumbnailsNotIn } from '../services/thumbnailCache';
@@ -28,10 +32,7 @@ import {
   recordPreviewVisibleTelemetry,
   recordVisibleImageSourceUpdatedTelemetry,
 } from '../services/performanceTelemetry';
-import {
-  NAVIGATION_CACHE_MAX_FULL_ASSET_ENTRIES,
-  NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS,
-} from '../services/navigationCacheConfig';
+import { NAVIGATION_CACHE_PRELOAD_DEBOUNCE_MS } from '../services/navigationCacheConfig';
 import { getPerformanceModeProfile } from '../services/performanceMode';
 import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import type { ImageMetadata } from '../types/image';
@@ -238,6 +239,7 @@ export function ImageCanvas({
       activeWorkAbortControllerRef.current?.abort();
       activeWorkAbortControllerRef.current = null;
       fullLoadKeyRef.current = null;
+      clearPreviewRetentionWindow();
     };
   }, []);
 
@@ -260,7 +262,11 @@ export function ImageCanvas({
       }
       fullLoadKeyRef.current = loadKey;
 
-      void requestFullAsset(path, { signal })
+      void requestFullAsset(path, {
+        signal,
+        width: authorization.metadata.width,
+        height: authorization.metadata.height,
+      })
         .then((url) => {
           if (
             signal?.aborted ||
@@ -661,10 +667,12 @@ export function ImageCanvas({
       performanceProfile.adjacentPreviousImages,
       performanceProfile.adjacentNextImages
     );
-    const keepSet = new Set(keepIndices.map((index) => images[index].path));
-    if (currentImagePath) {
-      keepSet.add(currentImagePath);
+    const keepSet = new Set(currentImagePath ? [currentImagePath] : []);
+    for (const index of keepIndices) {
+      keepSet.add(images[index].path);
     }
+    setPreviewRetentionWindow(keepSet);
+    trimFullImageAssetCache(keepSet, performanceProfile.maxFullAssetEntries);
     const scheduledLoadGeneration = loadGeneration;
     const canStore = () =>
       !cancelled &&
@@ -707,7 +715,7 @@ export function ImageCanvas({
           return;
         }
 
-        trimImageAssetCache(keepSet, NAVIGATION_CACHE_MAX_FULL_ASSET_ENTRIES, {
+        trimImageAssetCache(keepSet, performanceProfile.maxFullAssetEntries, {
           pruneMissing: true,
           pruneMissingPaths: cacheRetentionPaths,
           cancelOutsidePaths: cacheRetentionPaths,
@@ -749,6 +757,15 @@ export function ImageCanvas({
       ? fullSrc
       : previewSrc || fullFallbackSrc;
   const isImageLoading = isLoading && !previewSrc && !isFullResolutionReady;
+
+  useEffect(() => {
+    if (!currentImagePath) {
+      return;
+    }
+    if (isFullResolutionReady || isTiledRendererActive) {
+      releaseRetainedPreviewHandle(currentImagePath);
+    }
+  }, [currentImagePath, isFullResolutionReady, isTiledRendererActive]);
 
   useEffect(() => {
     if (!currentImagePath || !imageSrc) {
@@ -1188,6 +1205,7 @@ export function ImageCanvas({
           zoomLevel={zoomLevel}
           panX={panX}
           panY={panY}
+          performanceMode={performanceMode}
           onPreviewLoad={handleTiledPreviewLoad}
           onPreviewError={handleTiledPreviewError}
           onTileError={handleTileLoadError}
@@ -1206,6 +1224,7 @@ export function ImageCanvas({
           }
           alt=""
           className={`${zoomMode} ${isImageLoading ? 'loading' : ''}`}
+          decoding="async"
           style={imageStyle}
           onLoad={(event) => {
             handleImageLoad(event);
@@ -1237,6 +1256,7 @@ export function ImageCanvas({
           src={fullSrc}
           alt=""
           className="image-full-loader"
+          decoding="async"
           onLoad={() => handleFullResolutionLoad(fullAsset?.path ?? null)}
           onError={handleFullResolutionError}
           aria-hidden="true"
