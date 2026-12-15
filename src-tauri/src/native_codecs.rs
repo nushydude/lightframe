@@ -928,7 +928,7 @@ mod platform {
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or_else(|| "Windows native RGB buffer size overflowed".to_string())?;
         let mut rgb = Vec::with_capacity(capacity);
-        for pixel in bgra.chunks_exact(4) {
+        for pixel in bgra.as_chunks::<4>().0 {
             rgb.push(pixel[2]);
             rgb.push(pixel[1]);
             rgb.push(pixel[0]);
@@ -1031,6 +1031,20 @@ mod platform {
                 validate_scaled_source_policy(10000, 10000, 2048, OperationClass::Preview),
                 Err(NativeError::Policy(_))
             ));
+        }
+
+        #[test]
+        fn bgra_to_rgb_converts_complete_pixels_and_ignores_trailing_bytes() {
+            assert!(bgra_to_rgb(&[]).unwrap().is_empty());
+            assert!(bgra_to_rgb(&[1, 2, 3]).unwrap().is_empty());
+            assert_eq!(
+                bgra_to_rgb(&[10, 20, 30, 255, 40, 50, 60, 128]).unwrap(),
+                vec![30, 20, 10, 60, 50, 40]
+            );
+            assert_eq!(
+                bgra_to_rgb(&[10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90]).unwrap(),
+                vec![30, 20, 10, 60, 50, 40]
+            );
         }
     }
 }
