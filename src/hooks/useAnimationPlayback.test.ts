@@ -180,4 +180,47 @@ describe('useAnimationPlayback', () => {
     expect(result.current.currentFrame).toBe(0);
     document.body.removeChild(dialog);
   });
+
+  it('debounces rapid seekFrame updates and clears pausedFrameSrc on idle trim', async () => {
+    vi.useFakeTimers();
+    try {
+      mockGetAnimationInfo.mockResolvedValue({
+        isAnimated: true,
+        frameCount: 10,
+        durationsMs: new Array(10).fill(100),
+      });
+      mockGetAnimationFrame.mockResolvedValue('asset://localhost/cache/animation-frames/frame.png');
+
+      const { result } = renderHook(() => useAnimationPlayback('C:/photos/anim.gif'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.isAnimated).toBe(true);
+
+      act(() => {
+        result.current.seekFrame(2);
+        result.current.seekFrame(5);
+        result.current.seekFrame(8);
+      });
+      expect(mockGetAnimationFrame).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(40);
+      });
+      expect(mockGetAnimationFrame).toHaveBeenCalledTimes(1);
+      expect(mockGetAnimationFrame).toHaveBeenCalledWith('C:/photos/anim.gif', 8);
+      expect(result.current.pausedFrameSrc).toBe(
+        'asset://localhost/cache/animation-frames/frame.png'
+      );
+
+      act(() => {
+        window.dispatchEvent(new CustomEvent('lightframe:idle-memory-trim'));
+      });
+      expect(result.current.pausedFrameSrc).toBeNull();
+      expect(result.current.isPlaying).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

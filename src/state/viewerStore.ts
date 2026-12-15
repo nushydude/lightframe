@@ -39,7 +39,7 @@ import {
 } from '../services/viewNavigationHistory';
 
 export type ZoomMode = 'fit' | 'fill' | 'actual' | 'custom';
-type ViewMode = 'viewer' | 'grid' | 'compare';
+export type ViewMode = 'viewer' | 'grid' | 'compare';
 type CompareFocusedPane = 'primary' | 'secondary';
 
 const DEFAULT_CROP_RECT: NormalizedCropRect = {
@@ -54,6 +54,26 @@ function isValidImageIndex(index: number, imageCount: number): boolean {
 }
 
 type FavoritePathMap = Record<string, boolean>;
+
+function buildFavoritePathMap(
+  curationByPath: Record<string, CurationStateSnapshot>,
+  favoritePaths?: ReadonlySet<string>
+): FavoritePathMap {
+  const next: FavoritePathMap = {};
+  if (favoritePaths) {
+    for (const path of favoritePaths) {
+      next[path] = true;
+    }
+    return next;
+  }
+
+  for (const [path, curation] of Object.entries(curationByPath)) {
+    if (isFavoriteCuration(curation)) {
+      next[path] = true;
+    }
+  }
+  return next;
+}
 
 function getVisibleImages(
   images: ImageFile[],
@@ -950,11 +970,13 @@ export const useViewerStore = create<ViewerState>((set, get) => {
           filter === 'all'
             ? (state.curationFilterReturnPath ?? state.currentImagePath)
             : state.currentImagePath;
+        const nextFavoritePaths =
+          filter === 'all' ? state.favoritePaths : buildFavoritePathMap(state.curationStateByPath);
         const filterState = getFavoriteSafeImagesState(
           state,
           sourceImages,
           filter,
-          state.favoritePaths,
+          nextFavoritePaths,
           state.curationStateByPath,
           preferredCurrentPath
         );
@@ -970,20 +992,16 @@ export const useViewerStore = create<ViewerState>((set, get) => {
 
     syncFavoriteFilter: (curationByPath, favoritePaths) =>
       set((state) => {
-        const nextFavoritePaths = favoritePaths
-          ? Object.fromEntries(Array.from(favoritePaths, (path) => [path, true]))
-          : Object.fromEntries(
-              Object.entries(curationByPath)
-                .filter(([, curation]) => isFavoriteCuration(curation))
-                .map(([path]) => [path, true])
-            );
         if (state.curationFilter === 'all') {
+          if (state.curationStateByPath === curationByPath) {
+            return state;
+          }
           return {
-            favoritePaths: nextFavoritePaths,
             curationStateByPath: curationByPath,
           };
         }
 
+        const nextFavoritePaths = buildFavoritePathMap(curationByPath, favoritePaths);
         const sourceImages = state.allImages.length > 0 ? state.allImages : state.images;
         const preferredCurrentPath = state.currentImagePath;
         const filterState = getFavoriteSafeImagesState(

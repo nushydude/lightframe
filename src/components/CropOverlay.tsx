@@ -132,6 +132,13 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
     setIsPointerDragging(true);
   };
 
+  const leftPct = cropRect.x * 100;
+  const topPct = cropRect.y * 100;
+  const widthPct = cropRect.width * 100;
+  const heightPct = cropRect.height * 100;
+  const rightPct = (cropRect.x + cropRect.width) * 100;
+  const bottomPct = (cropRect.y + cropRect.height) * 100;
+
   return (
     <div
       ref={overlayRef}
@@ -144,13 +151,32 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
       }}
     >
       <div
+        className="crop-scrim"
+        aria-hidden="true"
+        style={{ left: 0, top: 0, right: 0, height: `${topPct}%` }}
+      />
+      <div
+        className="crop-scrim"
+        aria-hidden="true"
+        style={{ left: 0, top: `${bottomPct}%`, right: 0, bottom: 0 }}
+      />
+      <div
+        className="crop-scrim"
+        aria-hidden="true"
+        style={{ left: 0, top: `${topPct}%`, width: `${leftPct}%`, height: `${heightPct}%` }}
+      />
+      <div
+        className="crop-scrim"
+        aria-hidden="true"
+        style={{ left: `${rightPct}%`, top: `${topPct}%`, right: 0, height: `${heightPct}%` }}
+      />
+      <div
         className="crop-selection"
         style={{
-          left: `${cropRect.x * 100}%`,
-          top: `${cropRect.y * 100}%`,
-          width: `${cropRect.width * 100}%`,
-          height: `${cropRect.height * 100}%`,
-          boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.45)',
+          left: `${leftPct}%`,
+          top: `${topPct}%`,
+          width: `${widthPct}%`,
+          height: `${heightPct}%`,
         }}
         onPointerDown={beginMove}
       >

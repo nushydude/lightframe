@@ -1263,6 +1263,60 @@ describe('ContactSheet', () => {
     }
   });
 
+  it('debounces consecutive rapid scroll-fling commits before admitting transient rows', () => {
+    vi.useFakeTimers();
+    const images = createContactSheetImages(80);
+    useViewerStore.setState({ currentIndex: 0, images });
+    const animationFrames = mockAnimationFrames();
+
+    try {
+      const { container, unmount } = render(
+        <ContactSheet
+          onExitGridView={vi.fn(async () => true)}
+          onGoHome={() => undefined}
+          onOpenFile={() => undefined}
+          onOpenFolder={() => undefined}
+          onRefreshFolder={() => undefined}
+          onStartSlideshow={() => undefined}
+        />
+      );
+      const content = container.querySelector('.contact-sheet-content') as HTMLDivElement;
+      Object.defineProperty(content, 'clientHeight', { configurable: true, value: 400 });
+      Object.defineProperty(content, 'scrollHeight', { configurable: true, value: 12_000 });
+      preloadThumbnailsMock.mockClear();
+
+      // First scroll commit admits immediately.
+      act(() => {
+        content.scrollTop = 900;
+        fireEvent.scroll(content);
+      });
+      act(() => {
+        animationFrames.flushNextFrame();
+      });
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(1);
+
+      // Consecutive fling frame within 16ms is debounced for 50ms.
+      act(() => {
+        vi.advanceTimersByTime(16);
+        content.scrollTop = 1_800;
+        fireEvent.scroll(content);
+      });
+      act(() => {
+        animationFrames.flushNextFrame();
+      });
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(preloadThumbnailsMock).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      animationFrames.restore();
+      vi.useRealTimers();
+    }
+  });
+
   it('refreshes only for thumbnail completions in the current virtual window', () => {
     vi.useFakeTimers();
     const images = createContactSheetImages(80);

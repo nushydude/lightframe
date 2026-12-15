@@ -11,6 +11,10 @@ const {
   requestFullAssetMock,
   preloadPreviewAssetMock,
   preloadFullAssetMock,
+  setPreviewRetentionWindowMock,
+  releaseRetainedPreviewHandleMock,
+  clearPreviewRetentionWindowMock,
+  trimFullImageAssetCacheMock,
   trimImageAssetCacheMock,
   invalidateImageAssetMock,
   getImageMetadataMock,
@@ -28,6 +32,10 @@ const {
   requestFullAssetMock: vi.fn(async () => 'asset://localhost/full.jpg'),
   preloadPreviewAssetMock: vi.fn(async () => undefined),
   preloadFullAssetMock: vi.fn(async () => undefined),
+  setPreviewRetentionWindowMock: vi.fn(),
+  releaseRetainedPreviewHandleMock: vi.fn(),
+  clearPreviewRetentionWindowMock: vi.fn(),
+  trimFullImageAssetCacheMock: vi.fn(),
   trimImageAssetCacheMock: vi.fn(),
   invalidateImageAssetMock: vi.fn(),
   getImageTileMock: vi.fn(async () => ({
@@ -72,6 +80,10 @@ vi.mock('../services/imageAssetCache', () => ({
   requestFullAsset: requestFullAssetMock,
   preloadPreviewAsset: preloadPreviewAssetMock,
   preloadFullAsset: preloadFullAssetMock,
+  setPreviewRetentionWindow: setPreviewRetentionWindowMock,
+  releaseRetainedPreviewHandle: releaseRetainedPreviewHandleMock,
+  clearPreviewRetentionWindow: clearPreviewRetentionWindowMock,
+  trimFullImageAssetCache: trimFullImageAssetCacheMock,
   trimImageAssetCache: trimImageAssetCacheMock,
   invalidateImageAsset: invalidateImageAssetMock,
 }));
@@ -1609,6 +1621,22 @@ describe('ImageCanvas', () => {
     expect(getImageTileMock).toHaveBeenCalled();
     expect(requestFullAssetMock).not.toHaveBeenCalled();
     expect(useViewerStore.getState().errorMessage).toBeNull();
+    expect(releaseRetainedPreviewHandleMock).toHaveBeenCalledWith('C:/images/current.jpg');
     rectSpy.mockRestore();
+  });
+
+  it('trims full cache immediately on navigation and clears preview retention on unmount', async () => {
+    seedCurrentImage();
+    const { unmount } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(setPreviewRetentionWindowMock).toHaveBeenCalled();
+    expect(trimFullImageAssetCacheMock).toHaveBeenCalled();
+
+    unmount();
+    expect(clearPreviewRetentionWindowMock).toHaveBeenCalledTimes(1);
   });
 });

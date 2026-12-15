@@ -317,7 +317,6 @@ export function useImageNavigation() {
   const randomOrderRef = useRef<string[] | null>(null);
   const randomSortKeyRef = useRef<string | null>(null);
   const randomFolderRef = useRef<string | null>(null);
-  const folderPathIndexRef = useRef<Map<string, bigint>>(new Map());
 
   const isCurrentGeneration = useCallback(
     (generation: number) => useViewerStore.getState().loadGeneration === generation,
@@ -397,7 +396,6 @@ export function useImageNavigation() {
         emptyMessage: string;
         preferredIndex: number;
         preferredPath: string | null;
-        pathIndex?: Map<string, bigint>;
         preserveCurrentSelectionOnMissingPreferredPath?: boolean;
         preserveLiveSelection?: boolean;
       }
@@ -405,14 +403,6 @@ export function useImageNavigation() {
       const previousCurrentPath = useViewerStore.getState().currentImagePath;
       const sessionId = useViewerStore.getState().sessionId;
       if (sessionId) replaceSessionImages(sessionId, folderImages);
-      folderPathIndexRef.current =
-        options.pathIndex ??
-        new Map(
-          folderImages.map((image, index) => [
-            normalizePathKey(image.path),
-            BigInt(index) * 1_000_000n,
-          ])
-        );
       setImages(folderImages);
       const visibleImages = useViewerStore.getState().images;
 

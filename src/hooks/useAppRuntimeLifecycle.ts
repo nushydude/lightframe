@@ -9,6 +9,7 @@ import { useProjectorSyncLifecycle } from './useProjectorSyncLifecycle';
 import { useAppLifecycleEffects } from './useAppLifecycleEffects';
 import { useAppViewerActions } from './useAppViewerActions';
 import { useSettingsStore } from '../state/settingsStore';
+import type { ViewMode } from '../state/viewerStore';
 import type { ImageCuration } from '../types/curation';
 import type { AppSettings, PerformanceMode, RecentFolder } from '../types/settings';
 
@@ -16,6 +17,7 @@ export function useAppRuntimeLifecycle({
   currentImagePath,
   markedPaths,
   folderPath,
+  viewMode,
   showPerformanceTelemetry,
   isFullscreen,
   isSlideshowActive,
@@ -44,6 +46,7 @@ export function useAppRuntimeLifecycle({
   currentImagePath: string | null;
   markedPaths: string[];
   folderPath: string | null;
+  viewMode: ViewMode;
   showPerformanceTelemetry: boolean;
   isFullscreen: boolean;
   isSlideshowActive: boolean;
@@ -104,6 +107,7 @@ export function useAppRuntimeLifecycle({
     appWindow: appWindowRef.current,
     isMainWindow: isMainWindowRef.current,
     isProjectorWindow,
+    viewMode,
     isLoaded,
     settingsLoadedRef,
     theme,

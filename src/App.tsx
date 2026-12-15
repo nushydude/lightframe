@@ -157,6 +157,7 @@ function AppRuntime() {
     currentImagePath,
     markedPaths,
     folderPath,
+    viewMode,
     showPerformanceTelemetry,
     isFullscreen,
     isSlideshowActive,
@@ -249,6 +250,7 @@ function AppRuntime() {
         }}
         onClearError={() => setError(null)}
         isDragOver={isDragOver}
+        isSecondary={isSecondary}
       />
     </div>
   );

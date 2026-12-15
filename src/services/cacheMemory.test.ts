@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   estimateDecodedImageBytes,
+  estimateFullAssetBytes,
   estimateObjectUrlBytes,
   estimatePreviewAssetBytes,
   estimateThumbnailAssetBytes,
@@ -34,5 +35,20 @@ describe('cacheMemory', () => {
         fallbackSize: 160,
       })
     ).toBeGreaterThanOrEqual(160 * 160 * 4);
+  });
+
+  it('estimates full-resolution asset weights from dimensions or a high-res fallback', () => {
+    expect(
+      estimateFullAssetBytes({
+        url: 'asset://full.jpg',
+        width: 8000,
+        height: 6000,
+      })
+    ).toBeGreaterThanOrEqual(8000 * 6000 * 4);
+    expect(
+      estimateFullAssetBytes({
+        url: 'asset://unknown.jpg',
+      })
+    ).toBeGreaterThanOrEqual(4096 * 3072 * 4);
   });
 });

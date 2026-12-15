@@ -273,16 +273,20 @@ export function getVisibleTileRequests({
   containerHeight,
   tileSize = TILE_SIZE,
   preloadMargin = TILED_RENDERER_PRELOAD_MARGIN,
+  maxVisibleTiles = TILED_RENDERER_MAX_VISIBLE_TILES,
 }: {
   layout: TiledImageLayout | null;
   containerWidth: number;
   containerHeight: number;
   tileSize?: number;
   preloadMargin?: number;
+  maxVisibleTiles?: number;
 }): TileRequest[] {
   if (!layout || tileSize <= 0) {
     return [];
   }
+
+  const effectiveMaxVisibleTiles = Math.max(1, Math.floor(maxVisibleTiles));
 
   const sourceLeft = Math.max(0, -layout.left / layout.scale);
   const sourceTop = Math.max(0, -layout.top / layout.scale);
@@ -300,7 +304,7 @@ export function getVisibleTileRequests({
   const endTileX = clampTileRangeEnd((sourceRight - 1) / tileSize, maxTileX, preloadMargin);
   const endTileY = clampTileRangeEnd((sourceBottom - 1) / tileSize, maxTileY, preloadMargin);
   const tileCount = tileRangeCount({ startTileX, startTileY, endTileX, endTileY });
-  if (tileCount <= TILED_RENDERER_MAX_VISIBLE_TILES) {
+  if (tileCount <= effectiveMaxVisibleTiles) {
     return createTileRequests({
       layout,
       tileSize,
@@ -323,13 +327,13 @@ export function getVisibleTileRequests({
     endTileX: visibleEndTileX,
     endTileY: visibleEndTileY,
   });
-  if (visibleRequests.length <= TILED_RENDERER_MAX_VISIBLE_TILES) {
+  if (visibleRequests.length <= effectiveMaxVisibleTiles) {
     return visibleRequests;
   }
 
   return nearestTileRequests({
     requests: visibleRequests,
-    maxTiles: TILED_RENDERER_MAX_VISIBLE_TILES,
+    maxTiles: effectiveMaxVisibleTiles,
     sourceCenterX: (sourceLeft + sourceRight) / 2,
     sourceCenterY: (sourceTop + sourceBottom) / 2,
     tileSize,

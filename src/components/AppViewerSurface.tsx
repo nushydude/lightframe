@@ -34,7 +34,7 @@ interface AppViewerSurfaceProps {
 }
 
 export function AppViewerSurface(props: AppViewerSurfaceProps) {
-  useBurstAnalysisRunner();
+  useBurstAnalysisRunner(!props.isSecondary);
   if (!props.currentImagePath) {
     return (
       <EmptyState

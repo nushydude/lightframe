@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   trimIdleImageAssetCache: vi.fn(),
   trimIdleThumbnailCache: vi.fn(),
   trimIdleMediaCaches: vi.fn().mockResolvedValue(undefined),
+  setWebviewMemoryUsageTarget: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('../services/imageAssetCache', () => ({
@@ -20,6 +21,7 @@ vi.mock('../services/thumbnailCache', () => ({
 
 vi.mock('../services/tauriCommands', () => ({
   trimIdleMediaCaches: mocks.trimIdleMediaCaches,
+  setWebviewMemoryUsageTarget: mocks.setWebviewMemoryUsageTarget,
   updateRecentFoldersJumpList: vi.fn().mockResolvedValue([]),
 }));
 
@@ -37,7 +39,7 @@ describe('useIdleMemoryTrim', () => {
     vi.useRealTimers();
   });
 
-  it('trims immediately when document visibility becomes hidden', () => {
+  it('trims immediately when document visibility becomes hidden and restores normal target when visible', () => {
     renderHook(() =>
       useIdleMemoryTrim({ isMainWindow: true, currentImagePath: 'C:/photos/current.jpg' })
     );
@@ -52,6 +54,14 @@ describe('useIdleMemoryTrim', () => {
     expect(mocks.trimIdleImageAssetCache).toHaveBeenCalledWith('C:/photos/current.jpg');
     expect(mocks.trimIdleThumbnailCache).toHaveBeenCalledTimes(1);
     expect(mocks.trimIdleMediaCaches).toHaveBeenCalledTimes(1);
+    expect(mocks.setWebviewMemoryUsageTarget).toHaveBeenCalledWith('low');
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(mocks.setWebviewMemoryUsageTarget).toHaveBeenLastCalledWith('normal');
   });
 
   it('trims 5000ms after window blur and cancels on focus or visibility visible', () => {
@@ -75,23 +85,72 @@ describe('useIdleMemoryTrim', () => {
     expect(mocks.trimIdleImageAssetCache).toHaveBeenCalledWith('C:/photos/active.jpg');
     expect(mocks.trimIdleThumbnailCache).toHaveBeenCalledTimes(1);
     expect(mocks.trimIdleMediaCaches).toHaveBeenCalledTimes(1);
+    expect(mocks.setWebviewMemoryUsageTarget).toHaveBeenLastCalledWith('low');
   });
 
-  it('cancels pending blur trim on unmount and does nothing for non-main windows', () => {
+  it('trims after 60s of focused inactivity and resets on interaction or navigation', () => {
+    const { rerender } = renderHook(
+      ({ path }: { path: string | null }) =>
+        useIdleMemoryTrim({ isMainWindow: true, currentImagePath: path }),
+      { initialProps: { path: 'C:/photos/a.jpg' } }
+    );
+
+    vi.advanceTimersByTime(59_000);
+    expect(mocks.trimIdleImageAssetCache).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new Event('mousemove'));
+    vi.advanceTimersByTime(59_000);
+    expect(mocks.trimIdleImageAssetCache).not.toHaveBeenCalled();
+
+    rerender({ path: 'C:/photos/b.jpg' });
+    vi.advanceTimersByTime(59_000);
+    expect(mocks.trimIdleImageAssetCache).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1000);
+    expect(mocks.trimIdleImageAssetCache).toHaveBeenCalledTimes(1);
+    expect(mocks.trimIdleImageAssetCache).toHaveBeenCalledWith('C:/photos/b.jpg');
+    expect(mocks.setWebviewMemoryUsageTarget).toHaveBeenLastCalledWith('low');
+  });
+
+  it('evicts all preview/full caches in non-viewer modes and supports secondary windows', () => {
+    renderHook(() =>
+      useIdleMemoryTrim({
+        isMainWindow: false,
+        isSecondary: true,
+        currentImagePath: 'C:/photos/projector.jpg',
+        viewMode: 'grid',
+      })
+    );
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    expect(mocks.trimIdleImageAssetCache).toHaveBeenCalledWith(null);
+    expect(mocks.setWebviewMemoryUsageTarget).toHaveBeenCalledWith('low');
+  });
+
+  it('cancels pending timers on unmount and ignores unflagged windows', () => {
     const { unmount } = renderHook(() =>
       useIdleMemoryTrim({ isMainWindow: true, currentImagePath: 'C:/photos/a.jpg' })
     );
 
     window.dispatchEvent(new Event('blur'));
     unmount();
-    vi.advanceTimersByTime(5000);
+    vi.advanceTimersByTime(60_000);
     expect(mocks.trimIdleImageAssetCache).not.toHaveBeenCalled();
 
     renderHook(() =>
-      useIdleMemoryTrim({ isMainWindow: false, currentImagePath: 'C:/photos/a.jpg' })
+      useIdleMemoryTrim({
+        isMainWindow: false,
+        isSecondary: false,
+        currentImagePath: 'C:/photos/a.jpg',
+      })
     );
     window.dispatchEvent(new Event('blur'));
-    vi.advanceTimersByTime(5000);
+    vi.advanceTimersByTime(60_000);
     expect(mocks.trimIdleImageAssetCache).not.toHaveBeenCalled();
   });
 });

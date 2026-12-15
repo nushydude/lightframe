@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
+import { getPreviewAsset } from '../services/imageAssetCache';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { getFileName, getImageMetadata, saveScaledCopy } from '../services/tauriCommands';
 import { useEditQueueStore } from '../state/editQueueStore';
 import { useToastStore } from '../state/toastStore';
 import { useViewerStore } from '../state/viewerStore';
+import { PREVIEW_MAX_DIMENSION } from './imagePreviewStrategy';
 
 const MAX_DIMENSION = 65_535;
 const MAX_PIXELS = 50_000_000;
@@ -93,6 +95,26 @@ function previewFilter(smoothing: number, sharpening: number): string | undefine
   return filters.length > 0 ? filters.join(' ') : undefined;
 }
 
+function getBoundedCanvasPreviewSource(): string {
+  const image = document.querySelector('.image-canvas img') as HTMLImageElement | null;
+  if (!image) {
+    return '';
+  }
+
+  const width = image.naturalWidth;
+  const height = image.naturalHeight;
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    width > PREVIEW_MAX_DIMENSION ||
+    height > PREVIEW_MAX_DIMENSION
+  ) {
+    return '';
+  }
+
+  return image.currentSrc || image.src || '';
+}
+
 function QualityPreview({
   currentImagePath,
   smoothing,
@@ -107,17 +129,29 @@ function QualityPreview({
   const [previewSharpening, setPreviewSharpening] = useState(sharpening);
 
   useEffect(() => {
-    const image = document.querySelector('.image-canvas img') as HTMLImageElement | null;
-    const refreshSource = () => {
-      const currentImage = document.querySelector('.image-canvas img') as HTMLImageElement | null;
-      setSource(currentImage?.currentSrc || currentImage?.src || '');
-    };
-    refreshSource();
-    image?.addEventListener('load', refreshSource);
-    const timer = window.setTimeout(refreshSource, 0);
+    setSource('');
+    if (!currentImagePath) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    void getPreviewAsset(currentImagePath, PREVIEW_MAX_DIMENSION, { signal: controller.signal })
+      .then((url) => {
+        if (!cancelled) {
+          setSource(url);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSource(getBoundedCanvasPreviewSource());
+        }
+      });
+
     return () => {
-      image?.removeEventListener('load', refreshSource);
-      window.clearTimeout(timer);
+      cancelled = true;
+      controller.abort();
     };
   }, [currentImagePath]);
 
@@ -137,7 +171,13 @@ function QualityPreview({
       role="img"
       aria-label="Approximate scaled export preview sample"
     >
-      <img src={source} alt="" draggable={false} style={filter ? { filter } : undefined} />
+      <img
+        src={source}
+        alt=""
+        decoding="async"
+        draggable={false}
+        style={filter ? { filter } : undefined}
+      />
     </div>
   );
 }

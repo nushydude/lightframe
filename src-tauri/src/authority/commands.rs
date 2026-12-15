@@ -165,6 +165,21 @@ pub async fn get_folder_session(
         .map_err(|error| error.to_string())?
 }
 #[tauri::command]
+pub async fn get_session_image(
+    window: WebviewWindow,
+    state: State<'_, Authority>,
+    session_id: String,
+    image_id: String,
+) -> Result<super::SessionImage, String> {
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.session_image(&label, &session_id, &image_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+#[tauri::command]
 pub async fn refresh_folder_session(
     app: AppHandle,
     window: WebviewWindow,
@@ -872,17 +887,27 @@ pub async fn get_animation_info(
 
 #[tauri::command]
 pub async fn get_animation_frame(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Authority>,
     session_id: String,
     image_id: String,
     frame_index: usize,
-) -> Result<String, String> {
+) -> Result<GeneratedImageAsset, String> {
     let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
+    let app_cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("Failed to resolve cache dir: {error}"))?;
+    let animation_cache_dir = app_cache_dir.join("animation-frames");
     tauri::async_runtime::spawn_blocking(move || {
         op.run(|| {
             let path = source(&op)?;
-            crate::animation::get_animation_frame_for_path(Path::new(&path), frame_index)
+            crate::animation::get_animation_frame_for_path(
+                Path::new(&path),
+                frame_index,
+                &animation_cache_dir,
+            )
         })
     })
     .await

@@ -1175,4 +1175,24 @@ describe('viewerStore', () => {
     expect(useViewerStore.getState().gridPreviewPath).toBeNull();
     expect(useViewerStore.getState().currentImagePath).toBe('c:/hist/a.jpg');
   });
+
+  it('short-circuits syncFavoriteFilter in all filter mode while preserving later favorite toggle', () => {
+    useViewerStore.getState().setImages([
+      { path: '1.jpg', file_name: '1', extension: 'jpg', size_bytes: 0, modified_at: null },
+      { path: '2.jpg', file_name: '2', extension: 'jpg', size_bytes: 0, modified_at: null },
+    ]);
+    const initialFavoritePathsRef = useViewerStore.getState().favoritePaths;
+    const curationMap = { '2.jpg': { favorite: true } };
+
+    useViewerStore.getState().syncFavoriteFilter(curationMap, new Set(['2.jpg']));
+    expect(useViewerStore.getState().favoritePaths).toBe(initialFavoritePathsRef);
+
+    // Repeating with same curation reference returns store state unchanged.
+    useViewerStore.getState().syncFavoriteFilter(curationMap, new Set(['2.jpg']));
+    expect(useViewerStore.getState().curationStateByPath).toBe(curationMap);
+
+    useViewerStore.getState().setShowOnlyFavorites(true);
+    expect(useViewerStore.getState().images.map((img) => img.path)).toEqual(['2.jpg']);
+    expect(useViewerStore.getState().favoritePaths).toEqual({ '2.jpg': true });
+  });
 });

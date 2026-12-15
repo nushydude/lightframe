@@ -404,7 +404,7 @@ export function ThumbnailStrip() {
               title={image.file_name}
             >
               {url ? (
-                <img src={url} alt="" draggable={false} />
+                <img src={url} alt="" decoding="async" draggable={false} />
               ) : (
                 <div className="thumbnail-placeholder" />
               )}

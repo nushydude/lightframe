@@ -1238,3 +1238,36 @@ fn resolve_session_image_paths_validates_session_and_returns_valid_paths() {
     state.close("main", &opened.session_id).unwrap();
     assert!(state.resolve_session_image_paths("main", &opened.session_id, None).is_err());
 }
+
+#[test]
+fn session_image_resolves_single_record_for_secondary_and_fails_closed() {
+    let root = tempdir().unwrap();
+    image(root.path(), "alpha.png");
+    image(root.path(), "beta.png");
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+    let target = &opened.images[1];
+
+    // Secondary window can fetch a single synchronized image without enumerating all entries.
+    let single = state.session_image("secondary", &opened.session_id, &target.image_id).unwrap();
+    assert_eq!(single.image_id, target.image_id);
+    assert_eq!(single.image.path, target.image.path);
+
+    // Unknown window or unknown image ID fails closed.
+    assert_eq!(
+        state.session_image("other", &opened.session_id, &target.image_id).unwrap_err(),
+        "AUTHORITY_WINDOW_DENIED"
+    );
+    assert_eq!(
+        state.session_image("secondary", &opened.session_id, "missing-id").unwrap_err(),
+        "AUTHORITY_IMAGE_DENIED"
+    );
+
+    // Closed session fails closed.
+    state.close("main", &opened.session_id).unwrap();
+    assert_eq!(
+        state.session_image("secondary", &opened.session_id, &target.image_id).unwrap_err(),
+        "AUTHORITY_SESSION_EXPIRED"
+    );
+}

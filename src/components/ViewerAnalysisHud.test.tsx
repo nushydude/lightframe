@@ -109,4 +109,47 @@ describe('ViewerAnalysisHud', () => {
     expect(screen.getByLabelText('Visual analysis overlay')).toBeInTheDocument();
     expect(putImageData).toHaveBeenCalled();
   });
+
+  it('skips duplicate image sampling when rendered image signature is unchanged', () => {
+    const img = document.createElement('img');
+    img.src = 'asset://localhost/photo.jpg';
+    Object.defineProperty(img, 'complete', { value: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 32 });
+    Object.defineProperty(img, 'naturalHeight', { value: 32 });
+
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+      getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(32 * 32 * 4) })),
+      clearRect: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    useViewerAnalysisStore.setState({ showHistogram: true });
+
+    const imgRef = { current: img };
+    const containerRef = { current: document.createElement('div') };
+    const { rerender } = render(
+      <ViewerAnalysisHud
+        imgRef={imgRef}
+        containerRef={containerRef}
+        imageBounds={{ left: 0, top: 0, width: 32, height: 32 }}
+        imageKey="photo.jpg::1"
+      />
+    );
+    expect(drawImage).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ViewerAnalysisHud
+        imgRef={imgRef}
+        containerRef={containerRef}
+        imageBounds={{ left: 0, top: 0, width: 64, height: 64 }}
+        imageKey="photo.jpg::2"
+      />
+    );
+    expect(drawImage).toHaveBeenCalledTimes(1);
+  });
 });

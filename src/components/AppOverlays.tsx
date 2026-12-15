@@ -30,6 +30,7 @@ interface AppOverlaysProps {
   onOpenFile: () => void;
   onClearError: () => void;
   isDragOver: boolean;
+  isSecondary?: boolean;
 }
 
 export function AppOverlays({
@@ -48,6 +49,7 @@ export function AppOverlays({
   onOpenFile,
   onClearError,
   isDragOver,
+  isSecondary = false,
 }: AppOverlaysProps) {
   return (
     <>
@@ -59,9 +61,60 @@ export function AppOverlays({
         showPerformanceTelemetry={showPerformanceTelemetry}
         onResetPerformanceTelemetry={onResetPerformanceTelemetry}
       />
+      <AppBackgroundMonitors isSecondary={isSecondary} />
+      <ToastViewport />
+      <AppOverlayAlerts
+        curationError={curationError}
+        curationErrorDismissed={curationErrorDismissed}
+        onRetryCuration={onRetryCuration}
+        onDismissCurationError={onDismissCurationError}
+        errorMessage={errorMessage}
+        onTryNext={onTryNext}
+        onOpenFile={onOpenFile}
+        onClearError={onClearError}
+        isDragOver={isDragOver}
+      />
+    </>
+  );
+}
+
+function AppBackgroundMonitors({ isSecondary }: { isSecondary: boolean }) {
+  if (isSecondary) {
+    return null;
+  }
+
+  return (
+    <>
       <UpdateNotification />
       <AiJobBar />
-      <ToastViewport />
+    </>
+  );
+}
+
+function AppOverlayAlerts({
+  curationError,
+  curationErrorDismissed,
+  onRetryCuration,
+  onDismissCurationError,
+  errorMessage,
+  onTryNext,
+  onOpenFile,
+  onClearError,
+  isDragOver,
+}: Pick<
+  AppOverlaysProps,
+  | 'curationError'
+  | 'curationErrorDismissed'
+  | 'onRetryCuration'
+  | 'onDismissCurationError'
+  | 'errorMessage'
+  | 'onTryNext'
+  | 'onOpenFile'
+  | 'onClearError'
+  | 'isDragOver'
+>) {
+  return (
+    <>
       {curationError && !curationErrorDismissed && (
         <CurationPersistenceAlert
           message={curationError}

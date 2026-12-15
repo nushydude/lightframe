@@ -309,8 +309,20 @@ describe('CompareView', () => {
       expect(screen.getByRole('button', { name: 'Showing Primary' })).toBeInTheDocument();
     });
 
+    const primaryImg = document.querySelector<HTMLImageElement>('.compare-flicker-primary');
+    const secondaryImg = document.querySelector<HTMLImageElement>('.compare-flicker-secondary');
+    expect(primaryImg).toBeInTheDocument();
+    expect(secondaryImg).toBeInTheDocument();
+    expect(primaryImg?.style.opacity).toBe('1');
+    expect(secondaryImg?.style.opacity).toBe('0');
+    expect(primaryImg?.style.visibility).toBe('');
+    expect(secondaryImg?.style.visibility).toBe('');
+    expect(primaryImg).toHaveAttribute('decoding', 'async');
+
     fireEvent.click(screen.getByRole('button', { name: 'Showing Primary' }));
     expect(screen.getByRole('button', { name: 'Showing Candidate' })).toBeInTheDocument();
+    expect(primaryImg?.style.opacity).toBe('0');
+    expect(secondaryImg?.style.opacity).toBe('1');
 
     fireEvent.click(screen.getByRole('button', { name: 'Difference' }));
     const diffImg = document.querySelector<HTMLImageElement>('.compare-diff-layer');

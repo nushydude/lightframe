@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { trimIdleMediaCaches, updateRecentFoldersJumpList } from '../services/tauriCommands';
+import {
+  setWebviewMemoryUsageTarget,
+  trimIdleMediaCaches,
+  updateRecentFoldersJumpList,
+  type WebviewMemoryTarget,
+} from '../services/tauriCommands';
 import { consumeDropSession } from '../services/folderSession';
 import { beginSessionIngress, installOpenedSession } from './useImageNavigation';
 import { applyThemePreference } from '../services/themePreference';
@@ -15,7 +20,7 @@ import {
 import { updatePersistedMarkedFolders } from '../services/markedSelectionPersistence';
 import { mainWindowTitle } from '../services/windowTitle';
 import { useSettingsStore } from '../state/settingsStore';
-import { useViewerStore } from '../state/viewerStore';
+import { useViewerStore, type ViewMode } from '../state/viewerStore';
 import type { PerformanceMode } from '../types/settings';
 import type { ImageCuration } from '../types/curation';
 
@@ -278,7 +283,12 @@ export function usePerformanceCacheConfiguration(performanceMode: PerformanceMod
     void configureNativeMedia(profile.nativeMediaCapacity).catch((error) => {
       console.warn('Failed to configure native media capacity:', error);
     });
-    configureImageAssetCache({ previewCacheBudgetBytes: profile.previewCacheBudgetBytes });
+    configureImageAssetCache({
+      previewCacheBudgetBytes: profile.previewCacheBudgetBytes,
+      fullAssetCacheBudgetBytes: profile.fullAssetCacheBudgetBytes,
+      maxFullAssetEntries: profile.maxFullAssetEntries,
+      maxRetainedPreviewImages: profile.maxRetainedPreviewImages,
+    });
     configureThumbnailCache({ cacheBudgetBytes: profile.thumbnailCacheBudgetBytes });
   }, [performanceMode]);
 }
@@ -288,64 +298,130 @@ export function useThemePreference(theme: Parameters<typeof applyThemePreference
 }
 
 const IDLE_MEMORY_TRIM_BLUR_DELAY_MS = 5000;
+const IDLE_MEMORY_TRIM_FOCUSED_DELAY_MS = 60_000;
+const IDLE_INTERACTION_WINDOW_EVENTS = ['mousemove', 'pointerdown', 'keydown', 'wheel'] as const;
+
+function clearIdleTimer(timerId: ReturnType<typeof setTimeout> | null): null {
+  if (timerId !== null) {
+    clearTimeout(timerId);
+  }
+  return null;
+}
 
 export function useIdleMemoryTrim({
   isMainWindow,
+  isSecondary = false,
   currentImagePath,
+  viewMode = 'viewer',
 }: {
   isMainWindow: boolean;
+  isSecondary?: boolean;
   currentImagePath: string | null;
+  viewMode?: ViewMode;
 }) {
+  const isEnabled = isMainWindow || isSecondary;
   const currentImagePathRef = useRef(currentImagePath);
+  const viewModeRef = useRef(viewMode);
+  const memoryTargetRef = useRef<WebviewMemoryTarget>('normal');
+  const notifyActivityRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     currentImagePathRef.current = currentImagePath;
-  }, [currentImagePath]);
+    viewModeRef.current = viewMode;
+    notifyActivityRef.current?.();
+  }, [currentImagePath, viewMode]);
 
   useEffect(() => {
-    if (!isMainWindow) return;
+    if (!isEnabled) return;
 
     let blurTimerId: ReturnType<typeof setTimeout> | null = null;
+    let focusedIdleTimerId: ReturnType<typeof setTimeout> | null = null;
 
-    const cancelBlurTimer = () => {
-      if (blurTimerId !== null) {
-        clearTimeout(blurTimerId);
-        blurTimerId = null;
+    const applyMemoryTarget = (target: WebviewMemoryTarget) => {
+      if (memoryTargetRef.current === target) {
+        return;
       }
+      memoryTargetRef.current = target;
+      void setWebviewMemoryUsageTarget(target).catch(() => undefined);
     };
 
     const runIdleTrim = () => {
-      cancelBlurTimer();
-      trimIdleImageAssetCache(currentImagePathRef.current);
+      blurTimerId = clearIdleTimer(blurTimerId);
+      focusedIdleTimerId = clearIdleTimer(focusedIdleTimerId);
+      const keepPath = viewModeRef.current === 'viewer' ? currentImagePathRef.current : null;
+      trimIdleImageAssetCache(keepPath);
       trimIdleThumbnailCache();
+      window.dispatchEvent(new CustomEvent('lightframe:idle-memory-trim'));
       void trimIdleMediaCaches().catch(() => undefined);
+      applyMemoryTarget('low');
+    };
+
+    const scheduleFocusedIdleTrim = () => {
+      focusedIdleTimerId = clearIdleTimer(focusedIdleTimerId);
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+      focusedIdleTimerId = setTimeout(runIdleTrim, IDLE_MEMORY_TRIM_FOCUSED_DELAY_MS);
+    };
+
+    const handleUserActivity = () => {
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+      applyMemoryTarget('normal');
+      scheduleFocusedIdleTrim();
+    };
+
+    notifyActivityRef.current = () => {
+      if (document.visibilityState === 'hidden' || blurTimerId !== null) {
+        return;
+      }
+      applyMemoryTarget('normal');
+      scheduleFocusedIdleTrim();
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         runIdleTrim();
-      } else if (document.visibilityState === 'visible') {
-        cancelBlurTimer();
+        return;
       }
+      blurTimerId = clearIdleTimer(blurTimerId);
+      applyMemoryTarget('normal');
+      scheduleFocusedIdleTrim();
     };
 
     const handleBlur = () => {
-      cancelBlurTimer();
+      blurTimerId = clearIdleTimer(blurTimerId);
+      focusedIdleTimerId = clearIdleTimer(focusedIdleTimerId);
       blurTimerId = setTimeout(runIdleTrim, IDLE_MEMORY_TRIM_BLUR_DELAY_MS);
     };
 
     const handleFocus = () => {
-      cancelBlurTimer();
+      blurTimerId = clearIdleTimer(blurTimerId);
+      applyMemoryTarget('normal');
+      scheduleFocusedIdleTrim();
     };
 
+    scheduleFocusedIdleTrim();
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('scroll', handleUserActivity, { capture: true, passive: true });
     window.addEventListener('blur', handleBlur);
     window.addEventListener('focus', handleFocus);
+    for (const eventName of IDLE_INTERACTION_WINDOW_EVENTS) {
+      window.addEventListener(eventName, handleUserActivity, { passive: true });
+    }
 
     return () => {
-      cancelBlurTimer();
+      notifyActivityRef.current = null;
+      blurTimerId = clearIdleTimer(blurTimerId);
+      focusedIdleTimerId = clearIdleTimer(focusedIdleTimerId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('scroll', handleUserActivity, { capture: true });
       window.removeEventListener('blur', handleBlur);
       window.removeEventListener('focus', handleFocus);
+      for (const eventName of IDLE_INTERACTION_WINDOW_EVENTS) {
+        window.removeEventListener(eventName, handleUserActivity);
+      }
     };
-  }, [isMainWindow]);
+  }, [isEnabled]);
 }

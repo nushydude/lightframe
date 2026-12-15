@@ -194,5 +194,15 @@ describe('tiled renderer helpers', () => {
     expect(requests).toHaveLength(64);
     expect(requests.map((request) => request.key)).toContain('19:15');
     expect(requests.map((request) => request.key)).toContain('20:16');
+
+    const lowMemoryRequests = getVisibleTileRequests({
+      layout,
+      containerWidth: 5_000,
+      containerHeight: 4_000,
+      tileSize: TILE_SIZE,
+      preloadMargin: 1,
+      maxVisibleTiles: 24,
+    });
+    expect(lowMemoryRequests).toHaveLength(24);
   });
 });
