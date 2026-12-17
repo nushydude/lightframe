@@ -18,6 +18,7 @@ configuration govern behavior. Roadmap acceptance criteria describe intended wor
 | Agent lifecycle and gates                                   | [AGENTS.md](../AGENTS.md), [agent workflow](../.agent/ANTIGRAVITY.md)                                                        |
 | Fixture provenance and evidence limits                      | [Pinned media corpus](../test-corpus/README.md)                                                                              |
 | Current plan statuses and future work                       | [Roadmap index](../.agent/roadmap/README.md)                                                                                 |
+| Deferred work and project backlog                           | [BACKLOG.md](../BACKLOG.md) (`node scripts/backlog.mjs`)                                                                     |
 
 ## Historical material
 

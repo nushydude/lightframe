@@ -15,3 +15,6 @@ src-tauri/target
 *.tsbuildinfo
 fallow-audit.sarif
 pnpm-lock.yaml
+
+# Machine-managed table format owned by scripts/backlog.mjs
+BACKLOG.md

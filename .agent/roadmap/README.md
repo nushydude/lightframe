@@ -94,5 +94,5 @@ The [November audit](AUDIT-2026-11-30.md) records the reviewed findings, synthet
 - Read `AGENTS.md`, `.agent/ANTIGRAVITY.md`, the task plan, applicable skills, and orchestration instructions before implementation.
 - Verify current code against freshly fetched `origin/main`; preserve old acceptance guarantees and unrelated changes.
 - Start the selected task with `node scripts/agent-task.mjs start --slug <slug> --title "<title>" --spec-file .agent/roadmap/tasks/<file>.md`.
-- Run focused checks and the required final gate, then obtain an independent GPT 6 Astra/high reviewer `APPROVED`.
+- Run focused checks and the required final gate, then obtain an independent reviewer `APPROVED` verdict.
 - Explicit delivery authorization is required before commit, push, or PR. The orchestrator records the PR head SHA and waits for checks for that SHA. Do not merge from these documents.

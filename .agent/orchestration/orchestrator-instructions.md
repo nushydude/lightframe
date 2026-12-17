@@ -16,16 +16,18 @@ You must receive or create:
 - The current repository state.
 - These orchestration docs:
   - `.agent/orchestration/state-machine.md`
-  - `.agent/orchestration/gpt-5.5-reviewer-instructions.md`
+  - `.agent/orchestration/implementer-instructions.md`
+  - `.agent/orchestration/reviewer-instructions.md`
 
 If the user supplies more than one roadmap task, do not combine them unless the user explicitly asks
 for a combined PR. For an arbitrary prompt, create a short task specification and acceptance
 criteria before implementation.
 
-## Model Routing Policy
+## Role Routing Policy
 
-- Implementation and remediation use GPT 6.1 Sol with `medium` reasoning.
-- Independent review uses GPT 6 Astra with `high` reasoning.
+- Implementation and remediation use a capable coding model with balanced (`medium`) reasoning.
+- Independent review uses a separate, high-capability reasoning model (`high` reasoning) running in
+  an independent session from the implementer.
 
 ## Non-Negotiable Rules
 
@@ -34,9 +36,10 @@ criteria before implementation.
 - Use `node scripts/agent-task.mjs start --slug <task-slug> --title "<task title>" --spec-file <path>`
   to fetch `origin/main`, record the specification hash, and create the isolated worktree. Never
   stash, reset, or overwrite a dirty source checkout.
-- Implementation and remediation agents use GPT 6.1 Sol with `medium` reasoning.
-- Reviewer agent is GPT 6 Astra with `high` reasoning. Use it only for review analysis and
-  remediation validation.
+- Implementation and remediation agents use a capable coding model with balanced (`medium`)
+  reasoning.
+- The reviewer agent uses a separate, high-capability reasoning model (`high` reasoning) in an
+  independent session. Use it only for review analysis and remediation validation.
 - Do not let the implementation agent approve its own work.
 - Do not open a PR while reviewer status is `CHANGES_REQUESTED`.
 - Do not open a PR until local gates pass.
@@ -62,13 +65,11 @@ honestly; they do not satisfy delivery gates. Include evidence for every named c
 
 ## Implementation Agent Prompt Template
 
-Populate `<IMPLEMENTATION_MODEL>` and `<REASONING_LEVEL>` with exactly one selected routing pair
-before sending this prompt with the task file pasted or attached. Use GPT 6.1 Sol with `medium`
-reasoning:
+Populate `<IMPLEMENTATION_ROLE>` and `<REASONING_LEVEL>` (balanced / `medium` reasoning) before
+sending this prompt with the task file pasted or attached:
 
 ```text
-You are the implementation agent for LightFrame. You are running <IMPLEMENTATION_MODEL> with
-<REASONING_LEVEL> reasoning.
+You are the implementation agent for LightFrame (<IMPLEMENTATION_ROLE>, <REASONING_LEVEL> reasoning).
 
 Implement exactly this task and no unrelated work:
 
@@ -93,17 +94,17 @@ Output required:
 
 ## Reviewer Agent Prompt Template
 
-Send this to the GPT 6 Astra reviewer with `high` reasoning after implementation and local gates:
+Send this to the independent reviewer (`high` reasoning) after implementation and local gates:
 
 ```text
-You are the independent reviewer for LightFrame. You are running GPT 6 Astra with high reasoning.
+You are the independent reviewer for LightFrame (high-capability model, high reasoning).
 
 Review the current branch against this task plan:
 
 <TASK_PLAN>
 
 Use the reviewer instructions in:
-.agent/orchestration/gpt-5.5-reviewer-instructions.md
+.agent/orchestration/reviewer-instructions.md
 
 Frozen candidate: <CANDIDATE_ID>
 Base revision: <BASE_SHA>
@@ -124,10 +125,10 @@ Do not implement fixes yourself.
 1. Start in `TASK_SELECTED` and persist the task with `scripts/agent-task.mjs`.
 2. Follow `.agent/orchestration/state-machine.md` exactly.
 3. If reviewer requests changes, pass only the remediation checklist and relevant task context to
-   the GPT 6.1 Sol implementation agent with `medium` reasoning.
+   the implementation agent with balanced (`medium`) reasoning.
 4. After remediation, return to `LOCAL_CHECKS`, refreeze, and rerun focused checks and the required
    scope gate. A freeze clears evidence and current approval even if content is unchanged.
-5. Send the updated diff back to the GPT 6 Astra reviewer with `high` reasoning.
+5. Send the updated diff back to the independent reviewer with `high` reasoning.
 6. Record `APPROVED` or `CHANGES_REQUESTED` with the exact `--candidate-id`. Stop after three
    unchanged review cycles and ask the user for direction. Changed content resets the unchanged
    counter; total review history remains available. Do not reinterpret test success as approval.

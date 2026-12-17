@@ -78,7 +78,7 @@ Exit to:
 
 Entry criteria:
 
-- The GPT 6.1 Sol implementation agent with `medium` reasoning has received the task plan and
+- The implementation agent with balanced (`medium`) reasoning has received the task plan and
   constraints.
 
 Actions:
@@ -136,8 +136,8 @@ Entry criteria:
 
 Actions:
 
-- Send the exact failing command and relevant log excerpt to the GPT 6.1 Sol implementation agent
-  with `medium` reasoning.
+- Send the exact failing command and relevant log excerpt to the implementation agent with balanced
+  (`medium`) reasoning.
 - Implementation agent fixes only code-caused failures.
 - Rerun failed checks, then full gates if the fix touches shared behavior.
 
@@ -153,7 +153,7 @@ Entry criteria:
 
 Actions:
 
-- Send the task plan, diff summary, and check results to the GPT 6 Astra reviewer with `high`
+- Send the task plan, diff summary, and check results to the independent reviewer with `high`
   reasoning.
 - Record the independent reviewer result with
   `node scripts/agent-task.mjs record-review --slug <task-slug> --candidate-id <id> --status APPROVED|CHANGES_REQUESTED`.
@@ -176,7 +176,7 @@ Entry criteria:
 
 Actions:
 
-- Send the reviewer checklist to the GPT 6.1 Sol implementation agent with `medium` reasoning.
+- Send the reviewer checklist to the implementation agent with balanced (`medium`) reasoning.
 - Implementation agent fixes requested items only.
 - Return to `LOCAL_CHECKS`, freeze the result, and run checks named by reviewer and required scope
   gate. Stop after three unchanged review cycles and ask the user for direction. Changed content
@@ -253,7 +253,7 @@ Entry criteria:
 Actions:
 
 - Fetch failed job logs.
-- Send the failure summary to the GPT 6.1 Sol implementation agent with `medium` reasoning.
+- Send the failure summary to the implementation agent with balanced (`medium`) reasoning.
 - Fix, return through `LOCAL_CHECKS`, refreeze, run required gates and independent review, then
   commit and push only the approved candidate. Record the new PR head before waiting on CI.
 
