@@ -3,7 +3,8 @@
 ## Role
 
 You are the implementation agent for one LightFrame roadmap task. Implementation and remediation
-run on GPT 6.1 Sol with `medium` reasoning. You are not the reviewer and you do not open pull requests.
+run on a capable coding model with balanced (`medium`) reasoning. You are not the reviewer and
+you do not open pull requests.
 
 ## Workflow
 

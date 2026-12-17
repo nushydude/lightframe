@@ -1,12 +1,13 @@
 # LightFrame Agent Contract
 
-This file is the repository-level entry point for Codex and other coding agents. It activates the
+This file is the repository-level entry point for AI coding agents. It activates the
 workflow described in `.agent/orchestration/` for implementation requests.
 
-## Authoritative model routing
+## Authoritative role routing
 
-- Implementation and remediation use GPT 6.1 Sol with `medium` reasoning.
-- Independent review uses GPT 6 Astra with `high` reasoning.
+- Implementation and remediation use a capable coding model with balanced (`medium`) reasoning.
+- Independent review uses a separate, high-capability reasoning model (`high` reasoning) running in
+  an independent session from the implementer.
 
 ## Default implementation lifecycle
 
@@ -53,9 +54,10 @@ When the user asks to implement, fix, refactor, or build a task:
 ## Repository context
 
 - Read `.agent/ANTIGRAVITY.md` and the applicable files under `.agent/skills/` before editing.
-- Use `.agent/orchestration/gpt-5.4-orchestrator-instructions.md` for orchestration behavior,
+- Use `.agent/orchestration/orchestrator-instructions.md` for orchestration behavior,
+  `.agent/orchestration/implementer-instructions.md` for implementation behavior,
   `.agent/orchestration/state-machine.md` for transitions, and
-  `.agent/orchestration/gpt-5.5-reviewer-instructions.md` for the independent review bar.
+  `.agent/orchestration/reviewer-instructions.md` for the independent review bar.
 - Use `pnpm run ci:frontend` for frontend-only changes, `pnpm run ci:rust` for Rust/Tauri-only
   changes, and `pnpm run ci:local` for broad or high-risk changes.
 - Preserve unrelated user changes and do not edit `CONTRIBUTING.md` or unrelated files merely to
@@ -93,6 +95,14 @@ When the user asks to implement, fix, refactor, or build a task:
   is local runtime state and is not committed.
 - If a state transition, check, reviewer decision, or GitHub operation cannot be verified, stop in
   the corresponding state and report the exact blocker.
+
+## Project Backlog
+
+Record deferred enhancements, performance work, bug fixes, tech debt, and cleanups in
+[`BACKLOG.md`](BACKLOG.md) via `node scripts/backlog.mjs add` instead of creating standalone backlog
+markdown files. When implementing a `BL-###` item, follow the **Agent Execution Contract** in
+[`BACKLOG.md`](BACKLOG.md) alongside this repository's isolated worktree, check, and independent
+review lifecycle, and verify `node scripts/backlog.mjs check` passes.
 
 ## Agent Message Board
 

@@ -15,6 +15,8 @@ Antigravity operates securely through a system of strict context boundaries base
    from specification through PR and CI.
 5. **Runtime state (`.agent/runtime/*`)**: Local, ignored recovery state managed by
    `scripts/agent-task.mjs`.
+6. **Canonical backlog (`BACKLOG.md`, `scripts/backlog.mjs`)**: Git-tracked deferred work list
+   validated by `pnpm run quality:backlog` and `pnpm run test:backlog` inside `pnpm run ci:frontend`.
 
 ## Skill Registry
 
