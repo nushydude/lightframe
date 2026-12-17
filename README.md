@@ -1,99 +1,175 @@
+<div align="center">
+
 # LightFrame
 
-LightFrame is a fast, Windows-first desktop image viewer and photo review app built with
-[Tauri v2](https://v2.tauri.app/), [React](https://react.dev/), and Rust. It focuses on quick
-startup, responsive keyboard navigation, large-folder review, and practical curation tools without
-turning the viewer into a full photo manager.
+### Cull a thousand photos before your coffee gets cold.
+
+A blazing-fast, keyboard-first image viewer and photo-review app for Windows. Built with Rust and Tauri, so it opens instantly and stays out of your way.
+
+[**Download**](https://github.com/nushydude/lightframe/releases) ·
+[Features](#features) ·
+[Screenshots](#see-it-in-action) ·
+[Format support](docs/format-support.md) ·
+[Contribute](CONTRIBUTING.md)
+
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4)
+![Built with Tauri v2](https://img.shields.io/badge/built%20with-Tauri%20v2-24C8DB)
+![Rust + React](https://img.shields.io/badge/Rust%20%2B%20React-%E2%9D%A4-orange)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+<img src="docs/images/viewer.jpg" alt="LightFrame viewing a photo with the thumbnail strip along the bottom" width="860">
+
+</div>
+
+---
+
+## Why LightFrame?
+
+Most photo apps want to import your photos, build a catalog and take over your library. LightFrame
+doesn't. Point it at a folder, press an arrow key, and start deciding which shots are keepers.
+
+- **Instant.** Previews appear while the full image loads. Neighbouring images are preloaded, so
+  paging through a 5,000-photo shoot stays smooth.
+- **Keyboard first.** Rate, favorite, mark, compare and crop with a keystroke.
+  Prefer to click? The core tools are on screen too.
+- **Review, don't import.** No catalog and no lock-in. Your files stay where they are, and
+  your ratings are stored locally.
+- **Private by default.** Your photos never leave your machine. The only network traffic is update checks and optional AI model downloads. AI tools run locally on CPU and
+  download their models only when you ask for them.
+
+## See it in action
+
+### Fly through a whole folder
+
+Full-bleed viewing, a thumbnail strip, 0–5 star ratings, favorites, deep zoom, slideshows and
+fullscreen. All of it is one keypress away.
+
+### Spot the keeper on the contact sheet
+
+A virtualized grid keeps huge folders responsive. Search by filename, caption or rating, or switch to **AI** search. Bulk-select to favorite, rate, copy or move. Jump into **Duplicates**, **Tags**, **Best**
+and **Faces** views to cut through a shoot.
+
+<img src="docs/images/contact-sheet.jpg" alt="Contact sheet grid of 12 photos with search and AI tools" width="860">
+
+### Compare side by side
+
+2-Up, 4-Up, Split Wipe and Flicker/Diff modes make "which of these two is sharper?" a five-second
+question.
+
+<img src="docs/images/compare.jpg" alt="Two-up compare view of two photographs" width="860">
+
+### Every action in one palette
+
+Press <kbd>Ctrl</kbd>+<kbd>K</kbd> to search every command, with its shortcut shown beside it.
+
+<img src="docs/images/command-palette.png" alt="Command palette listing file and navigation commands with shortcuts" width="720">
+
+### Make it yours
+
+Theme, default fit, slideshow behaviour, mouse-wheel behaviour, folder auto-refresh, projector behaviour, performance mode (Fast, Balanced or Low Memory), quick
+destination folders, external editor, update channel and more.
+
+<img src="docs/images/settings.png" alt="Settings panel" width="560">
+
+> The sample photos in these screenshots are AI-generated and are not included in the repository.
+
+## Features
+
+### ⚡ Speed
+
+- Open files and folders by drag and drop, file association, CLI, recent folders and cached folder
+  indexes.
+- Preview-first loading with adjacent-image preloading and bounded in-memory caches.
+- Fast, Balanced and Low Memory performance modes.
+- Deep zoom for large JPEGs through cached viewport tiles, plus Windows-native tiled detail for
+  HEIC/HEIF when the OS codec is installed.
+- Large-image safety paths that avoid unsafe full-resolution decodes of huge non-JPEG files.
+
+### ⌨️ Review and curation
+
+- Natural filename sorting, plus date, size and random sort.
+- Favorites, 0–5 star ratings, marks, curation filters and saved review presets.
+- Bulk selection with batch favorite/rating updates and quick copy/move actions.
+- Side-by-side compare in 2-Up, 4-Up, Split Wipe and Flicker/Diff modes.
+- Projector mode: a synced fullscreen window for a second display.
+- Slideshow with shuffle, repeat, direction and interval controls.
+
+### 🔍 Inspect like a pro
+
+- Burst grouping and sharpness analysis, with jump-to-sharpest and mark-the-rest actions.
+- Live histogram, focus peaking, highlight/shadow clipping, 1:1 precision loupe and smart focus
+  zoom.
+- EXIF and file info with XMP sidecar support for RAW workflows, separate same-name captions, and
+  embedded ComfyUI PNG prompts and recorded render settings.
+- Animated GIF and WebP playback controls.
+
+### 🤖 Optional local AI (CPU, on demand)
+
+No model ships in the installer. Models and the runtime download only when you ask, and everything then runs on your machine. Text extraction and smart crop need no download.
+
+- Semantic ("AI") search, and find similar images
+- Duplicate detection
+- Auto-tagging
+- Best-shot ranking
+- Face detection
+- Text extraction (OCR)
+- Smart crop suggestions
+- Background removal
+
+### ✂️ Light editing and file operations
+
+- Crop preview, crop copy and overwrite, rotation preview/save, and high-quality scaled export.
+- Retryable background edit queue for crop and scale jobs.
+- Configurable quick destination folders, external-editor launch, reveal in file manager, copy to
+  clipboard, and move to trash with undo.
+- Native approval for remembered write destinations and external editors.
+
+### 🛠 Polish
+
+- Command palette with 45+ commands.
+- Light, dark and system themes, window bounds memory, and Windows jump list integration.
+- Format diagnostics, generated-cache controls, a performance telemetry overlay and support
+  snapshot export.
+- Built-in updates through the Tauri updater, with Stable and Preview channels.
+
+## Supported formats
+
+JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF and SVG open out of the box. HEIC/HEIF use Windows codecs
+when they are installed. RAW review works through embedded JPEG previews (RAF and NEF) and native
+Windows codecs for other camera formats. See the full
+[format support matrix](docs/format-support.md) for details and limits.
+
+## Keyboard cheat sheet
+
+| Key                                        | Action                      |
+| ------------------------------------------ | --------------------------- |
+| <kbd>←</kbd> / <kbd>→</kbd>                | Previous / next image       |
+| <kbd>Home</kbd> / <kbd>End</kbd>           | First / last image          |
+| <kbd>Alt</kbd>+<kbd>0</kbd> – <kbd>5</kbd> | Set star rating             |
+| <kbd>G</kbd>                               | Toggle contact sheet        |
+| <kbd>M</kbd>                               | Mark image                  |
+| <kbd>0</kbd> / <kbd>1</kbd>                | Fit to screen / actual size |
+| <kbd>+</kbd> / <kbd>-</kbd>                | Zoom in / out               |
+| <kbd>L</kbd> / <kbd>R</kbd>                | Rotate left / right         |
+| <kbd>F5</kbd>                              | Start slideshow             |
+| <kbd>F11</kbd>                             | Fullscreen                  |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd>               | Command palette             |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd>               | Settings                    |
+| <kbd>Delete</kbd>                          | Move to trash               |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd>               | Undo last delete            |
+
+The command palette lists every available action and its shortcut.
+
+## Current state
+
+LightFrame is an actively developed Tauri desktop app with a React frontend, Rust filesystem and
+image-processing commands, local settings and curation persistence, updater support and GitHub
+Actions quality gates. The release workflow currently builds Windows packages only, although the
+codebase uses cross-platform Tauri where possible.
 
 The app version is maintained in `package.json`. The frontend gate's `quality:version` check
 validates agreement with `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`. Follow the
 [release policy](docs/LIFECYCLE.md) when updating versions.
-
-## Current State
-
-LightFrame is an actively developed Tauri desktop app with a React frontend, Rust filesystem and
-image-processing commands, local settings/curation persistence, updater support, and GitHub Actions
-quality gates. The release workflow currently builds Windows packages only, although the codebase
-uses cross-platform Tauri where possible.
-
-## Features
-
-- Fast file and folder opening with drag-and-drop, CLI/file-association startup, recent folders, and
-  cached folder indexes.
-- Keyboard-first navigation with natural filename sorting, date/size/random sort options, fullscreen
-  viewing, slideshow mode, and configurable mouse wheel behavior.
-- Preview-first image loading with adjacent-image preloading, bounded in-memory caches, and
-  performance modes for Fast, Balanced, and Low Memory use.
-- Large-image safety paths that avoid unsafe full-resolution decodes for huge non-JPEG images.
-- Deep zoom for large JPEG images through cached viewport tiles, with Windows-native tiled detail for
-  HEIC/HEIF when the OS codec is available.
-- Thumbnail strip and virtualized contact sheet grid for large folders.
-- Favorites, 0-5 star ratings, curation filters, saved review presets, and side-by-side compare mode.
-- Bulk selection in the contact sheet with batch favorite/rating updates and quick copy/move actions.
-- Crop preview, crop copy, crop overwrite, rotation preview/save, high-quality scaled export, and a
-  retryable background edit queue for crop/scale jobs.
-- Configurable quick destination folders, external-editor launch, reveal in file manager, copy to
-  clipboard, and move to trash.
-- Projector mode that opens a synced fullscreen secondary window for second-display review.
-- EXIF/file info panel with XMP sidecar support for RAW workflows, separate same-name captions,
-  and embedded ComfyUI PNG prompts and recorded render settings.
-- Settings for theme, default fit mode, slideshow behavior, folder auto-refresh, window bounds,
-  projector behavior, performance mode, update channel, recent folders, quick destinations, and
-  external editor.
-- Format-support diagnostics, generated-cache controls, performance telemetry overlay, and support
-  snapshot export.
-- Built-in update checks through the Tauri updater plugin.
-
-## Format Support
-
-LightFrame scans and works with common image formats:
-
-- Standard formats: JPEG, PNG, WebP, GIF, BMP, TIFF/TIF, AVIF, and SVG.
-- JPEG thumbnails and bounded previews use decoder-side 1/2/4/8 reduction for supported
-  sequential 8-bit RGB/YCbCr and grayscale files, then preserve EXIF orientation and the requested output
-  bound. Progressive, lossless, embedded-ICC, CMYK/YCCK, malformed, truncated, or otherwise
-  unsupported JPEGs use the bounded full-decode fallback; reduced decoding does not promise
-  universal progressive-JPEG or latency improvements.
-- HEIC/HEIF: metadata, previews, thumbnails, and deep-zoom detail use Windows Imaging Component when
-  the matching Windows codecs are installed. Without native support, LightFrame falls back to browser
-  rendering or clear placeholders where appropriate.
-- RAF: thumbnails, previews, and dimensions use the embedded JPEG without a Windows RAW codec.
-  LightFrame reads a 92-byte header and only its authoritative JPEG offset/length range (up to
-  32 MiB), with the existing source-file limits (512 MiB for thumbnails/previews, 1 GiB for
-  metadata) and an 8 MiB JPEG header/metadata budget. Other embedded JPEG candidates are not
-  scanned. EXIF orientation is applied and embedded ICC bytes are retained in generated JPEGs,
-  without colour conversion. Profiled CMYK/YCCK previews are unsupported. JPEG decoder failures
-  may use labeled placeholders; container validation, resource admission, I/O, cancellation,
-  source-change, and unsupported-profile errors return recoverable failures. Rejected RAF files
-  never fall back to a whole-file Windows decoder. Resolution refers to the embedded preview, not sensor
-  dimensions; RAF sensor decoding, demosaic, editing, and full-detail tiles are unsupported.
-- NEF: classic TIFF embedded JPEG thumbnails, previews, and dimensions work without a Windows RAW
-  codec. Evidence is the pinned Nikon D70s fixture; other cameras/layouts are not established.
-  Directory traversal is capped at 32 IFDs, depth 8, 4096 total entries, 128 metadata reads/seeks
-  and 8 MiB metadata; one JPEG range of at most 32 MiB is read. Candidates use actual JPEG pixel
-  dimensions, then encoded size. IFD0 orientation overrides embedded EXIF once; when absent,
-  JPEG EXIF applies. Embedded JPEG APP2 ICC bytes are preserved without colour conversion, as
-  for RAF; outer TIFF ICC and camera colour metadata are not consumed. Missing,
-  malformed, changed, cancelled, or over-budget containers fail recoverably without Windows
-  container fallback. Dimensions describe the JPEG, not sensor pixels. BigTIFF, sensor strips,
-  demosaic, RAW editing/export, and full-resolution RAW tiles are unsupported.
-- Other RAW review files: DNG, CR2, CR3, NRW, ARW, SRF, SR2, ORF, RW2, PEF, and SRW appear in
-  scanned folders and direct-open surfaces, including Windows file associations. On Windows,
-  previews and thumbnails are attempted through native codecs; XMP sidecar metadata is shown in the
-  info panel when available. `supported-image-extensions.json` is the canonical direct-open list.
-
-The bounded TIFF-family route has this fixture-limited support matrix:
-
-| RAW family                        | Bounded embedded JPEG support                                  | Evidence                                                                 |
-| --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| NEF                               | Classic TIFF JPEGInterchangeFormat/Length IFDs (compression 6) | Required `tiff-nikon-d70s-v1`, 3008 × 2000 embedded JPEG                 |
-| DNG, CR2, ARW                     | Unsupported by this bounded route                              | No pinned native family fixtures; existing Windows codec attempts remain |
-| NRW, SRF, SR2, ORF, RW2, PEF, SRW | Unsupported by this bounded route                              | No pinned native family fixtures; existing Windows codec attempts remain |
-| CR3                               | Outside TIFF route                                             | Separate container family; existing Windows codec attempts remain        |
-
-Full-detail rendering is intentionally conservative for formats that are expensive or unsafe to
-decode at original size. In those cases the app prefers generated previews, placeholders, or tiled
-paths when supported.
 
 ## Installation
 
