@@ -5,7 +5,8 @@ configuration govern behavior. Roadmap acceptance criteria describe intended wor
 
 | Need                                                        | Reference                                                                                                                    |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Install, features, supported formats                        | [Root README](../README.md)                                                                                                  |
+| Install, features, screenshots                              | [Root README](../README.md)                                                                                                  |
+| Detailed format support matrix                              | [Format support](format-support.md)                                                                                          |
 | Review workflow and product limits                          | [Product guide](product.md)                                                                                                  |
 | Development, tests, cleanup, contribution                   | [Contributing](../CONTRIBUTING.md)                                                                                           |
 | Runtime, data flow and source ownership                     | [Architecture](architecture.md)                                                                                              |

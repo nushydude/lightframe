@@ -2,7 +2,7 @@
 
 LightFrame is a local, Windows-first viewer for opening image folders, reviewing photos, and
 making explicit curation/edit decisions. It does not ingest a managed photo library or develop
-RAW sensor data. The [README](../README.md#format-support) owns the detailed support matrix.
+RAW sensor data. The [format support reference](format-support.md) owns the detailed support matrix.
 
 ## Typical review
 
@@ -40,7 +40,7 @@ from the available review controls.
 Preview-first rendering favors responsiveness with bounded generated assets and conservative
 large-image fallbacks. Fast/Balanced/Low Memory modes adjust cache/scheduling behavior. They preserve the same format
 support and provide no guaranteed memory or latency ceiling. JPEG, HEIF/WIC, RAF, and TIFF/NEF paths
-have different requirements. Camera support is fixture-limited where stated in the README.
+have different requirements. Camera support is fixture-limited where stated in the format support reference.
 Embedded-profile retention does not establish end-to-end colour conversion or Windows display
 parity. Unsupported detail may show a preview or placeholder.
 
