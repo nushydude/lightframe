@@ -7,6 +7,7 @@ import {
   getImageCaption,
   getParentFolder,
   releaseSlideshowDisplayInhibition,
+  revealFolderInFileManager,
   setWebviewMemoryUsageTarget,
   updateRecentFoldersJumpList,
 } from './tauriCommands';
@@ -133,5 +134,22 @@ describe('tauriCommands memory target and animation frame cache wrappers', () =>
     });
     expect(url).toContain('frame-0.png');
     expect(url).toContain('v=k0');
+  });
+});
+
+describe('tauriCommands file manager wrappers', () => {
+  it('invokes reveal_folder with the active sessionId', async () => {
+    registerSession({
+      sessionId: 'folder-session',
+      folderPath: 'C:/Images',
+      images: [],
+    });
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+
+    await revealFolderInFileManager('C:/Images');
+
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('reveal_folder', {
+      sessionId: 'folder-session',
+    });
   });
 });

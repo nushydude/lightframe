@@ -82,7 +82,7 @@ describe('ContactSheetContextMenu', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /^Favorite\b/ }));
     expect(onToggleFavorite).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('menuitem', { name: /Reveal in Explorer/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Reveal in Folder/ }));
     expect(onRevealInExplorer).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('menuitem', { name: /Edit in Paint\.NET/ }));

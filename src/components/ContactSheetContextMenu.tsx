@@ -217,7 +217,7 @@ function buildContextMenuSections(props: ContactSheetContextMenuProps): ContextM
       items: [
         {
           id: 'reveal',
-          label: 'Reveal in Explorer',
+          label: 'Reveal in Folder',
           icon: 'folder',
           shortcut: 'Ctrl+Shift+O',
           action: props.onRevealInExplorer,

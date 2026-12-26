@@ -22,6 +22,7 @@ import {
   copyCurrentImage,
   copyCurrentImagePath,
   deleteCurrentImage,
+  revealCurrentFolder,
   revealCurrentImage,
   undoLastDeletedImage,
 } from '../services/viewerActions';
@@ -95,6 +96,7 @@ function createCommandPaletteCommands(options: {
     ...options,
     saveRotation: () => useViewerStore.getState().saveRotation(),
     revealCurrentImage: () => revealCurrentImage(useViewerStore.getState().currentImagePath),
+    revealCurrentFolder: () => revealCurrentFolder(useViewerStore.getState().folderPath),
     openCurrentImageInEditor: () =>
       openCurrentImageInEditor(useViewerStore.getState().currentImagePath),
     copyCurrentImage: () => copyCurrentImage(useViewerStore.getState().currentImagePath),

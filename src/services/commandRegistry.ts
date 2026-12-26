@@ -41,6 +41,7 @@ interface CreateViewerCommandsOptions {
   toggleFullscreen: () => Promise<void>;
   saveRotation: () => Promise<void>;
   revealCurrentImage: () => Promise<void>;
+  revealCurrentFolder?: () => Promise<void>;
   openCurrentImageInEditor: () => Promise<void>;
   copyCurrentImage: () => Promise<void>;
   copyCurrentImagePath: () => Promise<void>;
@@ -253,10 +254,19 @@ export function createViewerCommands(options: CreateViewerCommandsOptions): View
       label: 'Reveal in Folder',
       category: 'File',
       icon: 'reveal',
-      keywords: ['reveal', 'explorer', 'finder'],
+      keywords: ['reveal', 'explorer', 'finder', 'lightcommander'],
       shortcut: 'Ctrl+Shift+O',
       isEnabled: (state) => Boolean(state.currentImagePath),
       run: () => options.revealCurrentImage(),
+    },
+    {
+      id: 'open-folder-in-file-manager',
+      label: 'Open Current Folder in File Manager',
+      category: 'File',
+      icon: 'folder',
+      keywords: ['folder', 'open', 'reveal', 'explorer', 'finder', 'lightcommander'],
+      isEnabled: (state) => Boolean(state.folderPath),
+      run: () => options.revealCurrentFolder?.(),
     },
     {
       id: 'open-in-editor',

@@ -598,9 +598,14 @@ export async function searchFolderCaptions(sessionId: string, query: string): Pr
   return invoke<string[]>('search_folder_captions', { sessionId, query });
 }
 
-/** Reveal a file in the OS file manager (Windows Explorer, Finder, etc.) */
+/** Reveal a file in the file manager (LightCommander when installed on Windows, with OS file manager fallback) */
 export async function revealInExplorer(filePath: string): Promise<void> {
   return invoke('reveal_image', { ...imageReference(filePath) });
+}
+
+/** Open a folder in the file manager (LightCommander when installed on Windows, with OS file manager fallback) */
+export async function revealFolderInFileManager(folderPath: string): Promise<void> {
+  return invoke('reveal_folder', { sessionId: folderReference(folderPath) });
 }
 
 /** Open a file path in a specific external application */

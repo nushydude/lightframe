@@ -26,6 +26,7 @@ import {
   moveToTrash,
   overwriteWithCrop,
   readCurationMetadataForPaths,
+  revealFolderInFileManager,
   revealInExplorer,
   saveCroppedCopy,
   saveScaledCopy,
@@ -236,5 +237,14 @@ describe('folder session IPC boundary', () => {
   it('projector sync shares session/image reference without a raw path', async () => {
     await emitStateSync(source, 'main');
     expect(emit).toHaveBeenCalledWith('state-sync', { ...reference, source: 'main' });
+  });
+  it('revealFolderInFileManager uses the active folder session and rejects closed sessions', async () => {
+    await revealFolderInFileManager(snapshot.folderPath);
+    expect(invoke).toHaveBeenCalledWith('reveal_folder', { sessionId: 'session' });
+
+    await closeFolderSession('session');
+    await expect(revealFolderInFileManager(snapshot.folderPath)).rejects.toThrow(
+      'Folder session expired'
+    );
   });
 });

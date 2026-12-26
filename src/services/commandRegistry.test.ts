@@ -466,4 +466,47 @@ describe('createViewerCommands', () => {
       expect(command.icon, `command ${command.id} should have an icon`).toBeTruthy();
     }
   });
+
+  it('registers open-folder-in-file-manager and includes lightcommander keywords on reveal commands', async () => {
+    const revealCurrentFolder = vi.fn().mockResolvedValue(undefined);
+    const commands = createViewerCommands({
+      openFilePicker: vi.fn(),
+      openFolderPicker: vi.fn(),
+      goNext: vi.fn(),
+      goPrev: vi.fn(),
+      goFirst: vi.fn(),
+      goLast: vi.fn(),
+      toggleFullscreen: vi.fn().mockResolvedValue(undefined),
+      saveRotation: vi.fn().mockResolvedValue(undefined),
+      revealCurrentImage: vi.fn().mockResolvedValue(undefined),
+      revealCurrentFolder,
+      openCurrentImageInEditor: vi.fn().mockResolvedValue(undefined),
+      copyCurrentImage: vi.fn().mockResolvedValue(undefined),
+      copyCurrentImagePath: vi.fn().mockResolvedValue(undefined),
+      deleteCurrentImage: vi.fn().mockResolvedValue(undefined),
+      toggleProjector: vi.fn().mockResolvedValue(undefined),
+      enterCropMode: vi.fn(),
+      startSlideshow: vi.fn(),
+      toggleCompareMode: vi.fn(),
+      toggleMarkedCurrent: vi.fn(),
+      togglePerformanceTelemetry: vi.fn(),
+      resetPerformanceTelemetry: vi.fn(),
+    });
+
+    const revealImageCommand = commands.find((command) => command.id === 'reveal-in-folder');
+    const openFolderCommand = commands.find(
+      (command) => command.id === 'open-folder-in-file-manager'
+    );
+
+    expect(revealImageCommand?.keywords).toContain('lightcommander');
+    expect(openFolderCommand?.label).toBe('Open Current Folder in File Manager');
+    expect(openFolderCommand?.keywords).toContain('lightcommander');
+    expect(openFolderCommand?.isEnabled(useViewerStore.getState())).toBe(false);
+
+    useViewerStore.setState({ folderPath: 'C:/Images' });
+    expect(openFolderCommand?.isEnabled(useViewerStore.getState())).toBe(true);
+
+    await openFolderCommand?.run();
+    expect(revealCurrentFolder).toHaveBeenCalledTimes(1);
+  });
 });

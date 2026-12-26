@@ -652,10 +652,26 @@ pub async fn reveal_image(
     session_id: String,
     image_id: String,
 ) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
     let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| app.opener().reveal_item_in_dir(source(&op)?).map_err(|e| e.to_string()))
+        op.run(|| crate::file_manager::reveal_item(&app, Path::new(&source(&op)?)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn reveal_folder(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Authority>,
+    session_id: String,
+) -> Result<(), String> {
+    let op = operation(&state, &window, &session_id, Vec::new(), true, false)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        op.run(|| {
+            let root = op.authority.root(&op.window, &op.session_id)?;
+            crate::file_manager::reveal_item(&app, &root)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
