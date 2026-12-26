@@ -5,6 +5,7 @@ use std::process::Command;
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
+#[cfg(any(windows, test))]
 const LIGHTCOMMANDER_EXE_NAMES: [&str; 2] =
     ["LightCommander.exe", "lightcommander-windows-x64.exe"];
 
@@ -83,6 +84,7 @@ fn fallback_reveal_in_os(app: &AppHandle, target_path: &Path) -> Result<(), Stri
     }
 }
 
+#[cfg(any(windows, test))]
 fn extract_exe_from_command_line(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -110,6 +112,7 @@ fn extract_exe_from_command_line(raw: &str) -> Option<PathBuf> {
     trimmed.split_whitespace().next().filter(|token| !token.is_empty()).map(PathBuf::from)
 }
 
+#[cfg(any(windows, test))]
 fn strip_trailing_icon_index(value: &str) -> &str {
     if let Some((path_part, idx_part)) = value.rsplit_once(',') {
         if idx_part.trim().parse::<i32>().is_ok() {
@@ -119,6 +122,7 @@ fn strip_trailing_icon_index(value: &str) -> &str {
     value
 }
 
+#[cfg(any(windows, test))]
 fn extract_exe_from_display_icon(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -139,26 +143,26 @@ fn extract_exe_from_display_icon(raw: &str) -> Option<PathBuf> {
     (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
 }
 
+#[cfg(any(windows, test))]
 fn is_lightcommander_exe_name(path: &Path) -> bool {
-    let has_exe_ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-    if !has_exe_ext {
+    let file_name = path
+        .to_str()
+        .and_then(|raw| raw.rsplit(['\\', '/']).next())
+        .or_else(|| path.file_name().and_then(|name| name.to_str()));
+    let Some(file_name) = file_name else {
         return false;
-    }
-
-    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-        LIGHTCOMMANDER_EXE_NAMES.iter().any(|allowed| name.eq_ignore_ascii_case(allowed))
-    })
+    };
+    LIGHTCOMMANDER_EXE_NAMES.iter().any(|allowed| file_name.eq_ignore_ascii_case(allowed))
 }
 
+#[cfg(any(windows, test))]
 fn parse_backup_registered_exe(json_bytes: &[u8]) -> Option<PathBuf> {
     let value: serde_json::Value = serde_json::from_slice(json_bytes).ok()?;
     let registered = value.get("registered_exe")?.as_str()?.trim();
     (!registered.is_empty()).then(|| PathBuf::from(registered))
 }
 
+#[cfg(any(windows, test))]
 fn find_lightcommander_in_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     for dir in dirs {
         if !dir.is_absolute() {
