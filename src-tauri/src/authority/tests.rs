@@ -834,6 +834,7 @@ fn registered_command_surface_has_no_legacy_privileged_path_or_plugin_reveal_byp
         "copy_image_to_clipboard",
         "open_in_external_application",
         "reveal_image",
+        "reveal_folder",
         "watch_folder",
     ] {
         assert!(handler.contains(&format!("authority::commands::{command},")), "{command}");

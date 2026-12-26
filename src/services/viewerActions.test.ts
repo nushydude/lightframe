@@ -7,6 +7,7 @@ import {
   deleteImages,
   deleteCurrentImage,
   openCurrentImageInEditor,
+  revealCurrentFolder,
   revealCurrentImage,
   showTransferResultMessage,
   transferImagesToDestination,
@@ -29,6 +30,7 @@ const {
   copyImageToClipboardMock,
   moveToTrashMock,
   openInExternalApplicationMock,
+  revealFolderInFileManagerMock,
   revealInExplorerMock,
   transferImagesToFolderMock,
 } = vi.hoisted(() => ({
@@ -36,6 +38,7 @@ const {
   copyImageToClipboardMock: vi.fn(),
   moveToTrashMock: vi.fn(),
   openInExternalApplicationMock: vi.fn(),
+  revealFolderInFileManagerMock: vi.fn(),
   revealInExplorerMock: vi.fn(),
   transferImagesToFolderMock: vi.fn(),
 }));
@@ -74,6 +77,7 @@ vi.mock('./tauriCommands', () => ({
   getFileName: (path: string) => path.replace(/\\/g, '/').split('/').pop() ?? '',
   moveToTrash: moveToTrashMock,
   openInExternalApplication: openInExternalApplicationMock,
+  revealFolderInFileManager: revealFolderInFileManagerMock,
   revealInExplorer: revealInExplorerMock,
   transferImagesToFolder: transferImagesToFolderMock,
 }));
@@ -131,6 +135,26 @@ describe('viewerActions', () => {
         title: 'Reveal failed',
         kind: 'error',
         message: expect.stringContaining('Failed to reveal file:'),
+      })
+    );
+  });
+
+  it('reveals the current folder in the file manager and handles null or failure', async () => {
+    await expect(revealCurrentFolder(null)).resolves.toBeUndefined();
+    expect(revealFolderInFileManagerMock).not.toHaveBeenCalled();
+
+    revealFolderInFileManagerMock.mockResolvedValueOnce(undefined);
+    await expect(revealCurrentFolder('c:/images')).resolves.toBeUndefined();
+    expect(revealFolderInFileManagerMock).toHaveBeenCalledWith('c:/images');
+
+    revealFolderInFileManagerMock.mockRejectedValueOnce(new Error('folder open failed'));
+    await expect(revealCurrentFolder('c:/images')).resolves.toBeUndefined();
+
+    expect(useToastStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        title: 'Open folder failed',
+        kind: 'error',
+        message: expect.stringContaining('Failed to open folder:'),
       })
     );
   });

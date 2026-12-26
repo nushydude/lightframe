@@ -44,3 +44,4 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-001 | P2 | feature | rust-authority | M | done | Default to LightCommander instead of Explorer for file/folder reveal and Explorer-like operations when installed | 2026-12-26: Default to installed LightCommander for reveal_image and reveal_folder with OS file manager fallback |

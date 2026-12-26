@@ -10,6 +10,7 @@ import {
   getFileName,
   moveToTrash,
   openInExternalApplication,
+  revealFolderInFileManager,
   revealInExplorer,
   transferImagesToFolder,
 } from './tauriCommands';
@@ -141,6 +142,23 @@ export async function revealCurrentImage(currentImagePath: string | null): Promi
       title: 'Reveal failed',
       kind: 'error',
       message: `Failed to reveal file: ${err}`,
+    });
+  }
+}
+
+export async function revealCurrentFolder(folderPath: string | null): Promise<void> {
+  if (!folderPath) {
+    return;
+  }
+
+  try {
+    await revealFolderInFileManager(folderPath);
+  } catch (err) {
+    console.error('Failed to open folder in file manager:', err);
+    useToastStore.getState().pushToast({
+      title: 'Open folder failed',
+      kind: 'error',
+      message: `Failed to open folder: ${err}`,
     });
   }
 }

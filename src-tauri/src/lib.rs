@@ -5,6 +5,7 @@ mod authority;
 mod commands;
 mod curation;
 mod display_inhibition;
+mod file_manager;
 mod folder_index;
 mod folder_watcher;
 mod generated_cache_maintenance;
@@ -169,6 +170,7 @@ pub fn run() {
             authority::commands::copy_image_to_clipboard,
             authority::commands::open_in_external_application,
             authority::commands::reveal_image,
+            authority::commands::reveal_folder,
             authority::commands::get_exif_metadata,
             authority::commands::save_rotated_image,
             authority::commands::save_cropped_copy,
