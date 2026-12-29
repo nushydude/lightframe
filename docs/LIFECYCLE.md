@@ -15,7 +15,7 @@ for broad or release-bound work.
 [`ci.yml`](../.github/workflows/ci.yml) separately runs frontend quality, Rust quality,
 JavaScript advisory scanning of the pnpm lockfile, RustSec auditing of the Cargo lockfile, and
 Windows packaged-startup smoke. The Windows smoke job and tag release build both run the
-Windows generated-cleanup fixture suite before building. Current advisory jobs have no ignores. The local gate includes
+Windows generated-cleanup fixture suite before building. Advisory jobs stay ignore-free except for documented, upstream-blocked non-Windows exceptions tracked in BACKLOG.md (currently RUSTSEC-2026-0724 for Linux/BSD-only zbus in tauri-plugin-opener 2.7.3, tracked in BL-002). The local gate includes
 additional discovery/version/chunk/directive checks. It does not run the hosted advisory jobs
 or Windows startup smoke. Do not treat either local or branch-level green status as proof of a
 tagged release commit's complete checks.
