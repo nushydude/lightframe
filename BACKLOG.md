@@ -39,6 +39,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-002 | P2 | cleanup | release | S | open | Remove temporary RUSTSEC-2026-0724 Cargo audit ignore once tauri-plugin-opener upgrades zbus >= 6.9.0 | .github/workflows/ci.yml, docs/LIFECYCLE.md, src-tauri/Cargo.toml — RUSTSEC-2026-0724 affects Linux/BSD-only zbus 5.19.1 via tauri-plugin-opener 2.7.3 (unused on Windows); remove ignore after upstream tauri-plugin-opener 2.x upgrades zbus >= 6.9.0 or replace tauri-plugin-opener with native Windows Shell APIs |
 
 ## Completed
 

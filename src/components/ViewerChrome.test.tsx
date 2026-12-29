@@ -1076,30 +1076,48 @@ describe('ViewerChrome', () => {
   });
 
   it('does not mount compact bottom controls unless the compact breakpoint matches', () => {
-    useViewerStore.setState({
-      currentImagePath: 'C:/photo.jpg',
-      images: [
-        {
-          path: 'C:/photo1.jpg',
-          file_name: 'photo1.jpg',
-          extension: 'jpg',
-          size_bytes: 100,
-          modified_at: '1',
-        },
-        {
-          path: 'C:/photo2.jpg',
-          file_name: 'photo2.jpg',
-          extension: 'jpg',
-          size_bytes: 200,
-          modified_at: '2',
-        },
-      ],
-      currentIndex: 0,
-    });
+    const matchMediaSpy = vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query) =>
+        ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }) as unknown as MediaQueryList
+    );
 
-    render(<ViewerChrome {...defaultProps} />);
+    try {
+      useViewerStore.setState({
+        currentImagePath: 'C:/photo.jpg',
+        images: [
+          {
+            path: 'C:/photo1.jpg',
+            file_name: 'photo1.jpg',
+            extension: 'jpg',
+            size_bytes: 100,
+            modified_at: '1',
+          },
+          {
+            path: 'C:/photo2.jpg',
+            file_name: 'photo2.jpg',
+            extension: 'jpg',
+            size_bytes: 200,
+            modified_at: '2',
+          },
+        ],
+        currentIndex: 0,
+      });
 
-    expect(screen.queryByLabelText('More controls')).not.toBeInTheDocument();
+      render(<ViewerChrome {...defaultProps} />);
+
+      expect(screen.queryByLabelText('More controls')).not.toBeInTheDocument();
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 
   it('applies a curation filter from the toolbar menu', () => {
