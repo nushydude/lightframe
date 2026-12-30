@@ -210,4 +210,71 @@ describe('ContactSheetContextMenu', () => {
     fireEvent.click(screen.getAllByRole('menuitem', { name: 'Choose Folder...' })[1]);
     expect(onChooseTransferFolder).toHaveBeenCalledWith('move');
   });
+
+  it('renders touch-friendly presentation with header, count, close button, and backdrop', () => {
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <ContactSheetContextMenu
+        x={100}
+        y={100}
+        fileName="portrait.jpg"
+        isMarked={false}
+        isFavorite={false}
+        bulkTargetCount={1}
+        onClose={onClose}
+        onQuickPreview={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyFullPath={vi.fn()}
+        onCopyFilename={vi.fn()}
+        onToggleMark={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onRevealInExplorer={vi.fn()}
+        onOpenInEditor={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const compactMenu = screen.getByRole('menu', { name: 'Actions for portrait.jpg' });
+    expect(compactMenu).toHaveAttribute('data-presentation', 'pointer');
+    expect(compactMenu).not.toHaveClass('context-menu--touch');
+    expect(document.querySelector('.context-menu-backdrop')).toBeNull();
+
+    rerender(
+      <ContactSheetContextMenu
+        x={100}
+        y={100}
+        touchFriendly
+        fileName="portrait.jpg"
+        isMarked={false}
+        isFavorite={false}
+        bulkTargetCount={3}
+        onClose={onClose}
+        onQuickPreview={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyFullPath={vi.fn()}
+        onCopyFilename={vi.fn()}
+        onToggleMark={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onRevealInExplorer={vi.fn()}
+        onOpenInEditor={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const touchMenu = screen.getByRole('menu', { name: 'Actions for portrait.jpg' });
+    expect(touchMenu).toHaveAttribute('data-presentation', 'touch');
+    expect(touchMenu).toHaveClass('context-menu--touch');
+    expect(screen.getByText('portrait.jpg · 3 selected')).toBeInTheDocument();
+
+    const backdrop = document.querySelector('.contact-sheet-context-menu-backdrop');
+    expect(backdrop).not.toBeNull();
+    fireEvent.pointerDown(backdrop!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close actions menu' }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });

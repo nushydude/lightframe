@@ -74,6 +74,9 @@ import type { QuickDestination } from '../types/settings';
 import { CurationFilterMenu } from './CurationFilterMenu';
 import { ContactSheetContextMenu } from './ContactSheetContextMenu';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
+import { LongPressIndicator } from './LongPressIndicator';
+import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
+import { shouldUseTouchMenuPresentation } from '../services/longPress';
 import { AutoTagModeBar } from './AutoTagModeBar';
 import { BestShotModeBar } from './BestShotModeBar';
 import { DuplicateModeBar } from './DuplicateModeBar';
@@ -407,6 +410,7 @@ export function ContactSheet({
     x: number;
     y: number;
     result: ContactSheetSearchResult;
+    touchFriendly: boolean;
   } | null>(null);
   const { isProjectorOpen, refreshProjectorState } = useProjectorState();
 
@@ -1439,12 +1443,62 @@ export function ContactSheet({
     handleOpenInViewer(result);
   };
 
+  const resolveGridLongPressTarget = useCallback((event: PointerEvent) => {
+    const content = contentRef.current;
+    const target = event.target as HTMLElement | null;
+    if (!content || !target) {
+      return null;
+    }
+
+    const rect = content.getBoundingClientRect();
+    const localX = event.clientX - rect.left;
+    const localY = event.clientY - rect.top;
+    if (localX > content.clientWidth || localY > content.clientHeight) {
+      return null;
+    }
+
+    const gridItem = target.closest('.grid-item');
+    const imagePath = gridItem?.getAttribute('data-image-path');
+    if (!imagePath) {
+      return null;
+    }
+
+    return searchResultsRef.current.find((entry) => entry.image.path === imagePath) ?? null;
+  }, []);
+
+  const handleGridLongPress = useCallback(
+    ({ x, y, resolved }: { x: number; y: number; resolved: ContactSheetSearchResult }) => {
+      endMarqueeSession({ restoreSelection: Boolean(marqueeSessionRef.current?.active) });
+      contactSheetRootRef.current
+        ?.querySelectorAll('details[open]')
+        .forEach((menu) => ((menu as HTMLDetailsElement).open = false));
+      setTileContextMenu({
+        x,
+        y,
+        result: resolved,
+        touchFriendly: true,
+      });
+    },
+    [endMarqueeSession]
+  );
+
+  const { holdFeedback: longPressFeedback, shouldSuppressNativeContextMenu } =
+    useLongPressContextMenu({
+      enabled: !gridPreviewPath,
+      containerRef: contentRef,
+      resolveTarget: resolveGridLongPressTarget,
+      onLongPress: handleGridLongPress,
+    });
+
   const handleGridItemContextMenu = (
     event: MouseEvent<HTMLButtonElement>,
     result: ContactSheetSearchResult
   ) => {
     event.preventDefault();
     event.stopPropagation();
+    if (shouldSuppressNativeContextMenu()) {
+      return;
+    }
     contactSheetRootRef.current
       ?.querySelectorAll('details[open]')
       .forEach((menu) => ((menu as HTMLDetailsElement).open = false));
@@ -1452,6 +1506,7 @@ export function ContactSheet({
       x: event.clientX,
       y: event.clientY,
       result,
+      touchFriendly: shouldUseTouchMenuPresentation('contextmenu'),
     });
   };
 
@@ -2896,6 +2951,7 @@ export function ContactSheet({
           onCopyPath={(path) => copyCurrentImagePath(path)}
         />
       )}
+      <LongPressIndicator feedback={longPressFeedback} />
       {tileContextMenu &&
         (() => {
           const targetResult = tileContextMenu.result;
@@ -2909,6 +2965,7 @@ export function ContactSheet({
             <ContactSheetContextMenu
               x={tileContextMenu.x}
               y={tileContextMenu.y}
+              touchFriendly={tileContextMenu.touchFriendly}
               fileName={targetResult.image.file_name}
               isMarked={isTargetMarked}
               isFavorite={isTargetFavorite}

@@ -1,5 +1,6 @@
 import { renderHook, act } from '@testing-library/react';
 import { useZoomPan } from './useZoomPan';
+import { CANCEL_CANVAS_DRAG_EVENT } from '../services/longPress';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
@@ -148,6 +149,7 @@ describe('useZoomPan', () => {
     // Start drag
     act(() => {
       result.current.handleMouseDown({
+        button: 0,
         clientX: 100,
         clientY: 100,
         preventDefault: vi.fn(),
@@ -178,10 +180,70 @@ describe('useZoomPan', () => {
 
     act(() => {
       result.current.handleMouseDown({
+        button: 0,
         clientX: 100,
         clientY: 100,
         preventDefault: vi.fn(),
       } as any);
+    });
+    expect(result.current.isDragging).toBe(false);
+  });
+
+  it('should ignore non-primary buttons in handleMouseDown', () => {
+    act(() => {
+      useViewerStore.getState().setZoomLevel(2);
+    });
+
+    const { result } = renderHook(() => useZoomPan(containerRef));
+    const preventDefault = vi.fn();
+
+    act(() => {
+      result.current.handleMouseDown({
+        button: 2,
+        clientX: 100,
+        clientY: 100,
+        preventDefault,
+      } as any);
+    });
+
+    expect(result.current.isDragging).toBe(false);
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('should cancel dragging on CANCEL_CANVAS_DRAG_EVENT and window blur', () => {
+    act(() => {
+      useViewerStore.getState().setZoomLevel(2);
+    });
+
+    const { result } = renderHook(() => useZoomPan(containerRef));
+
+    act(() => {
+      result.current.handleMouseDown({
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        preventDefault: vi.fn(),
+      } as any);
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CANCEL_CANVAS_DRAG_EVENT));
+    });
+    expect(result.current.isDragging).toBe(false);
+
+    act(() => {
+      result.current.handleMouseDown({
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        preventDefault: vi.fn(),
+      } as any);
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
     });
     expect(result.current.isDragging).toBe(false);
   });

@@ -2250,6 +2250,60 @@ describe('ContactSheet', () => {
       }
     });
 
+    it('restores pre-drag selection when long-press triggers after a 5-10px pointer wobble', () => {
+      vi.useFakeTimers();
+      const sheet = setupMeasuredContactSheet(4, { width: 1_200, height: 500 });
+      try {
+        const tile0 = screen.getByRole('gridcell', { name: '0.jpg' });
+        const tile1 = screen.getByRole('gridcell', { name: '1.jpg' });
+
+        // Pre-select 0.jpg and 1.jpg via Ctrl+click
+        fireEvent.click(tile0, { ctrlKey: true });
+        fireEvent.click(tile1, { ctrlKey: true });
+        expect(tile0).toHaveAttribute('aria-selected', 'true');
+        expect(tile1).toHaveAttribute('aria-selected', 'true');
+
+        // Start hold inside col 0, row 0 ([50..190], [24..192]) and wobble 7px (>5px marquee threshold, <=10px long-press tolerance)
+        act(() => {
+          dispatchPointer(tile0, 'pointerdown', {
+            button: 0,
+            pointerId: 1,
+            isPrimary: true,
+            clientX: 80,
+            clientY: 60,
+          });
+          dispatchPointer(window, 'pointermove', {
+            pointerId: 1,
+            clientX: 87,
+            clientY: 60,
+          });
+        });
+
+        // Marquee briefly activates and overwrites selection to only 0.jpg
+        expect(screen.getByTestId('contact-sheet-marquee')).toBeInTheDocument();
+        expect(tile1).toHaveAttribute('aria-selected', 'false');
+
+        // Complete the 500ms hold -> marquee cancels, selection restores, touch context menu shows 2 selected
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+
+        expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+        expect(tile0).toHaveAttribute('aria-selected', 'true');
+        expect(tile1).toHaveAttribute('aria-selected', 'true');
+
+        const menu = screen.getByRole('menu', { name: 'Actions for 0.jpg' });
+        expect(menu).toHaveAttribute('data-presentation', 'touch');
+        expect(within(menu).getByRole('menuitem', { name: /Mark 2 selected/ })).toBeInTheDocument();
+        expect(
+          within(menu).getByRole('menuitem', { name: /Delete 2 selected/ })
+        ).toBeInTheDocument();
+      } finally {
+        sheet.restore();
+        vi.useRealTimers();
+      }
+    });
+
     it('cleans up active drag listeners and auto-scroll rAF on unmount', () => {
       const animationFrames = mockAnimationFrames();
       const sheet = setupMeasuredContactSheet(500, { width: 1_200, height: 500 });
@@ -3011,5 +3065,88 @@ describe('ContactSheet', () => {
     expect(screen.getAllByRole('gridcell')).toHaveLength(4);
 
     requestDetectFacesSpy.mockRestore();
+  });
+
+  it('opens touch-friendly context menu on grid tile long-press, suppresses trailing click, and allows marquee drag >10px', () => {
+    vi.useFakeTimers();
+    try {
+      const images = createContactSheetImages(3);
+      useViewerStore.setState({
+        currentIndex: 0,
+        viewMode: 'grid',
+        images,
+      });
+
+      const { container } = render(
+        <ContactSheet
+          onExitGridView={vi.fn(async () => true)}
+          onGoHome={() => undefined}
+          onOpenFile={() => undefined}
+          onOpenFolder={() => undefined}
+          onRefreshFolder={() => undefined}
+          onStartSlideshow={() => undefined}
+        />
+      );
+
+      const content = container.querySelector('.contact-sheet-content') as HTMLElement;
+      Object.defineProperty(content, 'clientWidth', { configurable: true, value: 800 });
+      Object.defineProperty(content, 'clientHeight', { configurable: true, value: 600 });
+      content.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          right: 800,
+          bottom: 600,
+          width: 800,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      const tile = screen.getByRole('gridcell', { name: '1.jpg' });
+
+      // Dragging >10px does not open context menu
+      act(() => {
+        fireEvent.pointerDown(tile, {
+          button: 0,
+          pointerId: 1,
+          isPrimary: true,
+          clientX: 100,
+          clientY: 100,
+        });
+        fireEvent.pointerMove(window, { pointerId: 1, clientX: 130, clientY: 100 });
+        vi.advanceTimersByTime(500);
+      });
+      expect(screen.queryByRole('menu', { name: 'Actions for 1.jpg' })).not.toBeInTheDocument();
+      fireEvent.pointerUp(window, { pointerId: 1, button: 0 });
+
+      // Stationary 500ms hold opens touch-friendly context menu
+      act(() => {
+        fireEvent.pointerDown(tile, {
+          button: 0,
+          pointerId: 2,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: 120,
+          clientY: 140,
+        });
+        vi.advanceTimersByTime(500);
+      });
+
+      const menu = screen.getByRole('menu', { name: 'Actions for 1.jpg' });
+      expect(menu).toHaveAttribute('data-presentation', 'touch');
+      expect(menu).toHaveClass('context-menu--touch');
+
+      // Releasing pointer and firing trailing click does NOT open Quick Preview
+      act(() => {
+        fireEvent.pointerUp(window, { pointerId: 2, button: 0 });
+        fireEvent.click(tile);
+      });
+      expect(screen.queryByRole('dialog', { name: /Quick preview/i })).not.toBeInTheDocument();
+      expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
