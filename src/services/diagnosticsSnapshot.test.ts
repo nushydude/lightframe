@@ -4,6 +4,7 @@ import type { CodecHealthReport } from './tauriCommands';
 import type { PerformanceTelemetrySnapshot } from './performanceTelemetry';
 import { DEFAULT_SETTINGS } from '../types/settings';
 import {
+  buildCrashReportText,
   buildDiagnosticsFileName,
   buildDiagnosticsSnapshot,
   serializeDiagnosticsSnapshot,
@@ -178,10 +179,205 @@ describe('diagnosticsSnapshot', () => {
     expect(snapshot.settings.performanceMode).toBe('fast');
     expect(snapshot.settings.slideshowDirection).toBe('reverse');
     expect(snapshot.settings.recentFoldersCount).toBe(1);
+    expect(snapshot.settings.persistedMarkedFoldersCount).toBe(0);
+    expect(snapshot.settings.persistedMarkedPathsTotal).toBe(0);
     expect(snapshot.currentImageMetadata?.format).toBe('JPEG');
     expect(snapshot.codecHealth?.entries[0]?.label).toBe('HEIF');
     expect(snapshot.probeErrors).toEqual({});
     expect(snapshot.telemetry.latencies.tileGeneration.currentMs).toBe(9);
+    expect(snapshot.aiStatus).toBeNull();
+    expect(snapshot.logs).toEqual({
+      frontendEntries: [],
+      backendTail: [],
+      lastPanic: null,
+      settingsQuarantineNotice: null,
+    });
+  });
+
+  it('populates persistedMarkedFolders counts, sanitized store errors, redacted aiStatus paths, logs, and tolerates {} mocks', () => {
+    const snapshot = buildDiagnosticsSnapshot({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: [
+          {
+            folderPath: 'C:/Photos/A',
+            markedPaths: ['C:/Photos/A/1.jpg', 'C:/Photos/A/2.jpg'],
+            updatedAt: 10,
+          },
+          {
+            folderPath: 'C:/Photos/B',
+            markedPaths: ['C:/Photos/B/3.jpg'],
+            updatedAt: 20,
+          },
+        ],
+      },
+      viewer: {
+        currentImagePath: null,
+        folderPath: null,
+        currentIndex: -1,
+        visibleImageCount: 0,
+        folderImageCount: 0,
+        viewMode: 'viewer',
+        zoomMode: 'fit',
+        zoomLevel: 1,
+        isFullscreen: false,
+        isSlideshowActive: false,
+        isFolderScanning: false,
+        curationFilter: 'all',
+        showPerformanceTelemetry: false,
+      },
+      codecHealth: null,
+      telemetry,
+      currentImageMetadata: null,
+      stores: {
+        settings: {
+          loadStatus: 'error',
+          loadError: 'Failed reading C:\\Users\\Alice\\settings.json',
+          saveStatus: 'idle',
+          saveError: null,
+        },
+        curation: {
+          loadStatus: 'loaded',
+          loadError: null,
+          mutationStatus: 'error',
+          mutationError: 'Failed writing /Users/alice/curation/00.json',
+          failedOperationKind: 'toggleFavorite',
+        },
+        editQueue: {
+          isRunning: false,
+          queuedCount: 0,
+          runningCount: 0,
+          completedCount: 1,
+          failedCount: 1,
+          canceledCount: 0,
+          failedErrors: ['Export failed for D:\\Pics\\out.jpg'],
+        },
+      },
+      aiStatus: {
+        ready: true,
+        semanticSearchReady: true,
+        faceDetectionReady: false,
+        cutoutReady: false,
+        modelInstalled: true,
+        textModelInstalled: true,
+        tokenizerInstalled: true,
+        faceModelInstalled: false,
+        cutoutModelInstalled: false,
+        runtimeInstalled: true,
+        modelId: 'clip',
+        modelName: 'CLIP',
+        modelPath: 'C:\\Users\\Alice Smith\\AppData\\Local\\com.lightframe.app\\ai\\clip.onnx',
+        runtimePath: 'C:\\Users\\Alice Smith\\AppData\\Local\\com.lightframe.app\\onnxruntime.dll',
+        modelSizeBytes: 100,
+        runtimeSizeBytes: 200,
+        expectedDownloadBytes: 0,
+        embeddingCacheSizeBytes: 0,
+        embeddingCacheEntries: 0,
+        totalDiskUsageBytes: 300,
+        executionProvider: 'CPU',
+        platformSupported: true,
+      },
+      logs: {
+        frontendEntries: [
+          {
+            id: 1,
+            timestamp: '2026-06-01T00:00:00.000Z',
+            level: 'error',
+            source: 'ErrorBoundary',
+            message: 'Boom',
+          },
+        ],
+        backendLogs: {
+          recentLines: ['[WARN] failed C:\\Users\\Alice\\img.jpg'],
+          lastPanic: {
+            timestamp: '2026-06-01T00:00:00Z',
+            version: '9.7.0',
+            thread: 'main',
+            location: 'src-tauri/src/lib.rs:10:1',
+            message: 'panic at C:\\Users\\Alice\\secret.jpg',
+            backtracePreview: 'frame 0',
+          },
+          settingsQuarantineNotice: 'Quarantined C:\\Users\\Alice\\settings.json',
+        },
+      },
+      probeErrors: {
+        diagnosticsLogs: 'ipc timeout',
+        aiStatus: 'ai unavailable',
+      },
+      windowLabel: 'main',
+      collectedAt: new Date('2026-06-01T00:00:00.000Z'),
+    });
+
+    expect(snapshot.settings.persistedMarkedFoldersCount).toBe(2);
+    expect(snapshot.settings.persistedMarkedPathsTotal).toBe(3);
+    expect(snapshot.stores.settings.loadError).toBe('Failed reading [redacted-path]');
+    expect(snapshot.stores.curation.mutationError).toBe('Failed writing [redacted-path]');
+    expect(snapshot.stores.curation.failedOperationKind).toBe('toggleFavorite');
+    expect(snapshot.stores.editQueue.failedErrors).toEqual(['Export failed for [redacted-path]']);
+    expect(snapshot.aiStatus?.modelPath).toBe('[redacted-path]');
+    expect(snapshot.aiStatus?.runtimePath).toBe('[redacted-path]');
+    expect(snapshot.logs.frontendEntries).toHaveLength(1);
+    expect(snapshot.logs.backendTail).toEqual(['[WARN] failed [redacted-path]']);
+    expect(snapshot.logs.lastPanic?.message).toBe('panic at [redacted-path]');
+    expect(snapshot.logs.settingsQuarantineNotice).toBe('Quarantined [redacted-path]');
+    expect(snapshot.probeErrors).toEqual({
+      diagnosticsLogs: 'ipc timeout',
+      aiStatus: 'ai unavailable',
+    });
+
+    // Empty {} IPC mock responses normalize cleanly to null/empty defaults
+    const emptyMockSnapshot = buildDiagnosticsSnapshot({
+      settings: DEFAULT_SETTINGS,
+      viewer: snapshot.viewer,
+      codecHealth: null,
+      telemetry,
+      currentImageMetadata: null,
+      aiStatus: {},
+      logs: { backendLogs: {} },
+      windowLabel: 'main',
+    });
+    expect(emptyMockSnapshot.aiStatus).toBeNull();
+    expect(emptyMockSnapshot.logs.backendTail).toEqual([]);
+    expect(emptyMockSnapshot.logs.lastPanic).toBeNull();
+    expect(emptyMockSnapshot.logs.settingsQuarantineNotice).toBeNull();
+  });
+
+  it('formats a sanitized crash report shared by ErrorBoundary and SettingsPanel', () => {
+    const report = buildCrashReportText({
+      error: new Error('Crash reading C:\\Users\\Alice\\photo.jpg'),
+      componentStack: 'at ImageCanvas (C:\\Users\\Alice\\src\\ImageCanvas.tsx:10)',
+      clientLogs: [
+        {
+          id: 1,
+          timestamp: '2026-06-01T00:00:00.000Z',
+          level: 'error',
+          source: 'ErrorBoundary',
+          message: 'Crash reading [redacted-path]',
+        },
+      ],
+      backendLogs: {
+        recentLines: ['[ERROR] [panic] panicked at C:\\Users\\Alice\\main.rs:1'],
+        lastPanic: {
+          timestamp: '2026-06-01T00:00:00Z',
+          version: '9.7.0',
+          thread: 'worker',
+          location: 'src/lib.rs:42:5',
+          message: 'unwrap failed',
+          backtracePreview: '0: foo',
+        },
+      },
+      telemetry,
+      windowLabel: 'main',
+      collectedAt: new Date('2026-06-01T00:00:00.000Z'),
+    });
+
+    expect(report).toContain('LightFrame Crash Report');
+    expect(report).toContain('Crash reading [redacted-path]');
+    expect(report).toContain('Component Stack:');
+    expect(report).toContain('Last Rust Panic');
+    expect(report).toContain('unwrap failed');
+    expect(report).toContain('[ERROR] [panic] panicked at [redacted-path]');
+    expect(report).not.toContain('C:\\Users\\Alice');
   });
 
   it('serializes snapshots as pretty JSON with a trailing newline', () => {

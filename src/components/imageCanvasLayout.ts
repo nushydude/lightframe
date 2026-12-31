@@ -2,7 +2,7 @@ import type { CSSProperties } from 'react';
 import type { NormalizedCropRect } from '../services/cropMath';
 import type { ImageMetadata } from '../types/image';
 import type { ZoomMode } from '../state/viewerStore';
-import { getPreviewClipPath } from './cropPreview';
+import { getPreviewClipPath, type CropPreviewLayout } from './cropPreview';
 
 export type ImageStyleOptions = {
   zoomMode: ZoomMode;
@@ -13,6 +13,7 @@ export type ImageStyleOptions = {
   isFullResolutionReady: boolean;
   metadata: ImageMetadata | null;
   pendingCropPreview: NormalizedCropRect | null;
+  cropPreviewLayout?: CropPreviewLayout | null;
   isCropMode: boolean;
 };
 
@@ -83,11 +84,16 @@ function applyPreviewDimensions(
 
 function applyCropPreviewStyle(
   style: CSSProperties,
-  { pendingCropPreview, isCropMode }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'isCropMode'>
+  {
+    pendingCropPreview,
+    cropPreviewLayout,
+    isCropMode,
+    rotation,
+  }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'cropPreviewLayout' | 'isCropMode' | 'rotation'>
 ): void {
   if (!pendingCropPreview || isCropMode) return;
 
-  style.clipPath = getPreviewClipPath(pendingCropPreview);
+  style.clipPath = getPreviewClipPath(pendingCropPreview, cropPreviewLayout, rotation);
   style.transformOrigin = 'center center';
 }
 
@@ -107,19 +113,26 @@ export type ImageBounds = {
   height: number;
 };
 
-/** Returns the visible image rectangle, correcting letterbox offsets in fit mode. */
+function isQuarterTurnRotation(rotation: number): boolean {
+  const normalized = (((Math.round(rotation / 90) * 90) % 360) + 360) % 360;
+  return normalized === 90 || normalized === 270;
+}
+
+/** Returns the visible image rectangle, correcting letterbox and cover offsets in fit/fill modes. */
 export function getRenderedImageBounds({
   containerRect,
   image,
   imageRect,
   metadata,
   zoomMode,
+  rotation = 0,
 }: {
   containerRect: DOMRect;
   image: HTMLImageElement;
   imageRect: DOMRect;
   metadata: ImageMetadata | null;
   zoomMode: ZoomMode;
+  rotation?: number;
 }): ImageBounds {
   const baseBounds = {
     left: imageRect.left - containerRect.left,
@@ -128,10 +141,13 @@ export function getRenderedImageBounds({
     height: imageRect.height,
   };
 
-  if (zoomMode !== 'fit') return baseBounds;
+  if (zoomMode !== 'fit' && zoomMode !== 'fill') return baseBounds;
 
-  const intrinsicWidth = image.naturalWidth || metadata?.width || 0;
-  const intrinsicHeight = image.naturalHeight || metadata?.height || 0;
+  const naturalWidth = image.naturalWidth || metadata?.width || 0;
+  const naturalHeight = image.naturalHeight || metadata?.height || 0;
+  const quarterTurn = isQuarterTurnRotation(rotation);
+  const intrinsicWidth = quarterTurn ? naturalHeight : naturalWidth;
+  const intrinsicHeight = quarterTurn ? naturalWidth : naturalHeight;
   if (
     intrinsicWidth <= 0 ||
     intrinsicHeight <= 0 ||
@@ -141,7 +157,10 @@ export function getRenderedImageBounds({
     return baseBounds;
   }
 
-  const scale = Math.min(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight);
+  const scale =
+    zoomMode === 'fill'
+      ? Math.max(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight)
+      : Math.min(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight);
   const width = intrinsicWidth * scale;
   const height = intrinsicHeight * scale;
 
@@ -150,5 +169,45 @@ export function getRenderedImageBounds({
     top: baseBounds.top + (imageRect.height - height) / 2,
     width,
     height,
+  };
+}
+
+export function getCropPreviewLayout({
+  containerRect,
+  imageRect,
+  renderedBounds,
+  rotation = 0,
+}: {
+  containerRect: DOMRect;
+  imageRect: DOMRect;
+  renderedBounds: ImageBounds;
+  rotation?: number;
+}): CropPreviewLayout {
+  if (isQuarterTurnRotation(rotation)) {
+    // CSS clip-path is evaluated in the element's pre-transform coordinate box.
+    // A 90/270deg rotation swaps width and height between pre-transform and post-transform rects.
+    const elementWidth = imageRect.height;
+    const elementHeight = imageRect.width;
+    const renderedWidth = renderedBounds.height;
+    const renderedHeight = renderedBounds.width;
+    return {
+      elementWidth,
+      elementHeight,
+      offsetLeftInElement: (elementWidth - renderedWidth) / 2,
+      offsetTopInElement: (elementHeight - renderedHeight) / 2,
+      renderedWidth,
+      renderedHeight,
+    };
+  }
+
+  const elementLeft = imageRect.left - containerRect.left;
+  const elementTop = imageRect.top - containerRect.top;
+  return {
+    elementWidth: imageRect.width,
+    elementHeight: imageRect.height,
+    offsetLeftInElement: renderedBounds.left - elementLeft,
+    offsetTopInElement: renderedBounds.top - elementTop,
+    renderedWidth: renderedBounds.width,
+    renderedHeight: renderedBounds.height,
   };
 }

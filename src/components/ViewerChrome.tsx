@@ -66,6 +66,7 @@ import {
   type ContextMenuTrigger,
 } from '../services/longPress';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
+import { replaceFileNameInPath } from '../services/exportPath';
 
 const loadExifPanel = () => import('./ExifPanel').then(({ ExifPanel }) => ({ default: ExifPanel }));
 const loadQualityExportMenu = () =>
@@ -963,7 +964,8 @@ export function ViewerChrome({
   };
 
   const prepareCroppedCopy = async (): Promise<PreparedCroppedCopy | null> => {
-    if (!currentImagePath || !cropRect) {
+    const effectiveCropRect = cropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
+    if (!currentImagePath || !effectiveCropRect) {
       return null;
     }
 
@@ -978,13 +980,13 @@ export function ViewerChrome({
     }
 
     const { width: imageWidth, height: imageHeight } = dimensions;
-    const pixelCropRect = normalizedToIntegerPixelRect(cropRect, imageWidth, imageHeight);
+    const pixelCropRect = normalizedToIntegerPixelRect(effectiveCropRect, imageWidth, imageHeight);
     const originalName = getFileName(currentImagePath);
     const dotIndex = originalName.lastIndexOf('.');
     const baseName = dotIndex >= 0 ? originalName.slice(0, dotIndex) : originalName;
     const extension = dotIndex >= 0 ? originalName.slice(dotIndex) : '';
     const outputGrant = await grantOutput(
-      currentImagePath.replace(originalName, `${baseName}-cropped${extension}`)
+      replaceFileNameInPath(currentImagePath, `${baseName}-cropped${extension}`)
     );
 
     if (!outputGrant) {
@@ -1052,7 +1054,8 @@ export function ViewerChrome({
   };
 
   const handleOverwriteCrop = async () => {
-    if (!currentImagePath || !cropRect) {
+    const effectiveCropRect = cropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
+    if (!currentImagePath || !effectiveCropRect) {
       return;
     }
 
@@ -1069,7 +1072,7 @@ export function ViewerChrome({
     try {
       const overwritten = await confirmAndOverwriteCrop({
         targetPath: currentImagePath,
-        cropRect,
+        cropRect: effectiveCropRect,
         rotationDegrees: rotation,
         dimensions,
       });

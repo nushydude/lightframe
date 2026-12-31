@@ -411,4 +411,81 @@ describe('useKeyboardShortcuts', () => {
     expect(useViewerStore.getState().zoomMode).toBe('fit');
     expect(closeSpy).not.toHaveBeenCalled();
   });
+
+  it('exits crop mode on Escape without resetting zoom or closing on a rapid second Escape', async () => {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(getCurrentWindow).mockReturnValue({
+      setFullscreen: vi.fn(),
+      setTitle: vi.fn(),
+      close: closeSpy,
+    } as never);
+    useViewerStore.setState({ zoomMode: 'actual' });
+    useViewerStore.getState().enterCropMode();
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+
+    expect(useViewerStore.getState().isCropMode).toBe(false);
+    expect(useViewerStore.getState().zoomMode).toBe('actual');
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+
+    expect(useViewerStore.getState().zoomMode).toBe('fit');
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useViewerStore.getState().enterCropMode();
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(useViewerStore.getState().isCropMode).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes Settings on Escape while Crop Mode is active without destroying cropRect', async () => {
+    const customCropRect = { x: 0.15, y: 0.2, width: 0.5, height: 0.4 };
+    useViewerStore.getState().enterCropMode();
+    useViewerStore.getState().updateCropRect(customCropRect);
+    useViewerStore.getState().setShowSettings(true);
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+
+    expect(useViewerStore.getState().showSettings).toBe(false);
+    expect(useViewerStore.getState().isCropMode).toBe(true);
+    expect(useViewerStore.getState().cropRect).toEqual(customCropRect);
+  });
 });

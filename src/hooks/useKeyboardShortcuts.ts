@@ -85,6 +85,7 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
           showSettings,
           showCommandPalette,
           isCompareMode: viewMode === 'compare',
+          isCropMode,
           loopSlideshow,
           zoomMode,
           setFullscreen,
@@ -96,6 +97,10 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
       )
         return;
 
+      if (showSettings || showCommandPalette) {
+        return;
+      }
+
       const cropResult = dispatchCropShortcut(e, {
         isCropMode,
         cropRect: useViewerStore.getState().cropRect,
@@ -103,7 +108,12 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
         applyCropPreview,
         exitCropMode,
       });
-      if (cropResult !== 'unmatched') return;
+      if (cropResult !== 'unmatched') {
+        if (e.key === 'Escape') {
+          lastUnhandledEscapeAtRef.current = null;
+        }
+        return;
+      }
 
       if (
         dispatchCompareShortcut(e, {

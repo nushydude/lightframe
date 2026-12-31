@@ -265,7 +265,14 @@ pub(crate) fn get_or_compute_embedding(
     let thumb_image = load_bounded_thumbnail(image_path, ctx.thumbnail_cache_dir)?;
     let active_encoder = encoder.as_mut().ok_or_else(|| "Encoder not initialized".to_string())?;
     let embedding = active_encoder.embed_image(&thumb_image, handle)?;
-    let _ = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding);
+    if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+        crate::logging::warn!(
+            "ai",
+            "Failed to cache CLIP embedding for '{}': {}",
+            crate::logging::redact_path(image_path),
+            err
+        );
+    }
     Ok(embedding)
 }
 

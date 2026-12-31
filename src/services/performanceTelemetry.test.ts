@@ -212,11 +212,30 @@ describe('performanceTelemetry', () => {
     expect(snapshot.queues.thumbnailQueueDepth).toBe(0);
   });
 
-  it('stays no-op while disabled', () => {
+  it('records telemetry by default on startup without toggling the overlay', () => {
+    let currentTime = 10;
+    vi.spyOn(performance, 'now').mockImplementation(() => currentTime);
+
+    expect(getPerformanceTelemetrySnapshot().enabled).toBe(true);
+    const span = startPerformanceSpan('previewGeneration');
+    currentTime = 24;
+    expect(span.end()).toBe(14);
+    recordThumbnailCacheHit();
+
+    const snapshot = getPerformanceTelemetrySnapshot();
+    expect(snapshot.enabled).toBe(true);
+    expect(snapshot.latencies.previewGeneration.currentMs).toBe(14);
+    expect(snapshot.caches.thumbnail.hits).toBe(1);
+  });
+
+  it('stays no-op when explicitly disabled via setPerformanceTelemetryEnabled(false)', () => {
     const nowSpy = vi.spyOn(performance, 'now');
     nowSpy.mockReturnValue(100);
 
+    setPerformanceTelemetryEnabled(false);
     const span = startPerformanceSpan('previewGeneration');
+    recordThumbnailCacheHit();
+    setThumbnailQueueDepthTelemetry(5);
 
     expect(span.end()).toBeNull();
 

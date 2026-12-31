@@ -60,9 +60,10 @@ pub(crate) fn ensure_cache_root(cache_root: &Path, cleanup: Cleanup) -> bool {
             true
         }
         Err(error) => {
-            eprintln!(
-                "Warning: generated image cache unavailable at '{}': {}",
-                cache_root.display(),
+            crate::logging::warn!(
+                "cache_maintenance",
+                "Generated image cache unavailable at '{}': {}",
+                crate::logging::redact_path(cache_root),
                 error
             );
             false

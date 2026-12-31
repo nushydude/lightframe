@@ -415,7 +415,10 @@ impl ImageSource {
         #[cfg(not(test))]
         let skip_cleanup = false;
         if skip_cleanup || self.delete_original_on_close().is_err() {
-            eprintln!("Edited image saved; recovery cleanup failed and the original recovery file was retained.");
+            crate::logging::warn!(
+                "image_resource_policy",
+                "Edited image saved; recovery cleanup failed and the original recovery file was retained."
+            );
         }
         Ok(())
     }

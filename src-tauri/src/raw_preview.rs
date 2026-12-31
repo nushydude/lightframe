@@ -763,7 +763,7 @@ pub(crate) fn embedded_preview(
     });
     if let Err(error) = &result {
         image_resource_policy::record_rejection(operation);
-        eprintln!("Bounded RAW preview rejected: {error}");
+        crate::logging::warn!("raw_preview", "Bounded RAW preview rejected: {error}");
     }
     result
 }

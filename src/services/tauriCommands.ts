@@ -385,6 +385,53 @@ export async function saveDiagnosticsSnapshot(content: string): Promise<boolean>
   return invoke('save_diagnostics_snapshot', { content });
 }
 
+export type ClientLogLevel = 'error' | 'warn' | 'info';
+
+export interface LogClientEventPayload {
+  level: ClientLogLevel;
+  source: string;
+  message: string;
+  context?: string | null;
+}
+
+export interface LastPanicSummary {
+  timestamp: string;
+  version: string;
+  thread: string;
+  location: string;
+  message: string;
+  backtracePreview: string;
+}
+
+export interface DiagnosticsLogsPayload {
+  logDir?: string | null;
+  recentLines: string[];
+  lastPanic: LastPanicSummary | null;
+  settingsQuarantineNotice?: string | null;
+}
+
+/** Forward a sanitized frontend log event to the Rust rotating log file */
+export async function logClientEvent(payload: LogClientEventPayload): Promise<void> {
+  return invoke<void>('log_client_event', {
+    level: payload.level,
+    source: payload.source,
+    message: payload.message,
+    context: payload.context ?? null,
+  });
+}
+
+/** Read bounded recent Rust log lines and last panic summary for Diagnostics */
+export async function getDiagnosticsLogs(maxLines?: number): Promise<DiagnosticsLogsPayload> {
+  return invoke<DiagnosticsLogsPayload>('get_diagnostics_logs', {
+    maxLines: maxLines ?? null,
+  });
+}
+
+/** Open the application logs folder in the OS file manager */
+export async function openLogsFolder(): Promise<void> {
+  return invoke<void>('open_logs_folder');
+}
+
 /** Read curation metadata only for the supplied active-folder or startup paths. */
 export async function readCurationMetadataForPaths(
   filePaths: string[]

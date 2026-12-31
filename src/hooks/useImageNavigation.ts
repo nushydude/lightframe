@@ -31,6 +31,11 @@ import {
   setNextImageSelectionKind,
 } from '../services/performanceTelemetry';
 import { getPersistedMarkedPathsForFolder } from '../services/markedSelectionPersistence';
+import {
+  beginMarkedSelectionHydration,
+  completeMarkedSelectionHydration,
+  isMarkedSelectionHydrated,
+} from '../services/markedSelectionHydration';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { useShallow } from 'zustand/react/shallow';
@@ -182,6 +187,13 @@ function getNow(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+function resolveSnapshotFilePath(snapshot: FolderSessionSnapshot): string | undefined {
+  return (
+    snapshot.images.find((image) => image.image_id === snapshot.selectedImageId)?.path ??
+    snapshot.images[0]?.path
+  );
+}
+
 /** A superseded native open cannot replace the live viewer session. */
 export async function discardOpenedSession(snapshot: FolderSessionSnapshot) {
   // A newer request may reuse this session; leave its installed identities intact.
@@ -229,6 +241,7 @@ export async function installOpenedSession(
   state.setMarkedPaths(
     getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, snapshot.folderPath)
   );
+  completeMarkedSelectionHydration(snapshot.folderPath);
   rememberOpenedFolder(snapshot.folderPath);
   void useCurationStore
     .getState()
@@ -501,6 +514,7 @@ export function useImageNavigation() {
           preferredIndex: 0,
           preferredPath: null,
         });
+        completeMarkedSelectionHydration(nextFolderPath);
         setFolderPath(nextFolderPath);
         clearPendingFolderOpenTelemetry(loadGeneration);
         return false;
@@ -523,6 +537,7 @@ export function useImageNavigation() {
       setMarkedPaths(
         getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, nextFolderPath)
       );
+      completeMarkedSelectionHydration(nextFolderPath);
       setFolderPath(nextFolderPath);
       recordFolderOpenReconcileTelemetry(getNow() - reconcileStartedAt);
 
@@ -586,6 +601,42 @@ export function useImageNavigation() {
     [applyFolderImages, isCurrentGeneration, scanIndexedFolder, setError, setFolderScanning]
   );
 
+  const hydrateMarkedSelectionForFolder = useCallback(
+    (targetFolderPath: string, options?: { mergeLiveMarks?: boolean }) => {
+      const persisted = getPersistedMarkedPathsForFolder(
+        useSettingsStore.getState().settings,
+        targetFolderPath
+      );
+      const nextPaths = options?.mergeLiveMarks
+        ? [...persisted, ...useViewerStore.getState().markedPaths]
+        : persisted;
+      setMarkedPaths(nextPaths);
+      completeMarkedSelectionHydration(targetFolderPath);
+    },
+    [setMarkedPaths]
+  );
+
+  const hydratePartialMarkedSelectionOnScanError = useCallback(
+    (targetFolderPath: string) => {
+      const persisted = getPersistedMarkedPathsForFolder(
+        useSettingsStore.getState().settings,
+        targetFolderPath
+      );
+      const liveMarks = useViewerStore.getState().markedPaths;
+      setMarkedPaths([...persisted, ...liveMarks]);
+      const visibleKeys = new Set(
+        useViewerStore.getState().images.map((image) => normalizePathKey(image.path))
+      );
+      const allPersistedVisible = persisted.every((path) =>
+        visibleKeys.has(normalizePathKey(path))
+      );
+      if (allPersistedVisible) {
+        completeMarkedSelectionHydration(targetFolderPath);
+      }
+    },
+    [setMarkedPaths]
+  );
+
   const scanFolderForImage = useCallback(
     async (loadGeneration: number, filePath: string, parentFolder: string) => {
       try {
@@ -611,13 +662,12 @@ export function useImageNavigation() {
             { replace: true }
           )
           .catch(() => undefined);
-        setMarkedPaths(
-          getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
-        );
+        hydrateMarkedSelectionForFolder(parentFolder, { mergeLiveMarks: true });
         setFolderPath(parentFolder);
       } catch (err) {
         console.error('Failed to scan folder:', err);
         if (isCurrentGeneration(loadGeneration)) {
+          hydratePartialMarkedSelectionOnScanError(parentFolder);
           setError(`Failed to scan folder: ${err}`);
         }
       } finally {
@@ -634,13 +684,15 @@ export function useImageNavigation() {
       applyFolderImages,
       emptyFolderOpenMessage,
       setFolderPath,
-      setMarkedPaths,
+      hydrateMarkedSelectionForFolder,
+      hydratePartialMarkedSelectionOnScanError,
     ]
   );
 
   const loadImageFile = useCallback(
     async (filePath?: string, scanInBackground = false) => {
       const loadGeneration = beginLoadGeneration();
+      let startedParentFolder: string | null = null;
 
       try {
         const snapshot = await openFileSession(filePath);
@@ -649,12 +701,16 @@ export function useImageNavigation() {
           await discardOpenedSession(snapshot);
           return;
         }
-        useViewerStore.getState().setSession(snapshot);
-        filePath =
-          snapshot.images.find((image) => image.image_id === snapshot.selectedImageId)?.path ??
-          snapshot.images[0]?.path;
-        if (!filePath) return;
+        const resolvedFilePath = resolveSnapshotFilePath(snapshot);
+        if (!resolvedFilePath) {
+          await discardOpenedSession(snapshot);
+          return;
+        }
         const parentFolder = snapshot.folderPath;
+        startedParentFolder = parentFolder;
+        beginMarkedSelectionHydration(parentFolder);
+        useViewerStore.getState().setSession(snapshot);
+        filePath = resolvedFilePath;
         setNextImageSelectionKind(scanInBackground ? 'startup-open' : 'open-image');
         setCurrentImage(
           filePath,
@@ -678,9 +734,7 @@ export function useImageNavigation() {
           )
           .catch(() => undefined);
         if (!snapshot.needsRefresh) {
-          setMarkedPaths(
-            getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
-          );
+          hydrateMarkedSelectionForFolder(parentFolder, { mergeLiveMarks: true });
           setFolderScanning(false);
           return;
         }
@@ -693,6 +747,9 @@ export function useImageNavigation() {
         }
       } catch (err) {
         if (isCurrentGeneration(loadGeneration)) {
+          if (startedParentFolder) {
+            hydratePartialMarkedSelectionOnScanError(startedParentFolder);
+          }
           setError(`Could not open image: ${err}`);
         }
       }
@@ -705,7 +762,8 @@ export function useImageNavigation() {
       setError,
       setFolderScanning,
       setViewMode,
-      setMarkedPaths,
+      hydrateMarkedSelectionForFolder,
+      hydratePartialMarkedSelectionOnScanError,
     ]
   );
 
@@ -740,6 +798,7 @@ export function useImageNavigation() {
         setFolderScanning(true);
         const snapshot = await openCurrentFolderSession(nextFolderPath, loadGeneration);
         if (!snapshot) return;
+        beginMarkedSelectionHydration(snapshot.folderPath);
         useViewerStore.getState().setSession(snapshot);
         nextFolderPath = snapshot.folderPath;
         setViewMode('viewer');
@@ -854,6 +913,9 @@ export function useImageNavigation() {
           preferredPath: snapshot.previousImagePath,
           preserveLiveSelection: true,
         });
+        if (!isMarkedSelectionHydrated(snapshot.activeFolderPath)) {
+          hydrateMarkedSelectionForFolder(snapshot.activeFolderPath, { mergeLiveMarks: true });
+        }
         if (loadDiscoveredCuration) {
           void useCurationStore
             .getState()
@@ -882,6 +944,7 @@ export function useImageNavigation() {
       setFolderScanning,
       applyActiveSortOrder,
       applyFolderImages,
+      hydrateMarkedSelectionForFolder,
     ]
   );
 
@@ -927,6 +990,9 @@ export function useImageNavigation() {
           preferredPath: snapshot.previousImagePath,
           preserveLiveSelection: true,
         });
+        if (!isMarkedSelectionHydrated(snapshot.activeFolderPath)) {
+          hydrateMarkedSelectionForFolder(snapshot.activeFolderPath, { mergeLiveMarks: true });
+        }
 
         if (discoveredPaths.length > 0) {
           void useCurationStore
@@ -950,6 +1016,7 @@ export function useImageNavigation() {
       applyActiveSortOrder,
       applyFolderImages,
       beginLoadGeneration,
+      hydrateMarkedSelectionForFolder,
       isCurrentGeneration,
       refreshFolderFromDisk,
       setFolderScanning,

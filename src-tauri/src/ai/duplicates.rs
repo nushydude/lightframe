@@ -261,7 +261,14 @@ fn index_candidate_for_duplicates(
         Err(_) => return Err(CandidateIndexError::Skip),
     };
 
-    let _ = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding);
+    if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+        crate::logging::warn!(
+            "ai",
+            "Failed to cache CLIP embedding for '{}': {}",
+            crate::logging::redact_path(candidate_path),
+            err
+        );
+    }
     Ok(IndexedDuplicateCandidate {
         path_buf: candidate_path.to_path_buf(),
         path: candidate_path.to_string_lossy().into_owned(),

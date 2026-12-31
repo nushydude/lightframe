@@ -53,7 +53,13 @@ import {
   shouldDeferFullResolutionForTiledCandidate,
   shouldUseTiledRenderer,
 } from './tiledRenderer';
-import { getRenderedImageBounds, getImageStyle, type ImageBounds } from './imageCanvasLayout';
+import {
+  getCropPreviewLayout,
+  getRenderedImageBounds,
+  getImageStyle,
+  type ImageBounds,
+} from './imageCanvasLayout';
+import type { CropPreviewLayout } from './cropPreview';
 import { getAdjacentPreloadPlan, type NavigationDirection } from './imageCanvasPreload';
 
 type ImageCanvasProps = {
@@ -137,6 +143,7 @@ export function ImageCanvas({
     zoomLevel: 1,
   });
   const [imageBounds, setImageBounds] = useState<ImageBounds | null>(null);
+  const [cropPreviewLayout, setCropPreviewLayout] = useState<CropPreviewLayout | null>(null);
   const currentImagePath = useViewerStore((state) => state.currentImagePath);
   const animation = useAnimationPlayback(currentImagePath);
   const zoomMode = useViewerStore((state) => state.zoomMode);
@@ -1106,43 +1113,6 @@ export function ImageCanvas({
     event.stopPropagation();
   }, []);
 
-  const updateImageBounds = useCallback(() => {
-    const container = containerRef.current;
-    const image = imgRef.current;
-    if (!container || !image) {
-      setImageBounds(null);
-      return;
-    }
-
-    const containerRect = container.getBoundingClientRect();
-    const imageRect = image.getBoundingClientRect();
-    setImageBounds(
-      getRenderedImageBounds({
-        containerRect,
-        image,
-        imageRect,
-        metadata,
-        zoomMode,
-      })
-    );
-  }, [metadata, zoomMode]);
-
-  useEffect(() => {
-    updateImageBounds();
-    window.addEventListener('resize', updateImageBounds);
-    return () => window.removeEventListener('resize', updateImageBounds);
-  }, [
-    updateImageBounds,
-    currentImagePath,
-    zoomMode,
-    zoomLevel,
-    panX,
-    panY,
-    rotation,
-    pendingCropPreview,
-    isCropMode,
-  ]);
-
   const hasActiveAnalysisHud = useViewerAnalysisStore(
     (state) =>
       state.showHistogram ||
@@ -1151,6 +1121,107 @@ export function ImageCanvas({
       state.showLoupe ||
       state.showLookPreview
   );
+  const needsLayoutMeasurement =
+    !isTiledRendererActive &&
+    Boolean(imageSrc) &&
+    (isCropMode || hasActiveAnalysisHud || Boolean(pendingCropPreview));
+
+  const updateImageBounds = useCallback(() => {
+    if (!needsLayoutMeasurement) {
+      return;
+    }
+    const container = containerRef.current;
+    const image = imgRef.current;
+    if (!container || !image) {
+      setImageBounds((prev) => (prev === null ? prev : null));
+      setCropPreviewLayout((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    const imageRect = image.getBoundingClientRect();
+    const renderedBounds = getRenderedImageBounds({
+      containerRect,
+      image,
+      imageRect,
+      metadata,
+      zoomMode,
+      rotation,
+    });
+    const nextCropPreviewLayout = getCropPreviewLayout({
+      containerRect,
+      imageRect,
+      renderedBounds,
+      rotation,
+    });
+    setImageBounds((prev) =>
+      prev &&
+      prev.left === renderedBounds.left &&
+      prev.top === renderedBounds.top &&
+      prev.width === renderedBounds.width &&
+      prev.height === renderedBounds.height
+        ? prev
+        : renderedBounds
+    );
+    setCropPreviewLayout((prev) =>
+      prev &&
+      prev.elementWidth === nextCropPreviewLayout.elementWidth &&
+      prev.elementHeight === nextCropPreviewLayout.elementHeight &&
+      prev.offsetLeftInElement === nextCropPreviewLayout.offsetLeftInElement &&
+      prev.offsetTopInElement === nextCropPreviewLayout.offsetTopInElement &&
+      prev.renderedWidth === nextCropPreviewLayout.renderedWidth &&
+      prev.renderedHeight === nextCropPreviewLayout.renderedHeight
+        ? prev
+        : nextCropPreviewLayout
+    );
+  }, [metadata, needsLayoutMeasurement, rotation, zoomMode]);
+
+  const updateImageBoundsRef = useRef(updateImageBounds);
+  updateImageBoundsRef.current = updateImageBounds;
+
+  useEffect(() => {
+    if (!needsLayoutMeasurement) {
+      return;
+    }
+    const handleResize = () => {
+      updateImageBoundsRef.current();
+    };
+    window.addEventListener('resize', handleResize);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    if (resizeObserver) {
+      if (containerRef.current) {
+        resizeObserver.observe(containerRef.current);
+      }
+      if (imgRef.current) {
+        resizeObserver.observe(imgRef.current);
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
+    };
+  }, [currentImagePath, imageSrc, isTiledRendererActive, needsLayoutMeasurement]);
+
+  useEffect(() => {
+    if (!needsLayoutMeasurement) {
+      return;
+    }
+    updateImageBounds();
+  }, [
+    updateImageBounds,
+    needsLayoutMeasurement,
+    currentImagePath,
+    imageSrc,
+    isTiledRendererActive,
+    zoomMode,
+    zoomLevel,
+    panX,
+    panY,
+    rotation,
+    pendingCropPreview,
+    isCropMode,
+  ]);
   const lookAdjustments = useViewerAnalysisStore((state) => state.lookAdjustments);
   const lookPreviewFilter = useMemo(
     () => buildLookPreviewFilter(lookAdjustments),
@@ -1173,6 +1244,7 @@ export function ImageCanvas({
     isFullResolutionReady,
     metadata,
     pendingCropPreview,
+    cropPreviewLayout,
     isCropMode,
   });
   const imageStyle = lookPreviewFilter

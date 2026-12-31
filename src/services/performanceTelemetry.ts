@@ -274,7 +274,7 @@ function createGaugeState(): Record<GaugeKey, number> {
 
 function createInitialState(): InternalTelemetryState {
   return {
-    enabled: false,
+    enabled: true,
     appStartedAt: now(),
     startupMetricRecorded: false,
     nextImageSelectionKind: null,
@@ -595,6 +595,7 @@ export function isPerformanceTelemetryEnabled(): boolean {
   return state.enabled;
 }
 
+// fallow-ignore-next-line unused-export -- explicit kill-switch and test hook retained after decoupling from overlay visibility
 export function setPerformanceTelemetryEnabled(enabled: boolean): void {
   if (state.enabled === enabled) {
     return;
