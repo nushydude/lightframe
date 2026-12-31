@@ -56,3 +56,6 @@ tauri-plugin-process = "2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+debug = "line-tables-only"

@@ -71,6 +71,9 @@ fn combine_preview_candidates<T>(
     if errors.len() == 2 {
         return Err(format!("Failed to check stable and preview feeds: {}", errors.join("; ")));
     }
+    if let Some(partial_error) = errors.first() {
+        crate::logging::warn!("updater", "Partial update channel failure: {partial_error}");
+    }
 
     select_newest_update(current_version, candidates)
 }

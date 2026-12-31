@@ -59,8 +59,9 @@ mod imp {
             let exe_path = match std::env::current_exe() {
                 Ok(path) => path,
                 Err(error) => {
-                    eprintln!(
-                        "Warning: failed to repair LightFrame shortcut icons: failed to resolve current executable: {}",
+                    crate::logging::warn!(
+                        "shortcuts",
+                        "Failed to repair LightFrame shortcut icons: failed to resolve current executable: {}",
                         error
                     );
                     return;
@@ -85,7 +86,11 @@ mod imp {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    eprintln!("Warning: failed to repair LightFrame shortcut icons: {}", error);
+                    crate::logging::warn!(
+                        "shortcuts",
+                        "Failed to repair LightFrame shortcut icons: {}",
+                        error
+                    );
                 }
             }
         });
@@ -110,14 +115,20 @@ mod imp {
         }
 
         if repaired > 0 {
-            eprintln!("Repaired {} LightFrame shortcut icon reference(s).", repaired);
+            crate::logging::info!(
+                "shortcuts",
+                "Repaired {} LightFrame shortcut icon reference(s).",
+                repaired
+            );
             notify_shell_icon_cache_changed();
         }
         if !failures.is_empty() {
-            eprintln!("Warning: some LightFrame shortcut icons could not be repaired:");
-            for failure in failures {
-                eprintln!("  {}", failure);
-            }
+            crate::logging::warn!(
+                "shortcuts",
+                "Some LightFrame shortcut icons could not be repaired ({}): {}",
+                failures.len(),
+                failures.join("; ")
+            );
             return Ok(false);
         }
 

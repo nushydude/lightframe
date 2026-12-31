@@ -661,7 +661,7 @@ fn open_image_with_resource_limits(
     operation: image_resource_policy::OperationClass,
 ) -> Result<image::DynamicImage, String> {
     crate::media_executor::checkpoint()?;
-    let decoder = image_resource_policy::decoder_for_source(source, operation)
+    let mut decoder = image_resource_policy::decoder_for_source(source, operation)
         .map_err(|error| format!("Failed to inspect image: {error}"))?;
     let (width, height) = decoder.dimensions();
     image_resource_policy::validate_decoder_memory_with_source(
@@ -672,8 +672,10 @@ fn open_image_with_resource_limits(
         operation,
     )
     .map_err(|error| policy_error(operation, error))?;
-    let image = image::DynamicImage::from_decoder(decoder)
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("Failed to decode image: {error}"))?;
+    image.apply_orientation(orientation);
     crate::media_executor::checkpoint()?;
     Ok(image)
 }
@@ -2040,11 +2042,9 @@ pub(crate) fn transfer_images_to_folder_blocking(
     ImageTransferResult { successes, failures }
 }
 
-/// Copy an image file to the OS clipboard
-fn copy_image_to_clipboard_blocking(file_path: String) -> Result<(), String> {
-    let path = Path::new(&file_path);
+fn decode_image_for_clipboard(path: &Path) -> Result<image::RgbaImage, String> {
     if !path.is_file() {
-        return Err(format!("'{}' is not a valid file", file_path));
+        return Err(format!("'{}' is not a valid file", path.display()));
     }
     let source = image_resource_policy::ImageSource::open(
         path,
@@ -2053,7 +2053,13 @@ fn copy_image_to_clipboard_blocking(file_path: String) -> Result<(), String> {
     .map_err(|error| policy_error(image_resource_policy::OperationClass::Clipboard, error))?;
     let img =
         open_image_with_resource_limits(&source, image_resource_policy::OperationClass::Clipboard)?;
-    let rgba = img.into_rgba8();
+    Ok(img.into_rgba8())
+}
+
+/// Copy an image file to the OS clipboard
+fn copy_image_to_clipboard_blocking(file_path: String) -> Result<(), String> {
+    let path = Path::new(&file_path);
+    let rgba = decode_image_for_clipboard(path)?;
     let (width, height) = rgba.dimensions();
     let image_data = arboard::ImageData {
         width: width as usize,
@@ -2168,13 +2174,15 @@ fn save_rotated_image_blocking(file_path: String, rotation_degrees: i32) -> Resu
                 source.encoded_len(),
             )
             .map_err(|error| policy_error(image_resource_policy::OperationClass::Rotate, error))?;
-            match save_lossless_jpeg_rotation(&source, path, rotation_degrees) {
+            match try_lossless_jpeg_rotation(&source, path, rotation_degrees) {
                 Err(lossless_error) => {
                     crate::media_executor::checkpoint()?;
-                    eprintln!(
-                    "Lossless JPEG rotation failed for '{}': {}. Falling back to pixel re-encode.",
-                    file_path, lossless_error
-                );
+                    crate::logging::warn!(
+                        "commands",
+                        "Lossless JPEG rotation failed for '{}': {}. Falling back to pixel re-encode.",
+                        crate::logging::redact_path(path),
+                        lossless_error
+                    );
                     save_rotated_image_by_reencoding(
                         source,
                         path,
@@ -2183,7 +2191,17 @@ fn save_rotated_image_blocking(file_path: String, rotation_degrees: i32) -> Resu
                         metadata.as_deref(),
                     )
                 }
-                Ok(temp_path) => {
+                Ok(None) => {
+                    crate::media_executor::checkpoint()?;
+                    save_rotated_image_by_reencoding(
+                        source,
+                        path,
+                        rotation_degrees,
+                        "rotation",
+                        metadata.as_deref(),
+                    )
+                }
+                Ok(Some(temp_path)) => {
                     restore_normal_orientation(
                         metadata.as_deref(),
                         &temp_path,
@@ -2215,13 +2233,16 @@ pub async fn save_rotated_image(
         .await
 }
 
-fn save_lossless_jpeg_rotation(
+fn try_lossless_jpeg_rotation(
     source: &image_resource_policy::ImageSource,
     path: &Path,
     rotation_degrees: i32,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     let operation = image_resource_policy::OperationClass::Rotate;
     let jpeg_bytes = source.read_bytes().map_err(|error| policy_error(operation, error))?;
+    if has_non_normal_exif_orientation(&jpeg_bytes) {
+        return Ok(None);
+    }
     let rotated_bytes = try_lossless_jpeg_rotation_bytes(&jpeg_bytes, rotation_degrees)?;
     crate::media_executor::checkpoint()?;
     let temp_path = build_unique_sibling_path(path, "lightframe-rotate")?;
@@ -2230,7 +2251,7 @@ fn save_lossless_jpeg_rotation(
         .map_err(|e| format!("Failed to write temporary rotated JPEG: {}", e))?;
     drop(jpeg_bytes);
 
-    Ok(temp_path)
+    Ok(Some(temp_path))
 }
 
 fn save_rotated_image_by_reencoding(
@@ -2500,11 +2521,19 @@ fn save_scaled_copy_blocking(
     let operation = image_resource_policy::OperationClass::ScaledExport;
     let source = image_resource_policy::ImageSource::open(input_path, operation)
         .map_err(|error| policy_error(operation, error))?;
-    let decoder = image_resource_policy::decoder_for_source(&source, operation)
+    let mut decoder = image_resource_policy::decoder_for_source(&source, operation)
         .map_err(|error| format!("Failed to inspect source image: {error}"))?;
     let (source_width, source_height) = decoder.dimensions();
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (oriented_width, oriented_height) = match orientation {
+        image::metadata::Orientation::Rotate90
+        | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH
+        | image::metadata::Orientation::Rotate270FlipH => (source_height, source_width),
+        _ => (source_width, source_height),
+    };
     image_resource_policy::validate_export_memory_with_source(
-        (source_width, source_height),
+        (oriented_width, oriented_height),
         decoder.total_bytes(),
         source.encoded_len(),
         u64::from(decoder.color_type().bytes_per_pixel()),
@@ -2512,8 +2541,9 @@ fn save_scaled_copy_blocking(
         (normalized_adjustment(smoothing) > 0.0, normalized_adjustment(sharpening) > 0.0),
     )
     .map_err(|error| policy_error(operation, error))?;
-    let img = image::DynamicImage::from_decoder(decoder)
+    let mut img = image::DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("Failed to decode source image: {error}"))?;
+    img.apply_orientation(orientation);
     crate::media_executor::checkpoint()?;
     let scaled = apply_resize_adjustments(img, width, height, smoothing, sharpening);
     crate::media_executor::checkpoint()?;
@@ -4882,5 +4912,205 @@ mod tests {
         assert!(preview_file.exists());
         assert!(tile_file.exists());
         assert_eq!(summary.total_file_count, 3);
+    }
+
+    fn write_quadrant_jpeg_with_orientation(
+        path: &Path,
+        width: u32,
+        height: u32,
+        orientation: u16,
+    ) {
+        let half_w = width / 2;
+        let half_h = height / 2;
+        let raw = image::RgbImage::from_fn(width, height, |x, y| {
+            if x < half_w && y < half_h {
+                image::Rgb([240, 20, 20])
+            } else if x >= half_w && y < half_h {
+                image::Rgb([20, 240, 20])
+            } else if x < half_w && y >= half_h {
+                image::Rgb([20, 20, 240])
+            } else {
+                image::Rgb([240, 240, 20])
+            }
+        });
+        let mut file = File::create(path).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 100)
+            .encode_image(&image::DynamicImage::ImageRgb8(raw))
+            .unwrap();
+        drop(file);
+
+        let mut image = fs::read(path).unwrap();
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&0x0112_u16.to_le_bytes());
+        exif.extend_from_slice(&3_u16.to_le_bytes());
+        exif.extend_from_slice(&1_u32.to_le_bytes());
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&0_u16.to_le_bytes());
+        exif.extend_from_slice(&0_u32.to_le_bytes()); // next IFD offset = 0
+
+        let segment_length = u16::try_from(exif.len() + 2).unwrap();
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend_from_slice(&segment_length.to_be_bytes());
+        segment.extend_from_slice(&exif);
+        image.splice(2..2, segment);
+        fs::write(path, image).unwrap();
+    }
+
+    fn assert_rgb_close(actual: [u8; 3], expected: [u8; 3], context: &str) {
+        for channel in 0..3 {
+            let diff = actual[channel].abs_diff(expected[channel]);
+            assert!(
+                diff <= 30,
+                "{context}: channel {channel} mismatch, actual={actual:?}, expected={expected:?}"
+            );
+        }
+    }
+
+    fn read_exif_orientation(path: &Path) -> Option<u32> {
+        let mut file = std::io::BufReader::new(File::open(path).unwrap());
+        let metadata = exif::Reader::new().read_from_container(&mut file).ok()?;
+        metadata.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0)
+    }
+
+    #[test]
+    fn crop_copy_and_overwrite_respect_exif_orientations_6_and_8() {
+        for orientation in [6_u16, 8_u16] {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("oriented.jpg");
+            let copy = dir.path().join("copy.png");
+            // Raw 32x16 -> visually 16x32 when orientation is 6 or 8.
+            write_quadrant_jpeg_with_orientation(&src, 32, 16, orientation);
+
+            // Visual top-left quadrant is x in [0..8), y in [0..16):
+            // orientation 6 -> Blue [20, 20, 240]; orientation 8 -> Green [20, 240, 20].
+            let expected_top_left = if orientation == 6 { [20, 20, 240] } else { [20, 240, 20] };
+            let crop_rect = CropRect { x: 0, y: 0, width: 8, height: 16 };
+
+            save_cropped_copy_blocking(
+                src.to_string_lossy().into_owned(),
+                crop_rect,
+                copy.to_string_lossy().into_owned(),
+                None,
+            )
+            .unwrap();
+            let copy_img = image::open(&copy).unwrap().to_rgb8();
+            assert_eq!(copy_img.dimensions(), (8, 16));
+            assert_rgb_close(
+                copy_img.get_pixel(4, 8).0,
+                expected_top_left,
+                &format!("save_cropped_copy orientation={orientation}"),
+            );
+
+            overwrite_with_crop_blocking(src.to_string_lossy().into_owned(), crop_rect, None)
+                .unwrap();
+            let overwritten = image::open(&src).unwrap().to_rgb8();
+            assert_eq!(overwritten.dimensions(), (8, 16));
+            assert_rgb_close(
+                overwritten.get_pixel(4, 8).0,
+                expected_top_left,
+                &format!("overwrite_with_crop orientation={orientation}"),
+            );
+            assert_eq!(read_exif_orientation(&src), Some(1));
+        }
+    }
+
+    #[test]
+    fn save_rotated_image_respects_exif_orientations_6_and_2() {
+        // Orientation 6 (90 CW) + 90 CW = net 180 on 32x16 -> 32x16, top-left becomes Yellow.
+        {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("orient6.jpg");
+            write_quadrant_jpeg_with_orientation(&src, 32, 16, 6);
+            save_rotated_image_blocking(src.to_string_lossy().into_owned(), 90).unwrap();
+
+            let rotated = image::open(&src).unwrap().to_rgb8();
+            assert_eq!(rotated.dimensions(), (32, 16));
+            assert_rgb_close(rotated.get_pixel(8, 4).0, [240, 240, 20], "orient6 +90 top-left");
+            assert_rgb_close(rotated.get_pixel(24, 4).0, [20, 20, 240], "orient6 +90 top-right");
+            assert_rgb_close(rotated.get_pixel(8, 12).0, [20, 240, 20], "orient6 +90 bottom-left");
+            assert_rgb_close(
+                rotated.get_pixel(24, 12).0,
+                [240, 20, 20],
+                "orient6 +90 bottom-right",
+            );
+            assert_eq!(read_exif_orientation(&src), Some(1));
+        }
+
+        // Orientation 2 (horizontal flip: TL=Green, TR=Red, BL=Yellow, BR=Blue) + 90 CW -> 16x32:
+        // TL=Yellow, TR=Green, BL=Blue, BR=Red.
+        {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("orient2.jpg");
+            write_quadrant_jpeg_with_orientation(&src, 32, 16, 2);
+            save_rotated_image_blocking(src.to_string_lossy().into_owned(), 90).unwrap();
+
+            let rotated = image::open(&src).unwrap().to_rgb8();
+            assert_eq!(rotated.dimensions(), (16, 32));
+            assert_rgb_close(rotated.get_pixel(4, 8).0, [240, 240, 20], "orient2 +90 top-left");
+            assert_rgb_close(rotated.get_pixel(12, 8).0, [20, 240, 20], "orient2 +90 top-right");
+            assert_rgb_close(rotated.get_pixel(4, 24).0, [20, 20, 240], "orient2 +90 bottom-left");
+            assert_rgb_close(
+                rotated.get_pixel(12, 24).0,
+                [240, 20, 20],
+                "orient2 +90 bottom-right",
+            );
+            assert_eq!(read_exif_orientation(&src), Some(1));
+        }
+    }
+
+    #[test]
+    fn save_scaled_copy_respects_exif_orientation_6() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("orient6.jpg");
+        let dst = dir.path().join("scaled.png");
+        // Raw 32x16 with orientation 6 -> visually 16x32, scaled to (8, 16).
+        write_quadrant_jpeg_with_orientation(&src, 32, 16, 6);
+
+        save_scaled_copy_blocking(
+            src.to_string_lossy().into_owned(),
+            dst.to_string_lossy().into_owned(),
+            8,
+            16,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+
+        let scaled = image::open(&dst).unwrap().to_rgb8();
+        assert_eq!(scaled.dimensions(), (8, 16));
+        assert_rgb_close(scaled.get_pixel(2, 4).0, [20, 20, 240], "scaled orient6 top-left");
+        assert_rgb_close(scaled.get_pixel(6, 4).0, [240, 20, 20], "scaled orient6 top-right");
+        assert_rgb_close(scaled.get_pixel(2, 12).0, [240, 240, 20], "scaled orient6 bottom-left");
+        assert_rgb_close(scaled.get_pixel(6, 12).0, [20, 240, 20], "scaled orient6 bottom-right");
+    }
+
+    #[test]
+    fn clipboard_decode_helper_respects_exif_orientations_6_and_3() {
+        {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("orient6.jpg");
+            write_quadrant_jpeg_with_orientation(&src, 32, 16, 6);
+            let rgba = decode_image_for_clipboard(&src).unwrap();
+            assert_eq!(rgba.dimensions(), (16, 32));
+            let px = rgba.get_pixel(4, 8).0;
+            assert_rgb_close([px[0], px[1], px[2]], [20, 20, 240], "clipboard orient6 top-left");
+            let px = rgba.get_pixel(12, 8).0;
+            assert_rgb_close([px[0], px[1], px[2]], [240, 20, 20], "clipboard orient6 top-right");
+        }
+        {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("orient3.jpg");
+            write_quadrant_jpeg_with_orientation(&src, 32, 16, 3);
+            let rgba = decode_image_for_clipboard(&src).unwrap();
+            assert_eq!(rgba.dimensions(), (32, 16));
+            let px = rgba.get_pixel(8, 4).0;
+            assert_rgb_close([px[0], px[1], px[2]], [240, 240, 20], "clipboard orient3 top-left");
+            let px = rgba.get_pixel(24, 12).0;
+            assert_rgb_close(
+                [px[0], px[1], px[2]],
+                [240, 20, 20],
+                "clipboard orient3 bottom-right",
+            );
+        }
     }
 }

@@ -1,8 +1,12 @@
+import { useRef } from 'react';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useImageNavigation } from './useImageNavigation';
+import { useMarkedSelectionPersistence } from './useAppWindowEffects';
+import { resetMarkedSelectionHydrationForTests } from '../services/markedSelectionHydration';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { DEFAULT_SETTINGS } from '../types/settings';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   getParentFolder,
   listenToFolderWatcherChanges,
@@ -142,6 +146,7 @@ const mockAudioContext = {
 
 describe('useImageNavigation', () => {
   beforeEach(() => {
+    resetMarkedSelectionHydrationForTests();
     useViewerStore.getState().reset();
     useSettingsStore.setState({
       settings: {
@@ -155,6 +160,11 @@ describe('useImageNavigation', () => {
     vi.mocked(confirm).mockResolvedValue(true);
     mockSetTitle.mockResolvedValue(undefined);
     (listenToFolderWatcherChanges as any).mockResolvedValue(vi.fn());
+  });
+
+  afterEach(() => {
+    resetMarkedSelectionHydrationForTests();
+    vi.useRealTimers();
   });
 
   it('should open an image and scan the folder', async () => {
@@ -2016,5 +2026,312 @@ describe('useImageNavigation', () => {
       'C:\\Test\\Gamma.JPG',
       'C:\\Test\\Delta.JPG',
     ]);
+  });
+
+  it('preserves persisted marks when openFolder delays >300ms before hydration completes', async () => {
+    vi.useFakeTimers();
+    const persistedFolders = [
+      {
+        folderPath: 'c:/slow-folder',
+        markedPaths: ['c:/slow-folder/a.jpg', 'c:/slow-folder/b.jpg'],
+        updatedAt: 100,
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: persistedFolders,
+      },
+      isLoaded: true,
+      loadStatus: 'loaded',
+      loadError: null,
+    });
+    const updateSpy = vi.spyOn(useSettingsStore.getState(), 'updateSettings');
+
+    const folderImages = [
+      {
+        path: 'c:/slow-folder/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        path: 'c:/slow-folder/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+    ];
+    let resolveRefresh: ((images: typeof folderImages) => void) | undefined;
+    let resolveTitle: (() => void) | undefined;
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+    mockSetTitle.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveTitle = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => {
+      const nav = useImageNavigation();
+      const folderPath = useViewerStore((state) => state.folderPath);
+      const markedPaths = useViewerStore((state) => state.markedPaths);
+      const isLoaded = useSettingsStore((state) => state.isLoaded);
+      const updateSettings = useSettingsStore((state) => state.updateSettings);
+      const settingsRef = useRef(useSettingsStore.getState().settings);
+      useMarkedSelectionPersistence({
+        isMainWindow: true,
+        isLoaded,
+        folderPath,
+        markedPaths,
+        settingsRef,
+        updateSettings,
+      });
+      return nav;
+    });
+
+    let openPromise!: Promise<void>;
+    act(() => {
+      openPromise = result.current.openFolder('c:/slow-folder');
+    });
+
+    // Advance >300ms during slow folder index/refresh
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ persistedMarkedFolders: [] })
+    );
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+
+    // Resolve refresh so setSession switches folderPath to c:/slow-folder while setTitle still delays >300ms
+    await act(async () => {
+      resolveRefresh?.(folderImages);
+      await Promise.resolve();
+    });
+    expect(useViewerStore.getState().folderPath).toBe('c:/slow-folder');
+
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ persistedMarkedFolders: [] })
+    );
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+
+    await act(async () => {
+      resolveTitle?.();
+      await openPromise;
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    expect(useViewerStore.getState().markedPaths).toEqual([
+      'c:/slow-folder/a.jpg',
+      'c:/slow-folder/b.jpg',
+    ]);
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+    updateSpy.mockRestore();
+  });
+
+  it('preserves sibling persisted marks when loadImageFile scanFolder delays >300ms', async () => {
+    vi.useFakeTimers();
+    const persistedFolders = [
+      {
+        folderPath: 'c:/parent',
+        markedPaths: ['c:/parent/img1.jpg', 'c:/parent/img2.jpg'],
+        updatedAt: 100,
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: persistedFolders,
+      },
+      isLoaded: true,
+      loadStatus: 'loaded',
+      loadError: null,
+    });
+    const updateSpy = vi.spyOn(useSettingsStore.getState(), 'updateSettings');
+
+    const scannedImages = [
+      {
+        path: 'c:/parent/img1.jpg',
+        file_name: 'img1.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        path: 'c:/parent/img2.jpg',
+        file_name: 'img2.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+    ];
+    let resolveScan: ((images: typeof scannedImages) => void) | undefined;
+    vi.mocked(getParentFolder).mockReturnValue('c:/parent');
+    vi.mocked(scanFolder).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveScan = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => {
+      const nav = useImageNavigation();
+      const folderPath = useViewerStore((state) => state.folderPath);
+      const markedPaths = useViewerStore((state) => state.markedPaths);
+      const isLoaded = useSettingsStore((state) => state.isLoaded);
+      const updateSettings = useSettingsStore((state) => state.updateSettings);
+      const settingsRef = useRef(useSettingsStore.getState().settings);
+      useMarkedSelectionPersistence({
+        isMainWindow: true,
+        isLoaded,
+        folderPath,
+        markedPaths,
+        settingsRef,
+        updateSettings,
+      });
+      return nav;
+    });
+
+    await act(async () => {
+      await result.current.openImageForStartup('c:/parent/img1.jpg');
+    });
+
+    expect(useViewerStore.getState().folderPath).toBe('c:/parent');
+    expect(useViewerStore.getState().isFolderScanning).toBe(true);
+
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+
+    await act(async () => {
+      resolveScan?.(scannedImages);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    expect(useViewerStore.getState().isFolderScanning).toBe(false);
+    expect(useViewerStore.getState().markedPaths).toEqual([
+      'c:/parent/img1.jpg',
+      'c:/parent/img2.jpg',
+    ]);
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+    updateSpy.mockRestore();
+  });
+
+  it('keeps persistedMarkedFolders intact when openFolder rejects after >300ms', async () => {
+    vi.useFakeTimers();
+    const persistedFolders = [
+      {
+        folderPath: 'c:/failing',
+        markedPaths: ['c:/failing/keep.jpg'],
+        updatedAt: 100,
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: persistedFolders,
+      },
+      isLoaded: true,
+      loadStatus: 'loaded',
+      loadError: null,
+    });
+    const updateSpy = vi.spyOn(useSettingsStore.getState(), 'updateSettings');
+
+    let rejectTitle!: (error: Error) => void;
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockResolvedValue([
+      {
+        path: 'c:/failing/keep.jpg',
+        file_name: 'keep.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+    ]);
+    mockSetTitle.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectTitle = reject;
+        })
+    );
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const { result } = renderHook(() => {
+        const nav = useImageNavigation();
+        const folderPath = useViewerStore((state) => state.folderPath);
+        const markedPaths = useViewerStore((state) => state.markedPaths);
+        const isLoaded = useSettingsStore((state) => state.isLoaded);
+        const updateSettings = useSettingsStore((state) => state.updateSettings);
+        const settingsRef = useRef(useSettingsStore.getState().settings);
+        useMarkedSelectionPersistence({
+          isMainWindow: true,
+          isLoaded,
+          folderPath,
+          markedPaths,
+          settingsRef,
+          updateSettings,
+        });
+        return nav;
+      });
+
+      let openPromise!: Promise<void>;
+      act(() => {
+        openPromise = result.current.openFolder('c:/failing');
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+        vi.advanceTimersByTime(350);
+        await Promise.resolve();
+      });
+
+      expect(useViewerStore.getState().folderPath).toBe('c:/failing');
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        rejectTitle(new Error('window title failed'));
+        await openPromise;
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(350);
+        await Promise.resolve();
+      });
+
+      expect(useViewerStore.getState().isFolderScanning).toBe(false);
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+    } finally {
+      consoleErrorSpy.mockRestore();
+      updateSpy.mockRestore();
+    }
   });
 });

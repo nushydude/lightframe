@@ -1639,4 +1639,92 @@ describe('ImageCanvas', () => {
     unmount();
     expect(clearPreviewRetentionWindowMock).toHaveBeenCalledTimes(1);
   });
+
+  it('computes letterbox-adjusted fit-mode clipPath and falls back cleanly on 0x0 rects', async () => {
+    getImageMetadataMock.mockResolvedValue({
+      width: 1600,
+      height: 800,
+      file_size_bytes: 1024,
+      format: 'JPEG',
+      rust_decode_supported: true,
+    });
+    seedCurrentImage();
+    useViewerStore.setState({
+      zoomMode: 'fit',
+      pendingCropPreview: { x: 0.1, y: 0.25, width: 0.5, height: 0.5 },
+    });
+
+    const originalResizeObserver = globalThis.ResizeObserver;
+    let resizeCallback: (() => void) | null = null;
+    const observeMock = vi.fn();
+    const disconnectMock = vi.fn();
+    globalThis.ResizeObserver = class {
+      constructor(callback: ResizeObserverCallback) {
+        resizeCallback = () => callback([], this as unknown as ResizeObserver);
+      }
+      observe = observeMock;
+      unobserve = vi.fn();
+      disconnect = disconnectMock;
+    } as unknown as typeof ResizeObserver;
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          width: 0,
+          height: 0,
+          left: 0,
+          top: 0,
+          right: 0,
+          bottom: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect
+    );
+
+    try {
+      const { container, unmount } = render(<ImageCanvas />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const img = container.querySelector(
+        'img[data-active-viewer-image="true"]'
+      ) as HTMLImageElement;
+      expect(img).not.toBeNull();
+      expect(img.style.clipPath).toBe('inset(25% 40% 25% 10%)');
+      expect(img.style.clipPath).not.toContain('NaN');
+      expect(observeMock).toHaveBeenCalledWith(img);
+
+      Object.defineProperty(img, 'naturalWidth', { value: 1600, configurable: true });
+      Object.defineProperty(img, 'naturalHeight', { value: 800, configurable: true });
+      rectSpy.mockImplementation(
+        () =>
+          ({
+            width: 800,
+            height: 600,
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          }) as DOMRect
+      );
+
+      await act(async () => {
+        resizeCallback?.();
+      });
+
+      expect(img.style.clipPath).toBe('inset(33.3333% 40% 33.3333% 10%)');
+
+      unmount();
+      expect(disconnectMock).toHaveBeenCalled();
+    } finally {
+      rectSpy.mockRestore();
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
+  });
 });

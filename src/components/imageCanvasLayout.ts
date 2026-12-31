@@ -2,7 +2,7 @@ import type { CSSProperties } from 'react';
 import type { NormalizedCropRect } from '../services/cropMath';
 import type { ImageMetadata } from '../types/image';
 import type { ZoomMode } from '../state/viewerStore';
-import { getPreviewClipPath } from './cropPreview';
+import { getPreviewClipPath, type CropPreviewLayout } from './cropPreview';
 
 export type ImageStyleOptions = {
   zoomMode: ZoomMode;
@@ -13,6 +13,7 @@ export type ImageStyleOptions = {
   isFullResolutionReady: boolean;
   metadata: ImageMetadata | null;
   pendingCropPreview: NormalizedCropRect | null;
+  cropPreviewLayout?: CropPreviewLayout | null;
   isCropMode: boolean;
 };
 
@@ -83,11 +84,15 @@ function applyPreviewDimensions(
 
 function applyCropPreviewStyle(
   style: CSSProperties,
-  { pendingCropPreview, isCropMode }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'isCropMode'>
+  {
+    pendingCropPreview,
+    cropPreviewLayout,
+    isCropMode,
+  }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'cropPreviewLayout' | 'isCropMode'>
 ): void {
   if (!pendingCropPreview || isCropMode) return;
 
-  style.clipPath = getPreviewClipPath(pendingCropPreview);
+  style.clipPath = getPreviewClipPath(pendingCropPreview, cropPreviewLayout);
   style.transformOrigin = 'center center';
 }
 
@@ -107,7 +112,7 @@ export type ImageBounds = {
   height: number;
 };
 
-/** Returns the visible image rectangle, correcting letterbox offsets in fit mode. */
+/** Returns the visible image rectangle, correcting letterbox and cover offsets in fit/fill modes. */
 export function getRenderedImageBounds({
   containerRect,
   image,
@@ -128,7 +133,7 @@ export function getRenderedImageBounds({
     height: imageRect.height,
   };
 
-  if (zoomMode !== 'fit') return baseBounds;
+  if (zoomMode !== 'fit' && zoomMode !== 'fill') return baseBounds;
 
   const intrinsicWidth = image.naturalWidth || metadata?.width || 0;
   const intrinsicHeight = image.naturalHeight || metadata?.height || 0;
@@ -141,7 +146,10 @@ export function getRenderedImageBounds({
     return baseBounds;
   }
 
-  const scale = Math.min(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight);
+  const scale =
+    zoomMode === 'fill'
+      ? Math.max(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight)
+      : Math.min(imageRect.width / intrinsicWidth, imageRect.height / intrinsicHeight);
   const width = intrinsicWidth * scale;
   const height = intrinsicHeight * scale;
 
@@ -150,5 +158,26 @@ export function getRenderedImageBounds({
     top: baseBounds.top + (imageRect.height - height) / 2,
     width,
     height,
+  };
+}
+
+export function getCropPreviewLayout({
+  containerRect,
+  imageRect,
+  renderedBounds,
+}: {
+  containerRect: DOMRect;
+  imageRect: DOMRect;
+  renderedBounds: ImageBounds;
+}): CropPreviewLayout {
+  const elementLeft = imageRect.left - containerRect.left;
+  const elementTop = imageRect.top - containerRect.top;
+  return {
+    elementWidth: imageRect.width,
+    elementHeight: imageRect.height,
+    offsetLeftInElement: renderedBounds.left - elementLeft,
+    offsetTopInElement: renderedBounds.top - elementTop,
+    renderedWidth: renderedBounds.width,
+    renderedHeight: renderedBounds.height,
   };
 }

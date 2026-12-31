@@ -4,8 +4,11 @@ import { registerSession } from './folderSession';
 import {
   acquireSlideshowDisplayInhibition,
   getAnimationFrame,
+  getDiagnosticsLogs,
   getImageCaption,
   getParentFolder,
+  logClientEvent,
+  openLogsFolder,
   releaseSlideshowDisplayInhibition,
   revealFolderInFileManager,
   setWebviewMemoryUsageTarget,
@@ -151,5 +154,52 @@ describe('tauriCommands file manager wrappers', () => {
     expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('reveal_folder', {
       sessionId: 'folder-session',
     });
+  });
+});
+
+describe('tauriCommands logging and diagnostics wrappers', () => {
+  it('invokes log_client_event with explicit context null fallback', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+
+    await logClientEvent({
+      level: 'error',
+      source: 'ErrorBoundary',
+      message: 'Something broke',
+    });
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('log_client_event', {
+      level: 'error',
+      source: 'ErrorBoundary',
+      message: 'Something broke',
+      context: null,
+    });
+
+    await logClientEvent({
+      level: 'warn',
+      source: 'window.error',
+      message: 'Warn text',
+      context: 'at stack:1:1',
+    });
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('log_client_event', {
+      level: 'warn',
+      source: 'window.error',
+      message: 'Warn text',
+      context: 'at stack:1:1',
+    });
+  });
+
+  it('invokes get_diagnostics_logs and open_logs_folder', async () => {
+    const payload = {
+      logDir: 'logs',
+      recentLines: ['[INFO] started'],
+      lastPanic: null,
+      settingsQuarantineNotice: null,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(payload).mockResolvedValueOnce(undefined);
+
+    await expect(getDiagnosticsLogs(50)).resolves.toEqual(payload);
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('get_diagnostics_logs', { maxLines: 50 });
+
+    await openLogsFolder();
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('open_logs_folder');
   });
 });

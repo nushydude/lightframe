@@ -595,7 +595,7 @@ fn live_scan_windows_file_reparse_points_use_canonical_fallback() {
         if error.raw_os_error() == Some(1314)
             || error.kind() == std::io::ErrorKind::PermissionDenied
         {
-            eprintln!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
+            println!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
             return;
         }
         panic!("file symlink fixture failed: {error}");
@@ -779,7 +779,7 @@ fn windows_file_symlinks_cannot_escape_caption_xmp_or_output_grants() {
             if error.raw_os_error() == Some(1314)
                 || error.kind() == std::io::ErrorKind::PermissionDenied
             {
-                eprintln!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
+                println!("Windows file symlink fixture unavailable without Developer Mode or symlink privilege; junction escape tests still run");
                 return;
             }
             panic!("file symlink fixture failed: {error}");

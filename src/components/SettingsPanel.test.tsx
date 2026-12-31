@@ -56,6 +56,7 @@ describe('SettingsPanel', () => {
       ...state,
       settings: DEFAULT_SETTINGS,
       isLoaded: true,
+      loadStatus: 'idle',
       saveStatus: 'idle',
       saveError: null,
       loadError: null,
@@ -199,11 +200,16 @@ describe('SettingsPanel', () => {
     expect(retrySaveSettings).toHaveBeenCalledTimes(1);
   });
 
-  it('shows load errors separately without a save retry action', () => {
+  it('shows load errors separately with recovery actions and suppresses save retry', async () => {
+    const loadSettings = vi.fn().mockResolvedValue(undefined);
+    const resetSettingsAfterLoadError = vi.fn().mockResolvedValue(true);
     useSettingsStore.setState({
-      saveStatus: 'idle',
-      saveError: null,
+      saveStatus: 'error',
+      saveError: 'suppressed while loadError active',
+      loadStatus: 'error',
       loadError: 'settings file unavailable',
+      loadSettings,
+      resetSettingsAfterLoadError,
     });
 
     render(<SettingsPanel />);
@@ -212,5 +218,81 @@ describe('SettingsPanel', () => {
       'Saved settings could not be loaded. Defaults are in use. settings file unavailable'
     );
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Load' }));
+    expect(loadSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Saved Settings' }));
+    expect(resetSettingsAfterLoadError).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies an enriched crash report and opens the logs folder from Diagnostics', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    const getLogsSpy = vi.spyOn(tauriCommands, 'getDiagnosticsLogs').mockResolvedValue({
+      logDir: 'logs',
+      recentLines: ['[INFO] app ready'],
+      lastPanic: {
+        timestamp: '2026-06-01T00:00:00Z',
+        version: '9.7.0',
+        thread: 'main',
+        location: 'src-tauri/src/lib.rs:50:1',
+        message: 'boom at C:\\Users\\Alice\\photo.jpg',
+        backtracePreview: '0: backtrace',
+      },
+      settingsQuarantineNotice: null,
+    });
+    const getAiStatusSpy = vi.spyOn(tauriCommands, 'getAiStatus').mockResolvedValue({
+      ready: true,
+      semanticSearchReady: true,
+      faceDetectionReady: false,
+      cutoutReady: false,
+      modelInstalled: true,
+      textModelInstalled: true,
+      tokenizerInstalled: true,
+      faceModelInstalled: false,
+      cutoutModelInstalled: false,
+      runtimeInstalled: true,
+      modelId: 'clip',
+      modelName: 'CLIP',
+      modelPath: 'C:\\Users\\Alice\\AppData\\Local\\clip.onnx',
+      runtimePath: 'C:\\Users\\Alice\\AppData\\Local\\onnxruntime.dll',
+      modelSizeBytes: 10,
+      runtimeSizeBytes: 20,
+      expectedDownloadBytes: 0,
+      embeddingCacheSizeBytes: 0,
+      embeddingCacheEntries: 0,
+      totalDiskUsageBytes: 30,
+      executionProvider: 'CPU',
+      platformSupported: true,
+    });
+    const openLogsSpy = vi.spyOn(tauriCommands, 'openLogsFolder').mockResolvedValue(undefined);
+
+    render(<SettingsPanel />);
+
+    expect(await screen.findByText(/Last recorded crash/)).toHaveTextContent(
+      'boom at [redacted-path]'
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Crash Report' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Crash report copied')).toBeInTheDocument();
+    });
+
+    const reportText = vi.mocked(navigator.clipboard.writeText).mock.calls[0]?.[0] ?? '';
+    expect(reportText).toContain('LightFrame Crash Report');
+    expect(reportText).toContain('boom at [redacted-path]');
+    expect(reportText).toContain('Model Path: [redacted-path]');
+    expect(reportText).not.toContain('C:\\Users\\Alice');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open Logs Folder' }));
+    await waitFor(() => expect(openLogsSpy).toHaveBeenCalledTimes(1));
+
+    getLogsSpy.mockRestore();
+    getAiStatusSpy.mockRestore();
+    openLogsSpy.mockRestore();
   });
 });

@@ -67,7 +67,11 @@ fn shard_stamp(path: &Path) -> ShardStamp {
 fn refresh_alias_shard(config_dir: &Path, index: &mut AliasShardIndex, id: u8) {
     let path = shard_path(config_dir, id);
     let metadata = read_shard_metadata_file(&path).unwrap_or_else(|error| {
-        eprintln!("{error}. Skipping unavailable curation alias shard.");
+        crate::logging::warn!(
+            "curation",
+            "{}. Skipping unavailable curation alias shard.",
+            crate::logging::redact_text(&error)
+        );
         HashMap::new()
     });
     index.filters[id as usize] = AliasShardFilter::from_metadata(&metadata);
@@ -248,6 +252,27 @@ fn read_metadata_file(path: &Path) -> Result<HashMap<String, ImageCuration>, Str
     Ok(normalize_metadata(parsed))
 }
 
+fn is_journal_destination(destination: &Path) -> bool {
+    destination.file_name().and_then(|name| name.to_str()) == Some(JOURNAL_FILE_NAME)
+}
+
+fn read_journal_file_unquarantined(path: &Path) -> Result<CurationJournal, String> {
+    let content = fs::read_to_string(path).map_err(|error| {
+        format!("Failed to read curation journal '{}': {}", path.display(), error)
+    })?;
+    serde_json::from_str::<CurationJournal>(&content).map_err(|error| {
+        format!("Failed to parse curation journal '{}': {}", path.display(), error)
+    })
+}
+
+fn validate_staged_file(destination: &Path, candidate: &Path) -> Result<(), String> {
+    if is_journal_destination(destination) {
+        read_journal_file_unquarantined(candidate).map(|_| ())
+    } else {
+        read_metadata_file_unquarantined(candidate).map(|_| ())
+    }
+}
+
 fn read_metadata_file_unquarantined(path: &Path) -> Result<HashMap<String, ImageCuration>, String> {
     let content = fs::read_to_string(path).map_err(|error| {
         format!("Failed to read curation metadata '{}': {}", path.display(), error)
@@ -327,11 +352,12 @@ fn read_shard_metadata_file(path: &Path) -> Result<HashMap<String, ImageCuration
                     quarantine_error
                 )
             })?;
-            eprintln!(
+            crate::logging::warn!(
+                "curation",
                 "Failed to parse curation metadata '{}': {}. Quarantined the invalid shard as '{}'.",
-                path.display(),
+                crate::logging::redact_path(path),
                 parse_error,
-                quarantine_path.display()
+                crate::logging::redact_path(&quarantine_path)
             );
 
             if let Some(parent) = path.parent() {
@@ -358,9 +384,10 @@ fn read_shard_metadata_file(path: &Path) -> Result<HashMap<String, ImageCuration
                                 }
                                 return fs::rename(&candidate_backup, path)
                                     .map(|_| {
-                                        eprintln!(
-                                            "Recovered curation shard metadata from staged backup '{}'",
-                                            candidate_backup.display()
+                                        crate::logging::info!(
+                                            "curation",
+                                            "Recovered curation shard metadata from staged backup '{}'.",
+                                            crate::logging::redact_path(&candidate_backup)
                                         );
                                         parsed_backup
                                     })
@@ -374,10 +401,11 @@ fn read_shard_metadata_file(path: &Path) -> Result<HashMap<String, ImageCuration
                                     });
                             }
                             Err(parse_err) => {
-                                eprintln!(
+                                crate::logging::warn!(
+                                    "curation",
                                     "Skipping invalid/corrupt staged backup '{}' during auto-recovery: {}",
-                                    candidate_backup.display(),
-                                    parse_err
+                                    crate::logging::redact_path(&candidate_backup),
+                                    crate::logging::redact_text(&parse_err)
                                 );
                             }
                         }
@@ -444,17 +472,21 @@ fn recover_staged_backups(config_dir: &Path) -> Result<(), String> {
 
     for (destination, mut backups) in backups_by_destination {
         let destination_valid =
-            destination.exists() && read_metadata_file_unquarantined(&destination).is_ok();
+            destination.exists() && validate_staged_file(&destination, &destination).is_ok();
         let mut restored_successfully = destination_valid;
 
         if !destination_valid {
             backups.sort_by_key(|path| parse_backup_sort_key(path));
             while let Some(backup_path) = backups.pop() {
-                if read_metadata_file_unquarantined(&backup_path).is_err() {
+                if validate_staged_file(&destination, &backup_path).is_err() {
                     let quarantine_path = build_unique_sibling_path(&backup_path, "corrupt-backup")
                         .unwrap_or_else(|_| backup_path.with_extension("corrupt"));
                     let _ = fs::rename(&backup_path, &quarantine_path);
-                    eprintln!("Quarantined invalid staged backup '{}'.", backup_path.display());
+                    crate::logging::warn!(
+                        "curation",
+                        "Quarantined invalid staged backup '{}'.",
+                        crate::logging::redact_path(&backup_path)
+                    );
                     continue;
                 }
 
@@ -472,10 +504,11 @@ fn recover_staged_backups(config_dir: &Path) -> Result<(), String> {
                     )
                 })?;
 
-                eprintln!(
+                crate::logging::info!(
+                    "curation",
                     "Restored staged curation backup '{}' to '{}'.",
-                    backup_path.display(),
-                    destination.display()
+                    crate::logging::redact_path(&backup_path),
+                    crate::logging::redact_path(&destination)
                 );
                 restored_successfully = true;
                 break;
@@ -504,7 +537,11 @@ fn read_legacy_metadata(path: &Path) -> HashMap<String, ImageCuration> {
     match read_metadata_file(path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            eprintln!("{error}. Falling back to empty state.");
+            crate::logging::warn!(
+                "curation",
+                "{}. Falling back to empty state.",
+                crate::logging::redact_text(&error)
+            );
             HashMap::new()
         }
     }
@@ -638,15 +675,49 @@ fn apply_updates(config_dir: &Path, journal: &CurationJournal) -> Result<(), Str
     Ok(())
 }
 
+fn quarantine_corrupt_journal(path: &Path, reason: &str) -> Result<(), String> {
+    let quarantine_path = build_unique_sibling_path(path, "corrupt")?;
+    fs::rename(path, &quarantine_path).map_err(|quarantine_error| {
+        format!(
+            "{reason}. Failed to quarantine the invalid journal as '{}': {quarantine_error}",
+            quarantine_path.display()
+        )
+    })?;
+    crate::logging::warn!(
+        "curation",
+        "{}. Quarantined the invalid journal as '{}'.",
+        crate::logging::redact_text(reason),
+        crate::logging::redact_path(&quarantine_path)
+    );
+    Ok(())
+}
+
 fn recover_pending_journal(config_dir: &Path) -> Result<(), String> {
     let path = journal_path(config_dir);
     if !path.exists() {
         return Ok(());
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read pending curation journal: {error}"))?;
-    let journal: CurationJournal = serde_json::from_str(&content)
-        .map_err(|error| format!("Failed to parse pending curation journal: {error}"))?;
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return quarantine_corrupt_journal(
+                &path,
+                &format!("Failed to read pending curation journal: {error}"),
+            );
+        }
+        Err(error) => {
+            return Err(format!("Failed to read pending curation journal: {error}"));
+        }
+    };
+    let journal: CurationJournal = match serde_json::from_str(&content) {
+        Ok(journal) => journal,
+        Err(error) => {
+            return quarantine_corrupt_journal(
+                &path,
+                &format!("Failed to parse pending curation journal: {error}"),
+            );
+        }
+    };
     apply_updates(config_dir, &journal)?;
     fs::remove_file(&path)
         .map_err(|error| format!("Failed to clear recovered curation journal: {error}"))
@@ -709,7 +780,11 @@ pub(crate) fn read_curation_metadata_for_paths(
                 }));
             }
             Err(error) => {
-                eprintln!("{error}. Skipping this shard while loading healthy curation data.")
+                crate::logging::warn!(
+                    "curation",
+                    "{}. Skipping this shard while loading healthy curation data.",
+                    crate::logging::redact_text(&error)
+                );
             }
         }
     }
@@ -823,7 +898,11 @@ fn read_curation_metadata_locked(
             match read_shard_metadata_file(&path) {
                 Ok(shard) => metadata.extend(shard),
                 Err(error) => {
-                    eprintln!("{error}. Skipping this shard while loading healthy curation data.")
+                    crate::logging::warn!(
+                        "curation",
+                        "{}. Skipping this shard while loading healthy curation data.",
+                        crate::logging::redact_text(&error)
+                    );
                 }
             }
         }
@@ -1282,7 +1361,7 @@ mod tests {
                 2,
             )
             .unwrap();
-            eprintln!(
+            println!(
                 "curation benchmark: {count} entries, seed={:?}, single_edit={:?}",
                 seed_elapsed,
                 edit_started.elapsed()
@@ -1373,5 +1452,79 @@ mod tests {
         let recovered = read_shard_metadata_file(&shard_file).unwrap();
         assert_eq!(recovered.get(path).map(|c| c.rating), Some(5));
         assert!(!newer_valid_backup.exists());
+    }
+
+    #[test]
+    fn pending_journal_staged_backup_is_restored_and_replayed() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(store_directory(dir.path())).unwrap();
+        let photo_path = "C:/photos/journal-recovered.jpg";
+        let journal = CurationJournal {
+            updated_at: 123,
+            updates: vec![update(photo_path, true, 4)],
+            prune_alias_keys: Vec::new(),
+        };
+        let backup_path = store_directory(dir.path())
+            .join("pending.lightframe-replace-backup-1700000000000000000-0.json");
+        fs::write(&backup_path, serde_json::to_string(&journal).unwrap()).unwrap();
+        fs::write(journal_path(dir.path()), "{corrupt-journal").unwrap();
+
+        let metadata = read_curation_metadata(dir.path()).unwrap();
+
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[photo_path].rating, 4);
+        assert!(metadata[photo_path].favorite);
+        assert!(!journal_path(dir.path()).exists());
+        assert!(!backup_path.exists());
+        assert!(fs::read_dir(store_directory(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("pending.corrupt-")));
+    }
+
+    #[test]
+    fn corrupt_pending_journal_without_backup_is_quarantined_without_bricking_store() {
+        let dir = tempdir().unwrap();
+        let existing_path = "C:/photos/existing.jpg";
+        let new_path = "C:/photos/new-after-quarantine.jpg";
+        write_curation_updates(dir.path(), vec![update(existing_path, true, 5)], 10).unwrap();
+
+        fs::write(journal_path(dir.path()), "{").unwrap();
+
+        let metadata = read_curation_metadata(dir.path()).unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[existing_path].rating, 5);
+        assert!(!journal_path(dir.path()).exists());
+        assert!(fs::read_dir(store_directory(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("pending.corrupt-")));
+
+        write_curation_updates(dir.path(), vec![update(new_path, false, 3)], 20).unwrap();
+        let updated = read_curation_metadata(dir.path()).unwrap();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[existing_path].rating, 5);
+        assert_eq!(updated[new_path].rating, 3);
+    }
+
+    #[test]
+    fn invalid_utf8_pending_journal_is_quarantined_while_directory_error_returns_err() {
+        let dir = tempdir().unwrap();
+        let existing_path = "C:/photos/healthy.jpg";
+        write_curation_updates(dir.path(), vec![update(existing_path, true, 4)], 10).unwrap();
+
+        fs::write(journal_path(dir.path()), [0xff, 0xfe, 0xfd]).unwrap();
+        let metadata = read_curation_metadata(dir.path()).unwrap();
+        assert_eq!(metadata[existing_path].rating, 4);
+        assert!(fs::read_dir(store_directory(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("pending.corrupt-")));
+
+        // A directory at pending.json triggers a non-InvalidData I/O error and must NOT be quarantined.
+        fs::create_dir(journal_path(dir.path())).unwrap();
+        let err = read_curation_metadata(dir.path()).unwrap_err();
+        assert!(err.contains("Failed to read pending curation journal"));
+        assert!(journal_path(dir.path()).is_dir());
     }
 }

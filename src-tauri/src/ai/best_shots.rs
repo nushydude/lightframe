@@ -241,7 +241,14 @@ fn score_best_shot_candidate(
         };
         drop(thumb_image);
 
-        let _ = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding);
+        if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+            crate::logging::warn!(
+                "ai",
+                "Failed to cache CLIP embedding for '{}': {}",
+                crate::logging::redact_path(candidate_path),
+                err
+            );
+        }
         (embedding, sharpness)
     };
 

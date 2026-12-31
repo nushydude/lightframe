@@ -39,6 +39,7 @@ export interface ApplicationShortcutContext {
   showSettings: boolean;
   showCommandPalette: boolean;
   isCompareMode: boolean;
+  isCropMode: boolean;
   loopSlideshow: boolean;
   zoomMode: 'fit' | 'fill' | 'actual' | 'custom';
   setFullscreen: (fullscreen: boolean) => void;
@@ -127,7 +128,7 @@ function dispatchEscapeShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
 ): boolean {
-  if (event.key !== 'Escape' || context.isCompareMode) return false;
+  if (event.key !== 'Escape' || context.isCompareMode || context.isCropMode) return false;
   const { handlers } = context;
 
   event.preventDefault();

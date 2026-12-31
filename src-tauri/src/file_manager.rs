@@ -32,9 +32,10 @@ where
         match launch(&exe, target_path) {
             Ok(()) => return Ok(()),
             Err(lc_error) => {
-                eprintln!(
-                    "Warning: failed to launch LightCommander ({}): {}; falling back to OS file manager",
-                    exe.display(),
+                crate::logging::warn!(
+                    "file_manager",
+                    "Failed to launch LightCommander ({}): {}; falling back to OS file manager",
+                    crate::logging::redact_path(&exe),
                     lc_error
                 );
                 return fallback(target_path).map_err(|fallback_error| {

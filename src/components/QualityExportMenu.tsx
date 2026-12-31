@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { getPreviewAsset } from '../services/imageAssetCache';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
 import { getFileName, getImageMetadata, saveScaledCopy } from '../services/tauriCommands';
+import { replaceFileNameInPath } from '../services/exportPath';
 import { useEditQueueStore } from '../state/editQueueStore';
 import { useToastStore } from '../state/toastStore';
 import { useViewerStore } from '../state/viewerStore';
@@ -81,7 +82,7 @@ function defaultOutputPath(path: string, width: number, height: number): string 
   const baseName = dotIndex >= 0 ? originalName.slice(0, dotIndex) : originalName;
   const originalExtension = pathExtension(path);
   const extension = OUTPUT_EXTENSIONS.has(originalExtension) ? `.${originalExtension}` : '.jpg';
-  return path.replace(originalName, `${baseName}-scaled-${width}x${height}${extension}`);
+  return replaceFileNameInPath(path, `${baseName}-scaled-${width}x${height}${extension}`);
 }
 
 function previewFilter(smoothing: number, sharpening: number): string | undefined {

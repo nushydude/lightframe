@@ -12,6 +12,7 @@ mod generated_cache_maintenance;
 mod image_analysis;
 mod image_metadata;
 pub mod image_resource_policy;
+mod logging;
 mod media_executor;
 mod native_codecs;
 mod path_normalization;
@@ -61,8 +62,11 @@ async fn update_recent_folders_jump_list(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::init_early();
+    logging::install_panic_hook();
+
     if let Err(error) = windows_jump_list::set_process_app_user_model_id() {
-        eprintln!("Warning: failed to set LightFrame AppUserModelID: {error}");
+        logging::warn!("startup", "Failed to set LightFrame AppUserModelID: {error}");
     }
 
     let mut builder = tauri::Builder::default()
@@ -84,6 +88,7 @@ pub fn run() {
         .manage(display_inhibition::DisplayInhibition::default())
         .manage(ai::job_manager::AiJobManager::default())
         .setup(|app| {
+            logging::init_app_logging(app.handle());
             let settings = commands::read_settings_sync(app.handle()).unwrap_or_default();
             if let Some(main_window) = app.get_webview_window("main") {
                 startup_window::restore_main_window_bounds(&main_window, &settings);
@@ -199,6 +204,9 @@ pub fn run() {
             acquire_slideshow_display_inhibition,
             release_slideshow_display_inhibition,
             update_recent_folders_jump_list,
+            logging::log_client_event,
+            logging::get_diagnostics_logs,
+            logging::open_logs_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

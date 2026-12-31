@@ -794,9 +794,10 @@ pub(crate) fn get_or_create_preview_with_generation(
             }
             Err(native_codecs::NativeError::Policy(error)) => return Err(error.to_string()),
             Err(error) => {
-                eprintln!(
+                crate::logging::warn!(
+                    "thumbnails",
                     "Windows native preview decode failed for '{}': {}. Falling back to Rust preview path.",
-                    file_path.display(),
+                    crate::logging::redact_path(file_path),
                     error
                 );
             }
@@ -1123,9 +1124,10 @@ fn generate_best_thumbnail_jpeg(
                 return Err(image::ImageError::IoError(std::io::Error::other(error)))
             }
             Err(error) => {
-                eprintln!(
+                crate::logging::warn!(
+                    "thumbnails",
                     "Windows native thumbnail decode failed for '{}': {}. Falling back to Rust thumbnail path.",
-                    file_path.display(),
+                    crate::logging::redact_path(file_path),
                     error
                 );
             }
@@ -2256,11 +2258,18 @@ fn cache_asset_bytes(
             Ok(asset) => return Ok(asset),
             Err(error) => {
                 generation.checkpoint()?;
-                eprintln!("Warning: {}. Falling back to temporary generated asset storage.", error);
+                crate::logging::warn!(
+                    "thumbnails",
+                    "{}. Falling back to temporary generated asset storage.",
+                    error
+                );
             }
         }
     } else {
-        eprintln!("Warning: generated image cache unavailable. Falling back to temporary generated asset storage.");
+        crate::logging::warn!(
+            "thumbnails",
+            "Generated image cache unavailable. Falling back to temporary generated asset storage."
+        );
     }
 
     let temp_root = temp_generated_asset_root();

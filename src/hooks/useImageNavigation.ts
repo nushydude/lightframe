@@ -31,6 +31,10 @@ import {
   setNextImageSelectionKind,
 } from '../services/performanceTelemetry';
 import { getPersistedMarkedPathsForFolder } from '../services/markedSelectionPersistence';
+import {
+  beginMarkedSelectionHydration,
+  completeMarkedSelectionHydration,
+} from '../services/markedSelectionHydration';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { useShallow } from 'zustand/react/shallow';
@@ -229,6 +233,7 @@ export async function installOpenedSession(
   state.setMarkedPaths(
     getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, snapshot.folderPath)
   );
+  completeMarkedSelectionHydration(snapshot.folderPath);
   rememberOpenedFolder(snapshot.folderPath);
   void useCurationStore
     .getState()
@@ -501,6 +506,7 @@ export function useImageNavigation() {
           preferredIndex: 0,
           preferredPath: null,
         });
+        completeMarkedSelectionHydration(nextFolderPath);
         setFolderPath(nextFolderPath);
         clearPendingFolderOpenTelemetry(loadGeneration);
         return false;
@@ -523,6 +529,7 @@ export function useImageNavigation() {
       setMarkedPaths(
         getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, nextFolderPath)
       );
+      completeMarkedSelectionHydration(nextFolderPath);
       setFolderPath(nextFolderPath);
       recordFolderOpenReconcileTelemetry(getNow() - reconcileStartedAt);
 
@@ -614,6 +621,7 @@ export function useImageNavigation() {
         setMarkedPaths(
           getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
         );
+        completeMarkedSelectionHydration(parentFolder);
         setFolderPath(parentFolder);
       } catch (err) {
         console.error('Failed to scan folder:', err);
@@ -649,12 +657,13 @@ export function useImageNavigation() {
           await discardOpenedSession(snapshot);
           return;
         }
+        const parentFolder = snapshot.folderPath;
+        beginMarkedSelectionHydration(parentFolder);
         useViewerStore.getState().setSession(snapshot);
         filePath =
           snapshot.images.find((image) => image.image_id === snapshot.selectedImageId)?.path ??
           snapshot.images[0]?.path;
         if (!filePath) return;
-        const parentFolder = snapshot.folderPath;
         setNextImageSelectionKind(scanInBackground ? 'startup-open' : 'open-image');
         setCurrentImage(
           filePath,
@@ -681,6 +690,7 @@ export function useImageNavigation() {
           setMarkedPaths(
             getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, parentFolder)
           );
+          completeMarkedSelectionHydration(parentFolder);
           setFolderScanning(false);
           return;
         }
@@ -740,6 +750,7 @@ export function useImageNavigation() {
         setFolderScanning(true);
         const snapshot = await openCurrentFolderSession(nextFolderPath, loadGeneration);
         if (!snapshot) return;
+        beginMarkedSelectionHydration(snapshot.folderPath);
         useViewerStore.getState().setSession(snapshot);
         nextFolderPath = snapshot.folderPath;
         setViewMode('viewer');

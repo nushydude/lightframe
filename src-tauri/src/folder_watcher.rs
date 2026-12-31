@@ -328,7 +328,12 @@ fn publish_watcher_batch(
     // Watcher data is only an invalidation hint. The authoritative refresh is
     // the sole index writer, after validating and committing its catalog.
     if let Err(err) = app.emit(FOLDER_WATCHER_EVENT, payload) {
-        eprintln!("Failed to emit folder watcher update for '{}': {}", folder_path.display(), err);
+        crate::logging::warn!(
+            "folder_watcher",
+            "Failed to emit folder watcher update for '{}': {}",
+            crate::logging::redact_path(folder_path),
+            err
+        );
     }
 }
 
@@ -360,9 +365,10 @@ fn watcher_payload(
                 requires_full_refresh |= classification.requires_full_refresh;
             }
             Err(err) => {
-                eprintln!(
+                crate::logging::warn!(
+                    "folder_watcher",
                     "Folder watcher error for '{}': {}. Falling back to full refresh.",
-                    folder_path.display(),
+                    crate::logging::redact_path(folder_path),
                     err
                 );
                 requires_full_refresh = true;

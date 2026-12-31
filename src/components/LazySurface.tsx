@@ -6,8 +6,10 @@ import {
   useMemo,
   useState,
   type ComponentType,
+  type ErrorInfo,
   type ReactNode,
 } from 'react';
+import { logClientError } from '../services/clientLogger';
 
 type SurfaceLoader<Props> = () => Promise<{ default: ComponentType<Props> }>;
 
@@ -31,6 +33,10 @@ class SurfaceErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    logClientError(`LazySurface:${this.props.label}`, error, errorInfo.componentStack);
   }
 
   render() {

@@ -149,6 +149,14 @@ jobs:
           releaseDraft: true
           prerelease: ${{ needs.detect-release.outputs.prerelease == 'true' }}
 
+      - name: Upload Windows release PDB symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightframe-pdb-${{ needs.detect-release.outputs.tag }}
+          path: src-tauri/target/**/release/lightframe.pdb
+          retention-days: 90
+          if-no-files-found: error
+
       - name: Update release notes and publish
         shell: bash
         env:

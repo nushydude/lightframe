@@ -418,7 +418,19 @@ fn worker(shared: Arc<Shared>) {
             checkpoint()?;
             work()
         }))
-        .unwrap_or_else(|_| Err("Media worker panicked".into()));
+        .unwrap_or_else(|payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            crate::logging::error!(
+                "media_executor",
+                "Media worker panicked: {}",
+                crate::logging::redact_text(reason)
+            );
+            Err("Media worker panicked".into())
+        });
         CANCEL.with(|slot| *slot.borrow_mut() = None);
         let consumers = {
             let mut state = shared.state.lock().unwrap();
@@ -696,7 +708,7 @@ mod tests {
         }
         finish_edit.send(()).unwrap();
         long_edit.blocking_recv().unwrap().unwrap();
-        eprintln!(
+        println!(
             "1,000-entry navigation, thumbnails, cancellation storm, edits: elapsed={:?}, stats={}",
             started.elapsed(),
             serde_json::to_string(&executor.stats()).unwrap()

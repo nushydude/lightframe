@@ -48,7 +48,10 @@ pub fn record_opened_root(app: &AppHandle, snapshot: &super::Snapshot) {
     if let Err(error) =
         history_path(app).and_then(|path| record(&path, Path::new(&snapshot.folder_path)))
     {
-        eprintln!("Unable to persist native folder approval history: {error}");
+        crate::logging::warn!(
+            "authority",
+            "Unable to persist native folder approval history: {error}"
+        );
     }
 }
 fn approved_entries(roots: Vec<String>, requested: Vec<RecentFolder>) -> Vec<RecentFolder> {

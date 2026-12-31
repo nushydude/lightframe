@@ -5,10 +5,7 @@ import type { MouseEvent as ReactMouseEvent } from 'react';
 import type { CurationFilter } from '../services/curationFilter';
 import { createViewerCommands, type ViewerCommand } from '../services/commandRegistry';
 import { closeSecondaryWindow, openSecondaryWindow } from '../services/tauriCommands';
-import {
-  resetPerformanceTelemetry,
-  setPerformanceTelemetryEnabled,
-} from '../services/performanceTelemetry';
+import { resetPerformanceTelemetry } from '../services/performanceTelemetry';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
 import { useViewerAnalysisStore } from '../state/viewerAnalysisStore';
@@ -294,7 +291,6 @@ export function useAppViewerActions({
 
   const handleTogglePerformanceTelemetry = useCallback(() => {
     const nextValue = !useViewerStore.getState().showPerformanceTelemetry;
-    setPerformanceTelemetryEnabled(nextValue);
     setShowPerformanceTelemetry(nextValue);
   }, [setShowPerformanceTelemetry]);
 

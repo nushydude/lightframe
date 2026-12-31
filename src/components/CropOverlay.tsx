@@ -38,6 +38,7 @@ const HANDLE_ORDER: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'
 export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
+  const imageBoundsRef = useRef(imageBounds);
   const [isPointerDragging, setIsPointerDragging] = useState(false);
   const cropAspectRatio = useViewerStore((state) => state.cropAspectRatio);
   const updateCropRect = useViewerStore((state) => state.updateCropRect);
@@ -48,12 +49,17 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
   );
 
   useEffect(() => {
+    imageBoundsRef.current = imageBounds;
+  }, [imageBounds]);
+
+  useEffect(() => {
     const handlePointerMove = (event: PointerEvent) => {
       const dragState = dragStateRef.current;
-      if (!dragState) {
+      if (!dragState || dragState.pointerId !== event.pointerId) {
         return;
       }
 
+      const bounds = imageBoundsRef.current;
       const deltaX = event.clientX - dragState.startX;
       const deltaY = event.clientY - dragState.startY;
 
@@ -64,10 +70,10 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
             x: dragState.startRect.x + deltaX,
             y: dragState.startRect.y + deltaY,
           },
-          imageBounds.width,
-          imageBounds.height
+          bounds.width,
+          bounds.height
         );
-        updateCropRect(pixelToNormalizedRect(movedRect, imageBounds.width, imageBounds.height));
+        updateCropRect(pixelToNormalizedRect(movedRect, bounds.width, bounds.height));
         return;
       }
 
@@ -76,14 +82,14 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
         dragState.handle,
         deltaX,
         deltaY,
-        imageBounds.width,
-        imageBounds.height,
+        bounds.width,
+        bounds.height,
         dragState.aspectRatio
       );
-      updateCropRect(pixelToNormalizedRect(resizedRect, imageBounds.width, imageBounds.height));
+      updateCropRect(pixelToNormalizedRect(resizedRect, bounds.width, bounds.height));
     };
 
-    const handlePointerUp = (event: PointerEvent) => {
+    const handlePointerEnd = (event: PointerEvent) => {
       if (dragStateRef.current?.pointerId !== event.pointerId) {
         return;
       }
@@ -91,18 +97,46 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
       setIsPointerDragging(false);
     };
 
+    const handleWindowBlur = () => {
+      if (dragStateRef.current === null) {
+        return;
+      }
+      dragStateRef.current = null;
+      setIsPointerDragging(false);
+    };
+
     window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
+    window.addEventListener('blur', handleWindowBlur);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
+      window.removeEventListener('blur', handleWindowBlur);
+      if (dragStateRef.current !== null) {
+        dragStateRef.current = null;
+        setIsPointerDragging(false);
+      }
     };
-  }, [imageBounds.height, imageBounds.width, updateCropRect]);
+  }, [updateCropRect]);
+
+  const trySetPointerCapture = (target: HTMLElement, pointerId: number) => {
+    try {
+      target.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore synthetic events or environments without pointer capture support.
+    }
+  };
 
   const beginMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || dragStateRef.current !== null) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     dragStateRef.current = {
       mode: 'move',
       pointerId: event.pointerId,
@@ -114,8 +148,12 @@ export function CropOverlay({ imageBounds, cropRect }: CropOverlayProps) {
   };
 
   const beginResize = (handle: ResizeHandle, event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || dragStateRef.current !== null) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     const lockRatio = event.shiftKey
       ? pixelRect.width / Math.max(pixelRect.height, 1)
       : getAspectRatioValue(cropAspectRatio);

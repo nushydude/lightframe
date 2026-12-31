@@ -44,6 +44,7 @@ function applicationContext(
     showSettings: false,
     showCommandPalette: false,
     isCompareMode: false,
+    isCropMode: false,
     loopSlideshow: false,
     zoomMode: 'fit',
     setFullscreen: vi.fn(),
@@ -119,6 +120,56 @@ describe('dispatchApplicationShortcut', () => {
 
     const escapeEvent = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
     expect(dispatchApplicationShortcut(escapeEvent, settingsContext)).toBe(true);
+    expect(setShowSettings).toHaveBeenCalledWith(false);
+  });
+
+  it('defers Escape handling to crop mode when crop mode is active', () => {
+    const setZoomMode = vi.fn();
+    const setFullscreen = vi.fn();
+    const setShowSettings = vi.fn();
+    const stopSlideshow = vi.fn();
+    const lastUnhandledEscapeAtRef = { current: 1234 };
+
+    for (const overrides of [
+      { zoomMode: 'fit' as const },
+      { zoomMode: 'actual' as const },
+      { isFullscreen: true },
+    ]) {
+      const escapeEvent = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      const handled = dispatchApplicationShortcut(
+        escapeEvent,
+        applicationContext(handlers({ stopSlideshow }), {
+          isCropMode: true,
+          setZoomMode,
+          setFullscreen,
+          setShowSettings,
+          lastUnhandledEscapeAtRef,
+          ...overrides,
+        })
+      );
+
+      expect(handled).toBe(false);
+      expect(escapeEvent.defaultPrevented).toBe(false);
+      expect(lastUnhandledEscapeAtRef.current).toBe(1234);
+    }
+
+    expect(setZoomMode).not.toHaveBeenCalled();
+    expect(setFullscreen).not.toHaveBeenCalled();
+    expect(setShowSettings).not.toHaveBeenCalled();
+    expect(stopSlideshow).not.toHaveBeenCalled();
+
+    const settingsEscape = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    expect(
+      dispatchApplicationShortcut(
+        settingsEscape,
+        applicationContext(handlers(), {
+          isCropMode: true,
+          showSettings: true,
+          setShowSettings,
+          lastUnhandledEscapeAtRef,
+        })
+      )
+    ).toBe(true);
     expect(setShowSettings).toHaveBeenCalledWith(false);
   });
 });

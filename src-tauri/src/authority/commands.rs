@@ -736,9 +736,10 @@ async fn best_effort_sync_xmp_sidecars(
                 if let Err(error) =
                     crate::xmp_sidecar::upsert_xmp_curation_sidecar(&root, &path, rating, favorite)
                 {
-                    eprintln!(
-                        "Warning: failed to sync XMP sidecar for '{}': {}",
-                        path.display(),
+                    crate::logging::warn!(
+                        "authority",
+                        "Failed to sync XMP sidecar for '{}': {}",
+                        crate::logging::redact_path(&path),
                         error
                     );
                 }

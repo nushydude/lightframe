@@ -1195,4 +1195,79 @@ describe('viewerStore', () => {
     expect(useViewerStore.getState().images.map((img) => img.path)).toEqual(['2.jpg']);
     expect(useViewerStore.getState().favoritePaths).toEqual({ '2.jpg': true });
   });
+
+  it('switches fill mode to fit and resets pan when entering crop mode', () => {
+    useViewerStore.setState({
+      currentImagePath: '1.jpg',
+      zoomMode: 'fill',
+      zoomLevel: 2,
+      panX: 30,
+      panY: -40,
+    });
+
+    useViewerStore.getState().enterCropMode();
+
+    expect(useViewerStore.getState()).toMatchObject({
+      isCropMode: true,
+      zoomMode: 'fit',
+      zoomLevel: 1,
+      panX: 0,
+      panY: 0,
+    });
+  });
+
+  it('clears pending cropRect on exitCropMode while preserving rotation and keeps applyCropPreview intact', () => {
+    useViewerStore.setState({
+      currentImagePath: '1.jpg',
+      currentIndex: 0,
+      images: [
+        { path: '1.jpg', file_name: '1', extension: 'jpg', size_bytes: 0, modified_at: null },
+      ],
+    });
+
+    // Without rotation: exitCropMode deletes pendingEditsByPath entry
+    useViewerStore.getState().enterCropMode();
+    useViewerStore.getState().updateCropRect({ x: 0.2, y: 0.2, width: 0.4, height: 0.4 });
+    expect(useViewerStore.getState().pendingEditsByPath['1.jpg']?.cropRect).toEqual({
+      x: 0.2,
+      y: 0.2,
+      width: 0.4,
+      height: 0.4,
+    });
+
+    useViewerStore.getState().exitCropMode();
+    expect(useViewerStore.getState().isCropMode).toBe(false);
+    expect(useViewerStore.getState().cropRect).toBeNull();
+    expect(useViewerStore.getState().pendingEditsByPath['1.jpg']).toBeUndefined();
+
+    // With rotation: exitCropMode clears cropRect & pendingCropPreview while keeping rotationDegrees
+    useViewerStore.getState().rotateClockwise();
+    useViewerStore.getState().enterCropMode();
+    useViewerStore.getState().updateCropRect({ x: 0.15, y: 0.25, width: 0.5, height: 0.5 });
+    useViewerStore.getState().exitCropMode();
+
+    expect(useViewerStore.getState().pendingEditsByPath['1.jpg']).toMatchObject({
+      rotationDegrees: 90,
+      cropRect: null,
+      pendingCropPreview: null,
+    });
+
+    // applyCropPreview keeps cropRect and pendingCropPreview intact
+    useViewerStore.getState().enterCropMode();
+    useViewerStore.getState().updateCropRect({ x: 0.1, y: 0.2, width: 0.6, height: 0.5 });
+    useViewerStore.getState().applyCropPreview();
+
+    expect(useViewerStore.getState().isCropMode).toBe(false);
+    expect(useViewerStore.getState().cropRect).toEqual({ x: 0.1, y: 0.2, width: 0.6, height: 0.5 });
+    expect(useViewerStore.getState().pendingCropPreview).toEqual({
+      x: 0.1,
+      y: 0.2,
+      width: 0.6,
+      height: 0.5,
+    });
+    expect(useViewerStore.getState().pendingEditsByPath['1.jpg']).toMatchObject({
+      cropRect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+      pendingCropPreview: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+    });
+  });
 });

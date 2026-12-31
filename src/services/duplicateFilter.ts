@@ -29,12 +29,14 @@ function buildImageLookup(images: readonly ImageFile[]): Map<string, ImageFile> 
   return lookup;
 }
 
+type ClusterEntry = { image: ImageFile; member: DuplicateCluster['members'][number] };
+
 function collectClusterMatches(
   cluster: DuplicateCluster,
   imageByNormalizedPath: ReadonlyMap<string, ImageFile>,
   seenNormalizedPaths: Set<string>
-): Array<{ image: ImageFile; member: DuplicateCluster['members'][number] }> {
-  const matched: Array<{ image: ImageFile; member: DuplicateCluster['members'][number] }> = [];
+): ClusterEntry[] {
+  const matched: ClusterEntry[] = [];
   for (const member of cluster.members) {
     const key = normalizeContactSheetPath(member.path);
     if (seenNormalizedPaths.has(key)) {
@@ -48,6 +50,29 @@ function collectClusterMatches(
     matched.push({ image, member });
   }
   return matched;
+}
+
+function resolveBestClusterEntryIndex(entries: readonly ClusterEntry[]): number {
+  const explicitBestIndex = entries.findIndex(({ member }) => member.isBest);
+  if (explicitBestIndex !== -1) {
+    return explicitBestIndex;
+  }
+
+  let bestIndex = 0;
+  for (let i = 1; i < entries.length; i += 1) {
+    if (entries[i].member.sharpnessScore > entries[bestIndex].member.sharpnessScore) {
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+function orderClusterEntries(entries: readonly ClusterEntry[], bestIndex: number): ClusterEntry[] {
+  if (bestIndex === 0) {
+    return [...entries];
+  }
+  const bestEntry = entries[bestIndex];
+  return [bestEntry, ...entries.filter((_, index) => index !== bestIndex)];
 }
 
 /**
@@ -71,22 +96,28 @@ export function applyDuplicateClusterFilter(
       imageByNormalizedPath,
       seenNormalizedPaths
     );
-    if (matchedEntries.length === 0) {
+    if (matchedEntries.length < 2) {
       continue;
     }
 
+    const bestIndex = resolveBestClusterEntryIndex(matchedEntries);
+    const bestEntry = matchedEntries[bestIndex];
+    const orderedEntries = orderClusterEntries(matchedEntries, bestIndex);
+
     clusterCount += 1;
-    const clusterSize = matchedEntries.length;
-    for (const { image, member } of matchedEntries) {
+    const clusterSize = orderedEntries.length;
+    for (const entry of orderedEntries) {
+      const { image, member } = entry;
+      const isBest = entry === bestEntry;
       orderedImages.push(image);
       clusterByPath[image.path] = {
         clusterId: cluster.clusterId,
-        isBest: member.isBest,
-        similarityToBest: member.similarityToBest,
+        isBest,
+        similarityToBest: isBest && !member.isBest ? 1 : member.similarityToBest,
         sharpnessScore: member.sharpnessScore,
         clusterSize,
       };
-      if (!member.isBest) {
+      if (!isBest) {
         duplicatePaths.push(image.path);
       }
     }

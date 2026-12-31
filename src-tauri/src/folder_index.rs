@@ -310,9 +310,10 @@ fn read_shard(shard_path: &Path, expected_folder_key: &str) -> Option<PersistedF
     let content = match fs::read_to_string(shard_path) {
         Ok(content) => content,
         Err(err) => {
-            eprintln!(
-                "Failed to read folder index shard from '{}': {}. Falling back to empty cache.",
-                shard_path.display(),
+            crate::logging::warn!(
+                "folder_index",
+                "Failed to read folder index shard '{}': {}. Falling back to empty cache.",
+                crate::logging::redact_path(shard_path),
                 err
             );
             return None;
@@ -322,9 +323,10 @@ fn read_shard(shard_path: &Path, expected_folder_key: &str) -> Option<PersistedF
     let parsed = match serde_json::from_str::<PersistedFolderIndex>(&content) {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!(
-                "Failed to parse folder index shard from '{}': {}. Falling back to empty cache.",
-                shard_path.display(),
+            crate::logging::warn!(
+                "folder_index",
+                "Failed to parse folder index shard '{}': {}. Falling back to empty cache.",
+                crate::logging::redact_path(shard_path),
                 err
             );
             return None;
@@ -332,9 +334,10 @@ fn read_shard(shard_path: &Path, expected_folder_key: &str) -> Option<PersistedF
     };
 
     if parsed.schema_version != FOLDER_INDEX_SCHEMA_VERSION {
-        eprintln!(
-            "Discarding folder index shard from '{}' due to schema version mismatch (found {}, expected {}).",
-            shard_path.display(),
+        crate::logging::warn!(
+            "folder_index",
+            "Discarding folder index shard '{}' due to schema version mismatch (found {}, expected {}).",
+            crate::logging::redact_path(shard_path),
             parsed.schema_version,
             FOLDER_INDEX_SCHEMA_VERSION
         );
@@ -342,9 +345,10 @@ fn read_shard(shard_path: &Path, expected_folder_key: &str) -> Option<PersistedF
     }
 
     if parsed.folder_key != expected_folder_key {
-        eprintln!(
-            "Discarding folder index shard from '{}' because the folder key did not match the requested folder.",
-            shard_path.display()
+        crate::logging::warn!(
+            "folder_index",
+            "Discarding folder index shard '{}' because the folder key did not match the requested folder.",
+            crate::logging::redact_path(shard_path)
         );
         return None;
     }

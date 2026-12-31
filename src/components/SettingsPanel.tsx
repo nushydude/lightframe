@@ -6,21 +6,29 @@ import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { AppSettings, QuickDestination } from '../types/settings';
 import { SAVED_VIEW_PRESET_OPTIONS, type CurationFilter } from '../services/curationFilter';
+import { getClientLogEntries } from '../services/clientLogger';
 import {
+  buildCrashReportText,
   buildDiagnosticsSnapshot,
+  collectDiagnosticsStoresState,
   copyDiagnosticsText,
+  normalizeDiagnosticsLogsPayload,
   serializeDiagnosticsSnapshot,
 } from '../services/diagnosticsSnapshot';
 import { getPerformanceTelemetrySnapshot } from '../services/performanceTelemetry';
 import {
   clearGeneratedImageCache,
+  getAiStatus,
   getCodecHealth,
+  getDiagnosticsLogs,
   getImageMetadata,
+  openLogsFolder,
   openSettings,
   openUrlExternal,
   retryNativeCodecs,
   saveDiagnosticsSnapshot,
   type CodecHealthReport,
+  type DiagnosticsLogsPayload,
   type GeneratedCacheCommandScope,
 } from '../services/tauriCommands';
 import { PERFORMANCE_MODE_LABELS } from '../services/performanceMode';
@@ -126,8 +134,17 @@ function SavedViewPresetsSettings({ settings, updateSettings }: RecentFoldersSet
 
 /** Settings panel overlay */
 export function SettingsPanel() {
-  const { settings, updateSettings, saveStatus, saveError, loadError, retrySaveSettings } =
-    useSettingsStore();
+  const {
+    settings,
+    updateSettings,
+    loadStatus,
+    saveStatus,
+    saveError,
+    loadError,
+    loadSettings,
+    retrySaveSettings,
+    resetSettingsAfterLoadError,
+  } = useSettingsStore();
   const setShowSettings = useViewerStore((s) => s.setShowSettings);
 
   const handleChange = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
@@ -216,14 +233,14 @@ export function SettingsPanel() {
           </button>
         </div>
 
-        {(saveStatus === 'saving' || saveStatus === 'error' || loadError) && (
+        {(saveStatus === 'saving' || (saveStatus === 'error' && !loadError) || loadError) && (
           <div className="settings-status" aria-live="polite">
             {saveStatus === 'saving' && (
               <div className="settings-status-saving" role="status">
                 Saving settings…
               </div>
             )}
-            {saveStatus === 'error' && (
+            {saveStatus === 'error' && !loadError && (
               <div className="settings-status-error" role="alert">
                 <span>Settings could not be saved. {saveError || 'Unknown error'}</span>
                 <button
@@ -237,7 +254,25 @@ export function SettingsPanel() {
             )}
             {loadError && (
               <div className="settings-status-error" role="alert">
-                Saved settings could not be loaded. Defaults are in use. {loadError}
+                <span>Saved settings could not be loaded. Defaults are in use. {loadError}</span>
+                <div className="setting-button-row">
+                  <button
+                    className="setting-button-secondary"
+                    disabled={loadStatus === 'loading'}
+                    onClick={() => void loadSettings()}
+                    type="button"
+                  >
+                    Retry Load
+                  </button>
+                  <button
+                    className="setting-button-secondary"
+                    disabled={loadStatus === 'loading'}
+                    onClick={() => void resetSettingsAfterLoadError()}
+                    type="button"
+                  >
+                    Reset Saved Settings
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -795,6 +830,18 @@ function CodecHealthSettings() {
   );
 }
 
+async function probeOptionalDiagnostics<T>(
+  operation: () => Promise<T>,
+  onError: (message: string) => void
+): Promise<T | null> {
+  try {
+    return await operation();
+  } catch (error) {
+    onError(error instanceof Error ? error.message : String(error));
+    return null;
+  }
+}
+
 function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport | null }) {
   const settings = useSettingsStore((state) => state.settings);
   const currentImagePath = useViewerStore((state) => state.currentImagePath);
@@ -812,55 +859,112 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
   const showPerformanceTelemetry = useViewerStore((state) => state.showPerformanceTelemetry);
   const [status, setStatus] = React.useState<string | null>(null);
   const [isBusy, setIsBusy] = React.useState(false);
+  const [logsPreview, setLogsPreview] = React.useState<DiagnosticsLogsPayload | null>(null);
 
-  const collectDiagnosticsText = React.useCallback(async () => {
-    const probeErrors: { codecHealth?: string; currentImageMetadata?: string } = {};
+  React.useEffect(() => {
+    let cancelled = false;
+    void getDiagnosticsLogs(100)
+      .then((payload) => {
+        if (!cancelled) {
+          setLogsPreview(payload);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-    let freshCodecHealth = codecHealth;
-    if (!freshCodecHealth) {
-      try {
-        freshCodecHealth = await getCodecHealth();
-      } catch (error) {
-        probeErrors.codecHealth = error instanceof Error ? error.message : String(error);
-        freshCodecHealth = null;
-      }
+  const normalizedLogsPreview = React.useMemo(
+    () => normalizeDiagnosticsLogsPayload(logsPreview),
+    [logsPreview]
+  );
+
+  const collectDiagnosticsBundle = React.useCallback(async () => {
+    const probeErrors: {
+      codecHealth?: string;
+      currentImageMetadata?: string;
+      diagnosticsLogs?: string;
+      aiStatus?: string;
+    } = {};
+
+    const freshCodecHealth =
+      codecHealth ??
+      (await probeOptionalDiagnostics(getCodecHealth, (message) => {
+        probeErrors.codecHealth = message;
+      }));
+
+    const currentImageMetadata = currentImagePath
+      ? await probeOptionalDiagnostics(
+          () => getImageMetadata(currentImagePath),
+          (message) => {
+            probeErrors.currentImageMetadata = message;
+          }
+        )
+      : null;
+
+    const [nativeMedia, backendLogs, aiStatus] = await Promise.all([
+      getNativeMediaStats().catch(() => null),
+      probeOptionalDiagnostics(
+        () => getDiagnosticsLogs(100),
+        (message) => {
+          probeErrors.diagnosticsLogs = message;
+        }
+      ),
+      probeOptionalDiagnostics(getAiStatus, (message) => {
+        probeErrors.aiStatus = message;
+      }),
+    ]);
+
+    if (backendLogs) {
+      setLogsPreview(backendLogs);
     }
 
-    let currentImageMetadata = null;
-    if (currentImagePath) {
-      try {
-        currentImageMetadata = await getImageMetadata(currentImagePath);
-      } catch (error) {
-        probeErrors.currentImageMetadata = error instanceof Error ? error.message : String(error);
-      }
-    }
+    const clientLogs = getClientLogEntries();
+    const telemetry = getPerformanceTelemetrySnapshot();
+    const stores = collectDiagnosticsStoresState();
+    const windowLabel = getCurrentWindow().label;
 
-    const snapshot = buildDiagnosticsSnapshot({
-      nativeMedia: await getNativeMediaStats().catch(() => null),
-      settings,
-      viewer: {
-        currentImagePath,
-        folderPath,
-        currentIndex,
-        visibleImageCount: images.length,
-        folderImageCount: allImages.length > 0 ? allImages.length : images.length,
-        viewMode,
-        zoomMode,
-        zoomLevel,
-        isFullscreen,
-        isSlideshowActive,
-        isFolderScanning,
-        curationFilter,
-        showPerformanceTelemetry,
-      },
-      codecHealth: freshCodecHealth,
-      telemetry: getPerformanceTelemetrySnapshot(),
-      currentImageMetadata,
-      probeErrors,
-      windowLabel: getCurrentWindow().label,
-    });
-
-    return serializeDiagnosticsSnapshot(snapshot);
+    return {
+      snapshot: buildDiagnosticsSnapshot({
+        nativeMedia,
+        settings,
+        viewer: {
+          currentImagePath,
+          folderPath,
+          currentIndex,
+          visibleImageCount: images.length,
+          folderImageCount: allImages.length > 0 ? allImages.length : images.length,
+          viewMode,
+          zoomMode,
+          zoomLevel,
+          isFullscreen,
+          isSlideshowActive,
+          isFolderScanning,
+          curationFilter,
+          showPerformanceTelemetry,
+        },
+        codecHealth: freshCodecHealth,
+        telemetry,
+        currentImageMetadata,
+        stores,
+        aiStatus,
+        logs: {
+          frontendEntries: clientLogs,
+          backendLogs,
+        },
+        probeErrors,
+        windowLabel,
+      }),
+      crashReportText: buildCrashReportText({
+        clientLogs,
+        backendLogs,
+        telemetry,
+        stores,
+        aiStatus,
+        windowLabel,
+      }),
+    };
   }, [
     allImages.length,
     codecHealth,
@@ -883,7 +987,8 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
     setIsBusy(true);
     setStatus(null);
     try {
-      await copyDiagnosticsText(await collectDiagnosticsText());
+      const { snapshot } = await collectDiagnosticsBundle();
+      await copyDiagnosticsText(serializeDiagnosticsSnapshot(snapshot));
       setStatus('Diagnostics copied');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
@@ -896,8 +1001,35 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
     setIsBusy(true);
     setStatus(null);
     try {
-      const saved = await saveDiagnosticsSnapshot(await collectDiagnosticsText());
+      const { snapshot } = await collectDiagnosticsBundle();
+      const saved = await saveDiagnosticsSnapshot(serializeDiagnosticsSnapshot(snapshot));
       if (saved) setStatus('Diagnostics saved');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCopyCrashReport = async () => {
+    setIsBusy(true);
+    setStatus(null);
+    try {
+      const { crashReportText } = await collectDiagnosticsBundle();
+      await copyDiagnosticsText(crashReportText);
+      setStatus('Crash report copied');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleOpenLogsFolder = async () => {
+    setIsBusy(true);
+    setStatus(null);
+    try {
+      await openLogsFolder();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     } finally {
@@ -910,8 +1042,19 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
       <div className="settings-group-title">Diagnostics</div>
       <p className="setting-help">
         Capture a support snapshot with app version, active settings, codec health, cache/runtime
-        stats, current image metadata, and the latest performance telemetry.
+        stats, recent logs, current image metadata, and the latest performance telemetry.
       </p>
+      {normalizedLogsPreview.lastPanic && (
+        <p className="setting-help" role="status">
+          Last recorded crash ({normalizedLogsPreview.lastPanic.timestamp || 'recent'}):{' '}
+          {normalizedLogsPreview.lastPanic.message}
+        </p>
+      )}
+      {normalizedLogsPreview.settingsQuarantineNotice && (
+        <p className="setting-help" role="status">
+          {normalizedLogsPreview.settingsQuarantineNotice}
+        </p>
+      )}
       <div className="setting-row">
         <span className="setting-label">Support snapshot</span>
         <div className="setting-button-row">
@@ -928,6 +1071,20 @@ function DiagnosticsSettings({ codecHealth }: { codecHealth: CodecHealthReport |
             disabled={isBusy}
           >
             Save JSON
+          </button>
+          <button
+            className="setting-button-secondary"
+            onClick={() => void handleCopyCrashReport()}
+            disabled={isBusy}
+          >
+            Copy Crash Report
+          </button>
+          <button
+            className="setting-button-secondary"
+            onClick={() => void handleOpenLogsFolder()}
+            disabled={isBusy}
+          >
+            Open Logs Folder
           </button>
         </div>
       </div>

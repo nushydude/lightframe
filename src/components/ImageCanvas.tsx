@@ -53,7 +53,13 @@ import {
   shouldDeferFullResolutionForTiledCandidate,
   shouldUseTiledRenderer,
 } from './tiledRenderer';
-import { getRenderedImageBounds, getImageStyle, type ImageBounds } from './imageCanvasLayout';
+import {
+  getCropPreviewLayout,
+  getRenderedImageBounds,
+  getImageStyle,
+  type ImageBounds,
+} from './imageCanvasLayout';
+import type { CropPreviewLayout } from './cropPreview';
 import { getAdjacentPreloadPlan, type NavigationDirection } from './imageCanvasPreload';
 
 type ImageCanvasProps = {
@@ -137,6 +143,7 @@ export function ImageCanvas({
     zoomLevel: 1,
   });
   const [imageBounds, setImageBounds] = useState<ImageBounds | null>(null);
+  const [cropPreviewLayout, setCropPreviewLayout] = useState<CropPreviewLayout | null>(null);
   const currentImagePath = useViewerStore((state) => state.currentImagePath);
   const animation = useAnimationPlayback(currentImagePath);
   const zoomMode = useViewerStore((state) => state.zoomMode);
@@ -1111,18 +1118,25 @@ export function ImageCanvas({
     const image = imgRef.current;
     if (!container || !image) {
       setImageBounds(null);
+      setCropPreviewLayout(null);
       return;
     }
 
     const containerRect = container.getBoundingClientRect();
     const imageRect = image.getBoundingClientRect();
-    setImageBounds(
-      getRenderedImageBounds({
+    const renderedBounds = getRenderedImageBounds({
+      containerRect,
+      image,
+      imageRect,
+      metadata,
+      zoomMode,
+    });
+    setImageBounds(renderedBounds);
+    setCropPreviewLayout(
+      getCropPreviewLayout({
         containerRect,
-        image,
         imageRect,
-        metadata,
-        zoomMode,
+        renderedBounds,
       })
     );
   }, [metadata, zoomMode]);
@@ -1130,10 +1144,29 @@ export function ImageCanvas({
   useEffect(() => {
     updateImageBounds();
     window.addEventListener('resize', updateImageBounds);
-    return () => window.removeEventListener('resize', updateImageBounds);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            updateImageBounds();
+          })
+        : null;
+    if (resizeObserver) {
+      if (containerRef.current) {
+        resizeObserver.observe(containerRef.current);
+      }
+      if (imgRef.current) {
+        resizeObserver.observe(imgRef.current);
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', updateImageBounds);
+      resizeObserver?.disconnect();
+    };
   }, [
     updateImageBounds,
     currentImagePath,
+    imageSrc,
+    isTiledRendererActive,
     zoomMode,
     zoomLevel,
     panX,
@@ -1173,6 +1206,7 @@ export function ImageCanvas({
     isFullResolutionReady,
     metadata,
     pendingCropPreview,
+    cropPreviewLayout,
     isCropMode,
   });
   const imageStyle = lookPreviewFilter

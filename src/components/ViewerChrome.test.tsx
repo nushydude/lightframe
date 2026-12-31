@@ -3119,4 +3119,104 @@ describe('ViewerChrome', () => {
       expect(screen.queryByRole('button', { name: 'Image actions' })).not.toBeInTheDocument();
     });
   });
+
+  it('saves in copy mode after applyCropPreview and hides Save after exitCropMode when no rotation is pending', async () => {
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        cropSaveMode: 'copy',
+      },
+    }));
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+    });
+    vi.mocked(grantOutput).mockImplementation(async (path: string) => ({
+      grantId: 'output-grant',
+      path,
+    }));
+    const saveCopySpy = vi.spyOn(tauriCommands, 'saveCroppedCopy').mockResolvedValue(undefined);
+
+    render(<ViewerChrome {...defaultProps} />);
+
+    act(() => {
+      useViewerStore.getState().enterCropMode();
+      useViewerStore.getState().updateCropRect({ x: 0.1, y: 0.2, width: 0.4, height: 0.3 });
+      useViewerStore.getState().exitCropMode();
+    });
+
+    expect(screen.queryByLabelText('Save pending edits')).not.toBeInTheDocument();
+
+    act(() => {
+      useViewerStore.getState().enterCropMode();
+      useViewerStore.getState().updateCropRect({ x: 0.1, y: 0.2, width: 0.4, height: 0.3 });
+      useViewerStore.getState().applyCropPreview();
+      // Even if top-level cropRect were cleared out-of-band, fallback to pendingEditsByPath/preview works
+      useViewerStore.setState({ cropRect: null });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Save pending edits'));
+    });
+
+    expect(saveCopySpy).toHaveBeenCalledWith(
+      'C:/Images/photo.jpg',
+      { x: 120, y: 160, width: 480, height: 240 },
+      { grantId: 'output-grant', path: 'C:/Images/photo-cropped.jpg' },
+      0
+    );
+  });
+
+  it('builds cropped copy paths without corrupting matching parent folders or $ patterns', async () => {
+    useViewerStore.setState({
+      currentImagePath: 'C:\\Photos\\cat.jpg\\cat.jpg',
+      isCropMode: true,
+      cropRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.3 },
+    });
+    vi.mocked(grantOutput).mockImplementation(async (path: string) => ({
+      grantId: 'output-grant',
+      path,
+    }));
+    const cropSpy = vi.spyOn(tauriCommands, 'saveCroppedCopy').mockResolvedValue(undefined);
+
+    const { rerender } = render(<ViewerChrome {...defaultProps} />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Save cropped copy'));
+    });
+
+    expect(grantOutput).toHaveBeenCalledWith('C:\\Photos\\cat.jpg\\cat-cropped.jpg');
+    expect(cropSpy).toHaveBeenCalledWith(
+      'C:\\Photos\\cat.jpg\\cat.jpg',
+      { x: 120, y: 160, width: 480, height: 240 },
+      { grantId: 'output-grant', path: 'C:\\Photos\\cat.jpg\\cat-cropped.jpg' },
+      0
+    );
+
+    vi.mocked(grantOutput).mockClear();
+    act(() => {
+      useViewerStore.setState({
+        currentImagePath: 'C:\\dir\\a$&b.png\\a$&b.png',
+        isCropMode: true,
+        cropRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.3 },
+      });
+    });
+    rerender(<ViewerChrome {...defaultProps} />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Save cropped copy'));
+    });
+
+    expect(grantOutput).toHaveBeenCalledWith('C:\\dir\\a$&b.png\\a$&b-cropped.png');
+  });
 });

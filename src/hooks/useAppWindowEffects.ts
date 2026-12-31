@@ -13,11 +13,9 @@ import { configureImageAssetCache, trimIdleImageAssetCache } from '../services/i
 import { configureThumbnailCache, trimIdleThumbnailCache } from '../services/thumbnailCache';
 import { getPerformanceModeProfile } from '../services/performanceMode';
 import { configureNativeMedia } from '../services/nativeMedia';
-import {
-  recordStartupFirstImageKnownTelemetry,
-  setPerformanceTelemetryEnabled,
-} from '../services/performanceTelemetry';
+import { recordStartupFirstImageKnownTelemetry } from '../services/performanceTelemetry';
 import { updatePersistedMarkedFolders } from '../services/markedSelectionPersistence';
+import { useMarkedSelectionHydrated } from '../services/markedSelectionHydration';
 import { mainWindowTitle } from '../services/windowTitle';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore, type ViewMode } from '../state/viewerStore';
@@ -172,6 +170,8 @@ export function useMarkedSelectionPersistence({
 }) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<PendingMarkedSelectionSnapshot | null>(null);
+  const isFolderScanning = useViewerStore((state) => state.isFolderScanning);
+  const isHydrated = useMarkedSelectionHydrated(folderPath);
 
   const persist = useCallback(
     (snapshot: PendingMarkedSelectionSnapshot | null) => {
@@ -190,15 +190,30 @@ export function useMarkedSelectionPersistence({
   );
 
   useEffect(() => {
-    if (!isMainWindow || !isLoaded) return;
-    const nextSnapshot = { folderPath, markedPaths: [...markedPaths] };
     const pendingSnapshot = pendingRef.current;
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
-      if (pendingSnapshot && pendingSnapshot.folderPath !== nextSnapshot.folderPath)
-        persist(pendingSnapshot);
     }
+    if (pendingSnapshot && pendingSnapshot.folderPath !== folderPath) {
+      pendingRef.current = null;
+      if (isMainWindow && isLoaded) {
+        persist(pendingSnapshot);
+      }
+    }
+
+    if (!isMainWindow || !isLoaded || !folderPath || isFolderScanning || !isHydrated) {
+      if (pendingRef.current) {
+        const snapshotToFlush = pendingRef.current;
+        pendingRef.current = null;
+        if (isMainWindow && isLoaded) {
+          persist(snapshotToFlush);
+        }
+      }
+      return;
+    }
+
+    const nextSnapshot = { folderPath, markedPaths: [...markedPaths] };
     pendingRef.current = nextSnapshot;
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
@@ -206,7 +221,7 @@ export function useMarkedSelectionPersistence({
       pendingRef.current = null;
       persist(snapshot);
     }, 250);
-  }, [folderPath, isLoaded, isMainWindow, markedPaths, persist]);
+  }, [folderPath, isHydrated, isFolderScanning, isLoaded, isMainWindow, markedPaths, persist]);
 
   useEffect(() => {
     return () => {
@@ -221,7 +236,6 @@ export function useMarkedSelectionPersistence({
 export function useViewerSynchronization({
   currentImagePath,
   isSecondary,
-  showPerformanceTelemetry,
   curationByPath,
   favoriteCurationPaths,
   resetZoom,
@@ -229,7 +243,7 @@ export function useViewerSynchronization({
 }: {
   currentImagePath: string | null;
   isSecondary: boolean;
-  showPerformanceTelemetry: boolean;
+  showPerformanceTelemetry?: boolean;
   curationByPath: Record<string, ImageCuration>;
   favoriteCurationPaths: Set<string>;
   resetZoom: () => void;
@@ -240,9 +254,6 @@ export function useViewerSynchronization({
 }) {
   const firstImagePathTelemetryRecordedRef = useRef(false);
 
-  useEffect(() => {
-    setPerformanceTelemetryEnabled(showPerformanceTelemetry);
-  }, [showPerformanceTelemetry]);
   useEffect(() => {
     syncFavoriteFilter(curationByPath, favoriteCurationPaths);
   }, [curationByPath, favoriteCurationPaths, syncFavoriteFilter]);

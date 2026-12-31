@@ -1275,15 +1275,25 @@ export const useViewerStore = create<ViewerState>((set, get) => {
     },
 
     enterCropMode: () => {
-      const { cropRect, pendingCropPreview } = get();
+      const { cropRect, pendingCropPreview, zoomMode } = get();
       set({
         isCropMode: true,
         cropRect: clampNormalizedRect(cropRect ?? pendingCropPreview ?? DEFAULT_CROP_RECT),
         pendingCropPreview: null,
+        ...(zoomMode === 'fill'
+          ? { zoomMode: 'fit' as const, zoomLevel: 1, panX: 0, panY: 0 }
+          : {}),
       });
     },
 
-    exitCropMode: () => set({ isCropMode: false, cropRect: null }),
+    exitCropMode: () => {
+      set({ isCropMode: false, cropRect: null });
+      syncCurrentPendingEdit((draft) => ({
+        ...draft,
+        cropRect: null,
+        pendingCropPreview: null,
+      }));
+    },
 
     updateCropRect: (rect) => {
       const nextRect = rect ? clampNormalizedRect(rect) : null;
