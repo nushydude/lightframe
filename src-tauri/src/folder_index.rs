@@ -200,17 +200,15 @@ fn is_real_dir_no_reparse(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
+    let ok = metadata.file_type().is_dir() && !metadata.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 == 0
+        ok && metadata.file_attributes() & 0x400 == 0
     }
     #[cfg(not(windows))]
     {
-        true
+        ok
     }
 }
 
@@ -218,17 +216,15 @@ fn is_real_file_no_reparse(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
+    let ok = metadata.file_type().is_file() && !metadata.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 == 0
+        ok && metadata.file_attributes() & 0x400 == 0
     }
     #[cfg(not(windows))]
     {
-        true
+        ok
     }
 }
 
