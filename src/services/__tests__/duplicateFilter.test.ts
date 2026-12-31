@@ -263,4 +263,43 @@ describe('duplicateFilter', () => {
     expect(result.duplicatePaths).toEqual([]);
     expect(result.clusterByPath).toEqual({});
   });
+
+  it('ignores non-finite sharpnessScore values when promoting the best survivor', () => {
+    const images = [makeImage('nan-first.jpg'), makeImage('finite-second.jpg')];
+    const clusters: DuplicateCluster[] = [
+      {
+        clusterId: 1,
+        bestPath: 'C:\\Photos\\deleted-best.jpg',
+        members: [
+          {
+            path: 'C:\\Photos\\deleted-best.jpg',
+            sharpnessScore: 500,
+            similarityToBest: 1,
+            isBest: true,
+          },
+          {
+            path: 'C:\\Photos\\nan-first.jpg',
+            sharpnessScore: Number.NaN,
+            similarityToBest: 0.95,
+            isBest: false,
+          },
+          {
+            path: 'C:\\Photos\\finite-second.jpg',
+            sharpnessScore: 120,
+            similarityToBest: 0.92,
+            isBest: false,
+          },
+        ],
+      },
+    ];
+
+    const result = applyDuplicateClusterFilter(images, clusters);
+
+    expect(result.images.map((img) => img.file_name)).toEqual([
+      'finite-second.jpg',
+      'nan-first.jpg',
+    ]);
+    expect(result.clusterByPath['C:\\Photos\\finite-second.jpg'].isBest).toBe(true);
+    expect(result.clusterByPath['C:\\Photos\\nan-first.jpg'].isBest).toBe(false);
+  });
 });

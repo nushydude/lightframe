@@ -88,11 +88,12 @@ function applyCropPreviewStyle(
     pendingCropPreview,
     cropPreviewLayout,
     isCropMode,
-  }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'cropPreviewLayout' | 'isCropMode'>
+    rotation,
+  }: Pick<ImageStyleOptions, 'pendingCropPreview' | 'cropPreviewLayout' | 'isCropMode' | 'rotation'>
 ): void {
   if (!pendingCropPreview || isCropMode) return;
 
-  style.clipPath = getPreviewClipPath(pendingCropPreview, cropPreviewLayout);
+  style.clipPath = getPreviewClipPath(pendingCropPreview, cropPreviewLayout, rotation);
   style.transformOrigin = 'center center';
 }
 
@@ -112,6 +113,11 @@ export type ImageBounds = {
   height: number;
 };
 
+function isQuarterTurnRotation(rotation: number): boolean {
+  const normalized = (((Math.round(rotation / 90) * 90) % 360) + 360) % 360;
+  return normalized === 90 || normalized === 270;
+}
+
 /** Returns the visible image rectangle, correcting letterbox and cover offsets in fit/fill modes. */
 export function getRenderedImageBounds({
   containerRect,
@@ -119,12 +125,14 @@ export function getRenderedImageBounds({
   imageRect,
   metadata,
   zoomMode,
+  rotation = 0,
 }: {
   containerRect: DOMRect;
   image: HTMLImageElement;
   imageRect: DOMRect;
   metadata: ImageMetadata | null;
   zoomMode: ZoomMode;
+  rotation?: number;
 }): ImageBounds {
   const baseBounds = {
     left: imageRect.left - containerRect.left,
@@ -135,8 +143,11 @@ export function getRenderedImageBounds({
 
   if (zoomMode !== 'fit' && zoomMode !== 'fill') return baseBounds;
 
-  const intrinsicWidth = image.naturalWidth || metadata?.width || 0;
-  const intrinsicHeight = image.naturalHeight || metadata?.height || 0;
+  const naturalWidth = image.naturalWidth || metadata?.width || 0;
+  const naturalHeight = image.naturalHeight || metadata?.height || 0;
+  const quarterTurn = isQuarterTurnRotation(rotation);
+  const intrinsicWidth = quarterTurn ? naturalHeight : naturalWidth;
+  const intrinsicHeight = quarterTurn ? naturalWidth : naturalHeight;
   if (
     intrinsicWidth <= 0 ||
     intrinsicHeight <= 0 ||
@@ -165,11 +176,30 @@ export function getCropPreviewLayout({
   containerRect,
   imageRect,
   renderedBounds,
+  rotation = 0,
 }: {
   containerRect: DOMRect;
   imageRect: DOMRect;
   renderedBounds: ImageBounds;
+  rotation?: number;
 }): CropPreviewLayout {
+  if (isQuarterTurnRotation(rotation)) {
+    // CSS clip-path is evaluated in the element's pre-transform coordinate box.
+    // A 90/270deg rotation swaps width and height between pre-transform and post-transform rects.
+    const elementWidth = imageRect.height;
+    const elementHeight = imageRect.width;
+    const renderedWidth = renderedBounds.height;
+    const renderedHeight = renderedBounds.width;
+    return {
+      elementWidth,
+      elementHeight,
+      offsetLeftInElement: (elementWidth - renderedWidth) / 2,
+      offsetTopInElement: (elementHeight - renderedHeight) / 2,
+      renderedWidth,
+      renderedHeight,
+    };
+  }
+
   const elementLeft = imageRect.left - containerRect.left;
   const elementTop = imageRect.top - containerRect.top;
   return {

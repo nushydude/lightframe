@@ -27,10 +27,14 @@ function subscribe(listener: () => void) {
 
 export function beginMarkedSelectionHydration(folderPath: string) {
   const key = normalizeHydrationFolderKey(folderPath);
-  if (!key || unhydratedFolderKeys.has(key)) {
+  if (!key) {
+    return;
+  }
+  if (unhydratedFolderKeys.size === 1 && unhydratedFolderKeys.has(key)) {
     return;
   }
 
+  unhydratedFolderKeys.clear();
   unhydratedFolderKeys.add(key);
   emitChange();
 }
@@ -41,6 +45,24 @@ export function completeMarkedSelectionHydration(folderPath: string) {
     return;
   }
 
+  emitChange();
+}
+
+export function clearMarkedSelectionHydration(folderPath?: string | null) {
+  if (folderPath !== undefined) {
+    const key = normalizeHydrationFolderKey(folderPath);
+    if (!key || !unhydratedFolderKeys.delete(key)) {
+      return;
+    }
+    emitChange();
+    return;
+  }
+
+  if (unhydratedFolderKeys.size === 0) {
+    return;
+  }
+
+  unhydratedFolderKeys.clear();
   emitChange();
 }
 

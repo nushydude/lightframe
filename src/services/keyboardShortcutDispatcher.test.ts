@@ -365,4 +365,30 @@ describe('dispatchViewerShortcut', () => {
     expect(ctrlDelete.defaultPrevented).toBe(false);
     expect(deleteCurrentImage).toHaveBeenCalledTimes(2);
   });
+
+  it('closes Settings on Escape even when Crop Mode or Compare Mode is active', () => {
+    const setShowSettings = vi.fn();
+    const shortcutHandlers = handlers();
+
+    const cropSettingsContext = applicationContext(shortcutHandlers, {
+      isCropMode: true,
+      showSettings: true,
+      setShowSettings,
+    });
+    const escapeInCrop = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    expect(dispatchApplicationShortcut(escapeInCrop, cropSettingsContext)).toBe(true);
+    expect(escapeInCrop.defaultPrevented).toBe(true);
+    expect(setShowSettings).toHaveBeenCalledWith(false);
+
+    setShowSettings.mockClear();
+    const compareSettingsContext = applicationContext(shortcutHandlers, {
+      isCompareMode: true,
+      showSettings: true,
+      setShowSettings,
+    });
+    const escapeInCompare = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    expect(dispatchApplicationShortcut(escapeInCompare, compareSettingsContext)).toBe(true);
+    expect(escapeInCompare.defaultPrevented).toBe(true);
+    expect(setShowSettings).toHaveBeenCalledWith(false);
+  });
 });

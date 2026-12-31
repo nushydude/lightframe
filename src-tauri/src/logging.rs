@@ -547,9 +547,15 @@ fn match_sensitive_span(text: &str, start: usize) -> Option<(usize, String)> {
         return Some((end, redact_path_str(&text[start..end])));
     }
 
-    // POSIX user home paths: /Users/... or /home/...
+    // POSIX paths: /Users/..., /home/..., /mnt/..., /Volumes/..., /tmp/...
     let boundary_ok = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'/');
-    if boundary_ok && (rest.starts_with("/Users/") || rest.starts_with("/home/")) {
+    if boundary_ok
+        && (rest.starts_with("/Users/")
+            || rest.starts_with("/home/")
+            || rest.starts_with("/mnt/")
+            || rest.starts_with("/Volumes/")
+            || rest.starts_with("/tmp/"))
+    {
         let end = scan_path_end(text, start, quoted_delim, 1);
         return Some((end, redact_path_str(&text[start..end])));
     }
@@ -587,24 +593,10 @@ fn is_hard_unquoted_path_delimiter(
 ) -> bool {
     let bytes = text.as_bytes();
     let b = bytes[pos];
-    matches!(
-        b,
-        b'\r'
-            | b'\n'
-            | b'\t'
-            | b'\''
-            | b'"'
-            | b'<'
-            | b'>'
-            | b'|'
-            | b','
-            | b';'
-            | b')'
-            | b']'
-            | b'}'
-    ) || (b == b':'
-        && pos - path_start > min_colon_offset
-        && bytes.get(pos + 1).is_none_or(|next| next.is_ascii_whitespace() || *next == b':'))
+    matches!(b, b'\r' | b'\n' | b'\t' | b'"' | b'<' | b'>' | b'|' | b';' | b']' | b'}')
+        || (b == b':'
+            && pos - path_start > min_colon_offset
+            && bytes.get(pos + 1).is_none_or(|next| next.is_ascii_whitespace() || *next == b':'))
 }
 
 fn starts_path_or_url_at(text: &str, pos: usize) -> bool {
@@ -622,6 +614,9 @@ fn starts_path_or_url_at(text: &str, pos: usize) -> bool {
         || rest.starts_with("//")
         || rest.starts_with("/Users/")
         || rest.starts_with("/home/")
+        || rest.starts_with("/mnt/")
+        || rest.starts_with("/Volumes/")
+        || rest.starts_with("/tmp/")
     {
         return true;
     }
@@ -642,12 +637,67 @@ fn ends_with_file_extension(segment: &str) -> bool {
         && ext.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+fn is_hard_prose_stopword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "failed"
+            | "error"
+            | "denied"
+            | "missing"
+            | "not"
+            | "no"
+            | "is"
+            | "was"
+            | "could"
+            | "cannot"
+            | "unable"
+            | "cleanly"
+            | "successfully"
+            | "because"
+            | "while"
+            | "when"
+            | "after"
+            | "before"
+            | "during"
+            | "returned"
+            | "exited"
+            | "timed"
+            | "blocked"
+            | "rejected"
+            | "unavailable"
+            | "expired"
+            | "invalid"
+            | "corrupt"
+            | "empty"
+            | "found"
+            | "exists"
+            | "opened"
+            | "closed"
+            | "saved"
+            | "loaded"
+            | "deleted"
+            | "removed"
+            | "moved"
+            | "copied"
+            | "renamed"
+            | "written"
+            | "read"
+            | "code"
+            | "status"
+            | "exit"
+    )
+}
+
+fn is_connector_stopword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "and" | "or" | "with" | "for" | "from" | "to" | "in" | "on" | "at"
+    )
+}
+
 fn is_unquoted_space_boundary(text: &str, pos: usize) -> bool {
-    let bytes = text.as_bytes();
-    bytes.get(pos + 1) == Some(&b'(')
-        || starts_path_or_url_at(text, pos + 1)
-        || text[pos..].starts_with(" / ")
-        || text[pos..].starts_with(" \\ ")
+    starts_path_or_url_at(text, pos + 1)
+        || text.get(pos..).is_some_and(|rest| rest.starts_with(" / ") || rest.starts_with(" \\ "))
 }
 
 fn find_unquoted_lookahead_end(
@@ -666,7 +716,155 @@ fn find_unquoted_lookahead_end(
         }
         pos += 1;
     }
+    while pos > from && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
     pos
+}
+
+fn current_path_segment(text: &str, start: usize, end: usize) -> &str {
+    match text[start..end].rfind(['/', '\\']) {
+        Some(sep_idx) => &text[start + sep_idx + 1..end],
+        None => &text[start..end],
+    }
+}
+
+fn find_last_extension_end(text: &str, from: usize, limit: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = from;
+    let mut last_ext_end: Option<usize> = None;
+
+    while pos < limit {
+        while pos < limit && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let tok_start = pos;
+        while pos < limit && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if tok_start >= pos {
+            break;
+        }
+        let mut trimmed_end = pos;
+        while trimmed_end > tok_start && matches!(bytes[trimmed_end - 1], b',' | b':') {
+            trimmed_end -= 1;
+        }
+        if trimmed_end <= tok_start {
+            continue;
+        }
+        let token = &text[tok_start..trimmed_end];
+        if ends_with_file_extension(token) {
+            last_ext_end = Some(trimmed_end);
+        } else if is_hard_prose_stopword(token)
+            || (last_ext_end.is_some() && is_connector_stopword(token))
+        {
+            break;
+        }
+    }
+
+    last_ext_end
+}
+
+fn read_next_token(text: &str, from: usize, limit: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut tok_start = from;
+    while tok_start < limit && bytes[tok_start] == b' ' {
+        tok_start += 1;
+    }
+    let mut tok_end = tok_start;
+    while tok_end < limit && !bytes[tok_end].is_ascii_whitespace() {
+        tok_end += 1;
+    }
+    &text[tok_start..tok_end]
+}
+
+fn scan_quoted_path_end(text: &str, start: usize, quoted_delim: u8) -> usize {
+    let bytes = text.as_bytes();
+    if quoted_delim != b'\'' {
+        let mut end = start;
+        while end < bytes.len() {
+            if bytes[end] == quoted_delim || bytes[end] == b'\r' || bytes[end] == b'\n' {
+                break;
+            }
+            end += 1;
+        }
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return end;
+    }
+
+    // Single-quoted mode: precompute the last path separator before line end or another path/URL
+    // so internal apostrophes (e.g. "Alice's Photos", "O'Connor", "Chris' Photos") stay intact
+    // in strictly O(N) time.
+    let mut scan = start;
+    let mut last_sep: Option<usize> = None;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        if scan > start
+            && matches!(bytes[scan - 1], b' ' | b'\'' | b',' | b';')
+            && starts_path_or_url_at(text, scan)
+        {
+            break;
+        }
+        if b == b'\\' || b == b'/' {
+            last_sep = Some(scan);
+        }
+        scan += 1;
+    }
+
+    let mut end = start;
+    while end < scan {
+        let b = bytes[end];
+        if b == b'\'' {
+            let next_is_word = bytes.get(end + 1).is_some_and(|next| next.is_ascii_alphanumeric());
+            if next_is_word {
+                end += 1;
+                continue;
+            }
+            if ends_with_file_extension(current_path_segment(text, start, end)) {
+                break;
+            }
+            if last_sep.is_some_and(|sep| end < sep) {
+                end += 1;
+                continue;
+            }
+            break;
+        }
+        end += 1;
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ends_with_file_extension_at(
+    text: &str,
+    seg_start: usize,
+    end: usize,
+    last_dot: Option<usize>,
+) -> bool {
+    let Some(dot_pos) = last_dot else {
+        return false;
+    };
+    if dot_pos <= seg_start || dot_pos >= end {
+        return false;
+    }
+    let ext_len = end - dot_pos - 1;
+    if !(1..=8).contains(&ext_len) {
+        return false;
+    }
+    let prev_byte = text.as_bytes()[dot_pos - 1];
+    if matches!(prev_byte, b'/' | b'\\' | b' ') {
+        return false;
+    }
+    let ext_bytes = &text.as_bytes()[dot_pos + 1..end];
+    ext_bytes.iter().all(|b| b.is_ascii_alphanumeric())
+        && ext_bytes.iter().any(|b| b.is_ascii_alphabetic())
 }
 
 fn scan_path_end(
@@ -675,34 +873,66 @@ fn scan_path_end(
     quoted_delim: Option<u8>,
     min_colon_offset: usize,
 ) -> usize {
+    if let Some(q) = quoted_delim {
+        return scan_quoted_path_end(text, start, q);
+    }
+
     let bytes = text.as_bytes();
+    let span_end = find_unquoted_lookahead_end(text, start, start, min_colon_offset);
+    let last_sep = text[start..span_end].rfind(['\\', '/']).map(|rel| start + rel);
+    let ext_scan_start = last_sep.map_or(start, |sep| sep + 1);
+    let last_ext_end = find_last_extension_end(text, ext_scan_start, span_end);
+
     let mut end = start;
-    while end < bytes.len() {
+    let mut open_parens: usize = 0;
+    let mut seg_start = start;
+    let mut last_dot: Option<usize> = None;
+
+    while end < span_end {
         let b = bytes[end];
-        if let Some(q) = quoted_delim {
-            if b == q || b == b'\r' || b == b'\n' {
+        if b == b'\\' || b == b'/' {
+            seg_start = end + 1;
+            last_dot = None;
+        } else if b == b'.' {
+            last_dot = Some(end);
+        } else if b == b'(' {
+            open_parens = open_parens.saturating_add(1);
+        } else if b == b')' {
+            if open_parens == 0 {
                 break;
             }
-        } else if is_hard_unquoted_path_delimiter(text, end, start, min_colon_offset) {
-            break;
+            open_parens -= 1;
+        } else if b == b'\'' {
+            let next_is_word = bytes.get(end + 1).is_some_and(|next| next.is_ascii_alphanumeric());
+            let has_continuation = last_sep.is_some_and(|sep| end < sep)
+                || last_ext_end.is_some_and(|ext_end| end < ext_end);
+            if !next_is_word && !has_continuation {
+                break;
+            }
+        } else if b == b',' {
+            let has_continuation = last_sep.is_some_and(|sep| end < sep)
+                || last_ext_end.is_some_and(|ext_end| end < ext_end);
+            if ends_with_file_extension_at(text, seg_start, end, last_dot) || !has_continuation {
+                break;
+            }
         } else if b == b' ' {
-            if is_unquoted_space_boundary(text, end) {
-                break;
-            }
-            let current_segment = match text[start..end].rfind(['/', '\\']) {
-                Some(sep_idx) => &text[start + sep_idx + 1..end],
-                None => &text[start..end],
-            };
-            if ends_with_file_extension(current_segment) {
-                break;
-            }
-            let lookahead_end = find_unquoted_lookahead_end(text, end + 1, start, min_colon_offset);
-            let lookahead = &text[end + 1..lookahead_end];
-            let has_separator_ahead = lookahead.contains(['\\', '/']);
-            let completes_filename_ahead =
-                !has_separator_ahead && ends_with_file_extension(lookahead);
-            if !has_separator_ahead && !completes_filename_ahead {
-                break;
+            let has_continuation = last_sep.is_some_and(|sep| end < sep)
+                || last_ext_end.is_some_and(|ext_end| end < ext_end);
+
+            if ends_with_file_extension_at(text, seg_start, end, last_dot) {
+                if !has_continuation {
+                    break;
+                }
+            } else if !has_continuation {
+                let next_token = read_next_token(text, end + 1, span_end);
+                let trimmed = next_token.trim_end_matches([',', ':']);
+                if trimmed.is_empty()
+                    || next_token.starts_with('(')
+                    || is_hard_prose_stopword(trimmed)
+                    || is_connector_stopword(trimmed)
+                {
+                    break;
+                }
             }
         } else if b.is_ascii_whitespace() {
             break;
@@ -737,6 +967,14 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+struct PanicHookReentrancyGuard;
+
+impl Drop for PanicHookReentrancyGuard {
+    fn drop(&mut self) {
+        IN_PANIC_HOOK.with(|flag| flag.set(false));
+    }
+}
+
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.get_or_init(|| {
         let previous = std::panic::take_hook();
@@ -750,8 +988,8 @@ pub fn install_panic_hook() {
                 }
             });
             if !entered {
+                let _guard = PanicHookReentrancyGuard;
                 record_panic_info(info);
-                IN_PANIC_HOOK.with(|flag| flag.set(false));
             }
             previous(info);
         }));
@@ -951,19 +1189,12 @@ fn parse_client_level(raw: &str) -> Result<Level, String> {
     }
 }
 
-fn log_client_event_with_limiter(
-    limiter: &Mutex<VecDeque<Instant>>,
-    now: Instant,
-    level: String,
+fn write_client_event(
+    parsed_level: Level,
     source: String,
     message: String,
     context: Option<String>,
-) -> Result<(), String> {
-    let parsed_level = parse_client_level(&level)?;
-    if !accept_client_event(limiter, now) {
-        return Ok(());
-    }
-
+) {
     let safe_source = redact_text(&truncate_chars(&source, MAX_CLIENT_SOURCE_CHARS));
     let safe_message = redact_text(&truncate_chars(&message, MAX_CLIENT_MESSAGE_CHARS));
     let safe_context = context
@@ -982,6 +1213,23 @@ fn log_client_event_with_limiter(
     };
 
     log_line(parsed_level, &target, &body);
+}
+
+#[cfg(test)]
+fn log_client_event_with_limiter(
+    limiter: &Mutex<VecDeque<Instant>>,
+    now: Instant,
+    level: String,
+    source: String,
+    message: String,
+    context: Option<String>,
+) -> Result<(), String> {
+    let parsed_level = parse_client_level(&level)?;
+    if !accept_client_event(limiter, now) {
+        return Ok(());
+    }
+
+    write_client_event(parsed_level, source, message, context);
     Ok(())
 }
 
@@ -1006,20 +1254,22 @@ fn safe_log_dir_display(log_dir: &Path) -> String {
 }
 
 #[tauri::command]
-pub fn log_client_event(
+pub async fn log_client_event(
     level: String,
     source: String,
     message: String,
     context: Option<String>,
 ) -> Result<(), String> {
-    log_client_event_with_limiter(
-        &CLIENT_RATE_LIMITER,
-        Instant::now(),
-        level,
-        source,
-        message,
-        context,
-    )
+    let parsed_level = parse_client_level(&level)?;
+    if !accept_client_event(&CLIENT_RATE_LIMITER, Instant::now()) {
+        return Ok(());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        write_client_event(parsed_level, source, message, context);
+    })
+    .await
+    .map_err(|error| format!("Client log writer task failed: {error}"))
 }
 
 #[tauri::command]
@@ -1213,6 +1463,145 @@ mod tests {
         assert!(!file_url_utf8.contains("Alice"), "scrubbed: {file_url_utf8}");
         assert!(!file_url_utf8.contains("café"), "scrubbed: {file_url_utf8}");
         assert_eq!(file_url_utf8, "[redacted-path]");
+    }
+
+    #[test]
+    fn redact_text_scrubs_adversarial_real_world_filenames_and_folders() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                r"Failed to read C:\Users\Alice Smith\My Photos\my secret photo.jpg",
+                &["Alice", "Smith", "My Photos", "secret", "photo.jpg"],
+                &["Failed to read ", "(.jpg)"],
+            ),
+            (
+                r"Error in C:\Users\Alice\Alice's Photos\secret.jpg",
+                &["Alice", "'s", "Photos", "secret"],
+                &["Error in ", "(.jpg)"],
+            ),
+            (
+                "Error in /Users/Alice Smith/My Photos/my secret photo.jpg",
+                &["Alice", "Smith", "My Photos", "secret", "photo.jpg"],
+                &["Error in ", "(.jpg)"],
+            ),
+            (
+                r"Failed to open C:\Users\Alice\My Secret Folder",
+                &["Alice", "My", "Secret", "Folder"],
+                &["Failed to open path#"],
+            ),
+            (
+                r"Failed to open C:\Users\Alice\My Secret Folder: Permission denied",
+                &["Alice", "Secret", "Folder"],
+                &["Failed to open path#", ": Permission denied"],
+            ),
+            (
+                r"C:\Users\Alice\Alice's Photos\IMG (1).jpg",
+                &["Alice", "'s", "Photos", "IMG", "(1)"],
+                &["path#", "(.jpg)"],
+            ),
+            (
+                r"C:\Users\Alice\Vacation (2026)\secret.jpg",
+                &["Alice", "Vacation", "(2026)", "secret"],
+                &["path#", "(.jpg)"],
+            ),
+            (
+                r"C:\Users\Alice\Photos, Summer\secret.jpg",
+                &["Alice", "Photos", "Summer", "secret"],
+                &["path#", "(.jpg)"],
+            ),
+            (
+                r"C:\Users\Alice\john.doe Pictures\secret.jpg",
+                &["Alice", "john.doe", "Pictures", "secret"],
+                &["path#", "(.jpg)"],
+            ),
+            (
+                r"C:\Users\Alice\my.photo 2.jpg",
+                &["Alice", "my.photo", "2.jpg"],
+                &["path#", "(.jpg)"],
+            ),
+            (
+                "Failed on /Volumes/Alice's Drive/Summer, 2026/IMG (1).heic: permission denied",
+                &["Alice", "Drive", "Summer", "2026", "IMG", "(1)"],
+                &["Failed on path#", "(.heic): permission denied"],
+            ),
+            (
+                r"Error in 'C:\Users\Alice\Alice's Photos\secret.jpg': denied",
+                &["Alice", "'s", "Photos", "secret"],
+                &["Error in 'path#", "(.jpg)': denied"],
+            ),
+            (
+                r"'C:\Users\O'Connor\secret.jpg'",
+                &["O'Connor", "Connor", "secret"],
+                &["'path#", "(.jpg)'"],
+            ),
+            (
+                r"'C:\Users\Chris' Photos\secret.jpg'",
+                &["Chris", "Photos", "secret"],
+                &["'path#", "(.jpg)'"],
+            ),
+            (
+                r"Failed on C:\Users\Alice\Mom and Dad\Bride and Groom.jpg",
+                &["Alice", "Mom", "Dad", "Bride", "Groom"],
+                &["Failed on path#", "(.jpg)"],
+            ),
+            (
+                r"Failed on C:\Users\Alice\Trip to Paris.jpg with code 5",
+                &["Alice", "Trip", "Paris"],
+                &["Failed on path#", "(.jpg) with code 5"],
+            ),
+        ];
+
+        for (input, forbidden, required) in cases {
+            let scrubbed = redact_text(input);
+            for token in *forbidden {
+                assert!(
+                    !scrubbed.contains(token),
+                    "leaked '{token}' from '{input}' -> '{scrubbed}'"
+                );
+            }
+            for token in *required {
+                assert!(
+                    scrubbed.contains(token),
+                    "missing '{token}' from '{input}' -> '{scrubbed}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redact_text_runs_in_linear_time_on_pathological_inputs() {
+        let long_spaced = format!(r"Failed on C:\a {}end", "word ".repeat(3000));
+        let started = Instant::now();
+        let scrubbed_spaced = redact_text(&long_spaced);
+        let elapsed_spaced = started.elapsed();
+        assert!(scrubbed_spaced.starts_with("Failed on path#"));
+        assert!(
+            elapsed_spaced < Duration::from_millis(200),
+            "long spaced path redaction took {elapsed_spaced:?}"
+        );
+
+        let long_quotes = format!(r"'C:\Users\Alice\a'{}", "'".repeat(5000));
+        let started_quotes = Instant::now();
+        let scrubbed_quotes = redact_text(&long_quotes);
+        let elapsed_quotes = started_quotes.elapsed();
+        assert!(!scrubbed_quotes.contains("Alice"));
+        assert!(
+            elapsed_quotes < Duration::from_millis(200),
+            "repeated quote redaction took {elapsed_quotes:?}"
+        );
+    }
+
+    #[test]
+    fn panic_hook_reentrancy_guard_resets_flag_on_unwind() {
+        IN_PANIC_HOOK.with(|flag| flag.set(false));
+        let _ = std::panic::catch_unwind(|| {
+            IN_PANIC_HOOK.with(|flag| flag.set(true));
+            let _guard = PanicHookReentrancyGuard;
+            panic!("simulated nested panic");
+        });
+        assert!(
+            !IN_PANIC_HOOK.with(|flag| flag.get()),
+            "IN_PANIC_HOOK must reset to false even after unwinding"
+        );
     }
 
     #[test]

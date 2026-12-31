@@ -133,6 +133,15 @@ function SavedViewPresetsSettings({ settings, updateSettings }: RecentFoldersSet
 }
 
 /** Settings panel overlay */
+function formatLoadErrorMessage(
+  loadError: string,
+  saveStatus: 'idle' | 'saving' | 'error',
+  saveError: string | null
+): string {
+  const base = `Saved settings could not be loaded. Defaults are in use. ${loadError}`;
+  return saveStatus === 'error' ? `${base} Reset failed: ${saveError || 'Unknown error'}` : base;
+}
+
 export function SettingsPanel() {
   const {
     settings,
@@ -254,11 +263,11 @@ export function SettingsPanel() {
             )}
             {loadError && (
               <div className="settings-status-error" role="alert">
-                <span>Saved settings could not be loaded. Defaults are in use. {loadError}</span>
+                <span>{formatLoadErrorMessage(loadError, saveStatus, saveError)}</span>
                 <div className="setting-button-row">
                   <button
                     className="setting-button-secondary"
-                    disabled={loadStatus === 'loading'}
+                    disabled={loadStatus === 'loading' || saveStatus === 'saving'}
                     onClick={() => void loadSettings()}
                     type="button"
                   >
@@ -266,7 +275,7 @@ export function SettingsPanel() {
                   </button>
                   <button
                     className="setting-button-secondary"
-                    disabled={loadStatus === 'loading'}
+                    disabled={loadStatus === 'loading' || saveStatus === 'saving'}
                     onClick={() => void resetSettingsAfterLoadError()}
                     type="button"
                   >

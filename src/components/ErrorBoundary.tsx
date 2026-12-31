@@ -8,6 +8,7 @@ import {
   copyDiagnosticsText,
 } from '../services/diagnosticsSnapshot';
 import { getPerformanceTelemetrySnapshot } from '../services/performanceTelemetry';
+import { getDiagnosticsLogs } from '../services/tauriCommands';
 
 interface Props {
   children?: ReactNode;
@@ -49,10 +50,12 @@ export class ErrorBoundary extends Component<Props, State> {
   private handleCopyCrashReport = async () => {
     this.setState({ isCopying: true, copyStatus: null });
     try {
+      const backendLogs = await getDiagnosticsLogs(50).catch(() => null);
       const report = buildCrashReportText({
         error: this.state.error,
         componentStack: this.state.componentStack,
         clientLogs: getClientLogEntries(),
+        backendLogs,
         telemetry: getPerformanceTelemetrySnapshot(),
         stores: collectDiagnosticsStoresState(),
         windowLabel: getWindowLabelSafely(),

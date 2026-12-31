@@ -52,6 +52,10 @@ function collectClusterMatches(
   return matched;
 }
 
+function normalizeSharpnessScore(score: number | undefined): number {
+  return typeof score === 'number' && Number.isFinite(score) ? score : -Infinity;
+}
+
 function resolveBestClusterEntryIndex(entries: readonly ClusterEntry[]): number {
   const explicitBestIndex = entries.findIndex(({ member }) => member.isBest);
   if (explicitBestIndex !== -1) {
@@ -59,9 +63,12 @@ function resolveBestClusterEntryIndex(entries: readonly ClusterEntry[]): number 
   }
 
   let bestIndex = 0;
+  let bestScore = normalizeSharpnessScore(entries[0]?.member.sharpnessScore);
   for (let i = 1; i < entries.length; i += 1) {
-    if (entries[i].member.sharpnessScore > entries[bestIndex].member.sharpnessScore) {
+    const score = normalizeSharpnessScore(entries[i].member.sharpnessScore);
+    if (score > bestScore) {
       bestIndex = i;
+      bestScore = score;
     }
   }
   return bestIndex;

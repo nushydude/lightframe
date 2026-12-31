@@ -246,4 +246,26 @@ describe('settingsStore', () => {
     );
     expect(writeSettingsMock).toHaveBeenCalledTimes(3);
   });
+
+  it('clears stale saveStatus and saveError when loadSettings succeeds after a failed reset', async () => {
+    useSettingsStore.setState({
+      isLoaded: true,
+      loadStatus: 'error',
+      loadError: 'settings file unavailable',
+    });
+
+    writeSettingsMock.mockRejectedValueOnce(new Error('disk readonly'));
+    await expect(useSettingsStore.getState().resetSettingsAfterLoadError()).resolves.toBe(false);
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('disk readonly');
+
+    readSettingsMock.mockResolvedValueOnce({ ...DEFAULT_SETTINGS, theme: 'light' });
+    await useSettingsStore.getState().loadSettings();
+
+    expect(useSettingsStore.getState().loadStatus).toBe('loaded');
+    expect(useSettingsStore.getState().loadError).toBeNull();
+    expect(useSettingsStore.getState().saveStatus).toBe('idle');
+    expect(useSettingsStore.getState().saveError).toBeNull();
+    expect(useSettingsStore.getState().settings.theme).toBe('light');
+  });
 });

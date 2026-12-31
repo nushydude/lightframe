@@ -200,12 +200,12 @@ describe('SettingsPanel', () => {
     expect(retrySaveSettings).toHaveBeenCalledTimes(1);
   });
 
-  it('shows load errors separately with recovery actions and suppresses save retry', async () => {
+  it('shows load errors separately with recovery actions, surfaces reset save errors, and disables buttons while saving', async () => {
     const loadSettings = vi.fn().mockResolvedValue(undefined);
     const resetSettingsAfterLoadError = vi.fn().mockResolvedValue(true);
     useSettingsStore.setState({
       saveStatus: 'error',
-      saveError: 'suppressed while loadError active',
+      saveError: 'disk write failed',
       loadStatus: 'error',
       loadError: 'settings file unavailable',
       loadSettings,
@@ -214,9 +214,11 @@ describe('SettingsPanel', () => {
 
     render(<SettingsPanel />);
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(
       'Saved settings could not be loaded. Defaults are in use. settings file unavailable'
     );
+    expect(alert).toHaveTextContent('Reset failed: disk write failed');
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry Load' }));
@@ -224,6 +226,12 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Reset Saved Settings' }));
     expect(resetSettingsAfterLoadError).toHaveBeenCalledTimes(1);
+
+    useSettingsStore.setState({ saveStatus: 'saving' });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Retry Load' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reset Saved Settings' })).toBeDisabled();
+    });
   });
 
   it('copies an enriched crash report and opens the logs folder from Diagnostics', async () => {

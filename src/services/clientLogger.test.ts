@@ -61,6 +61,68 @@ describe('clientLogger', () => {
     );
   });
 
+  it('redacts real-world paths with spaces, apostrophes, parentheses, commas, dotted stems, and unquoted folders', () => {
+    expect(
+      sanitizeLogText('Failed to read C:\\Users\\Alice Smith\\My Photos\\my secret photo.jpg')
+    ).toBe('Failed to read [redacted-path]');
+    expect(sanitizeLogText("Error in C:\\Users\\Alice\\Alice's Photos\\secret.jpg")).toBe(
+      'Error in [redacted-path]'
+    );
+    expect(sanitizeLogText('Error in /Users/Alice Smith/My Photos/my secret photo.jpg')).toBe(
+      'Error in [redacted-path]'
+    );
+    expect(sanitizeLogText('Failed to open C:\\Users\\Alice\\My Secret Folder')).toBe(
+      'Failed to open [redacted-path]'
+    );
+    expect(
+      sanitizeLogText('Failed to open C:\\Users\\Alice\\My Secret Folder: Permission denied')
+    ).toBe('Failed to open [redacted-path]: Permission denied');
+    expect(sanitizeLogText("C:\\Users\\Alice\\Alice's Photos\\IMG (1).jpg")).toBe(
+      '[redacted-path]'
+    );
+    expect(sanitizeLogText('C:\\Users\\Alice\\Vacation (2026)\\secret.jpg')).toBe(
+      '[redacted-path]'
+    );
+    expect(sanitizeLogText('C:\\Users\\Alice\\Photos, Summer\\secret.jpg')).toBe('[redacted-path]');
+    expect(sanitizeLogText('C:\\Users\\Alice\\john.doe Pictures\\secret.jpg')).toBe(
+      '[redacted-path]'
+    );
+    expect(sanitizeLogText('C:\\Users\\Alice\\my.photo 2.jpg')).toBe('[redacted-path]');
+    expect(
+      sanitizeLogText('Read /Volumes/Alice Drive/Photos (2026)/pic.heic and /mnt/data/My Folder')
+    ).toBe('Read [redacted-path] and [redacted-path]');
+    expect(sanitizeLogText('Temp /tmp/my secret export.png failed')).toBe(
+      'Temp [redacted-path] failed'
+    );
+    expect(sanitizeLogText("Error in 'C:\\Users\\Alice\\Alice's Photos\\secret.jpg': denied")).toBe(
+      "Error in '[redacted-path]': denied"
+    );
+    expect(sanitizeLogText("'C:\\Users\\O'Connor\\secret.jpg'")).toBe("'[redacted-path]'");
+    expect(sanitizeLogText("'C:\\Users\\Chris' Photos\\secret.jpg'")).toBe("'[redacted-path]'");
+    expect(sanitizeLogText('Failed on C:\\Users\\Alice\\Mom and Dad\\Bride and Groom.jpg')).toBe(
+      'Failed on [redacted-path]'
+    );
+    expect(sanitizeLogText('Failed on C:\\Users\\Alice\\Trip to Paris.jpg with code 5')).toBe(
+      'Failed on [redacted-path] with code 5'
+    );
+  });
+
+  it('redacts pathological spaced and single-quoted inputs in linear time', () => {
+    const longSpaced = `Failed on C:\\a ${'word '.repeat(3000)}end`;
+    const startedSpaced = performance.now();
+    const scrubbedSpaced = sanitizeLogText(longSpaced);
+    const elapsedSpaced = performance.now() - startedSpaced;
+    expect(scrubbedSpaced).toBe('Failed on [redacted-path]');
+    expect(elapsedSpaced).toBeLessThan(100);
+
+    const longQuotes = `'C:\\Users\\Alice\\a'${"'".repeat(5000)}`;
+    const startedQuotes = performance.now();
+    const scrubbedQuotes = sanitizeLogText(longQuotes);
+    const elapsedQuotes = performance.now() - startedQuotes;
+    expect(scrubbedQuotes).not.toContain('Alice');
+    expect(elapsedQuotes).toBeLessThan(100);
+  });
+
   it('keeps a bounded ring buffer of 150 entries', () => {
     for (let index = 0; index < MAX_CLIENT_LOG_ENTRIES + 25; index += 1) {
       logClientInfo('TestSource', `Event ${index}`);

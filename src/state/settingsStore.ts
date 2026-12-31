@@ -46,7 +46,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({ loadStatus: 'loading' });
     try {
       const settings = await readSettings();
-      set({ settings, isLoaded: true, loadStatus: 'loaded', loadError: null });
+      set({
+        settings,
+        isLoaded: true,
+        loadStatus: 'loaded',
+        loadError: null,
+        saveStatus: 'idle',
+        saveError: null,
+      });
     } catch (err) {
       console.error('Failed to load settings:', err);
       set({ isLoaded: true, loadStatus: 'error', loadError: normalizeSettingsError(err) }); // Use defaults

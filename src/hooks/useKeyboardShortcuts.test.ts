@@ -469,4 +469,23 @@ describe('useKeyboardShortcuts', () => {
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('closes Settings on Escape while Crop Mode is active without destroying cropRect', async () => {
+    const customCropRect = { x: 0.15, y: 0.2, width: 0.5, height: 0.4 };
+    useViewerStore.getState().enterCropMode();
+    useViewerStore.getState().updateCropRect(customCropRect);
+    useViewerStore.getState().setShowSettings(true);
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+
+    expect(useViewerStore.getState().showSettings).toBe(false);
+    expect(useViewerStore.getState().isCropMode).toBe(true);
+    expect(useViewerStore.getState().cropRect).toEqual(customCropRect);
+  });
 });

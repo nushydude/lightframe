@@ -128,17 +128,22 @@ function dispatchEscapeShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
 ): boolean {
-  if (event.key !== 'Escape' || context.isCompareMode || context.isCropMode) return false;
+  if (event.key !== 'Escape') return false;
   const { handlers } = context;
 
-  event.preventDefault();
   const clearPendingEscapeQuit = () => {
     context.lastUnhandledEscapeAtRef.current = null;
   };
   if (context.showSettings) {
+    event.preventDefault();
     clearPendingEscapeQuit();
     context.setShowSettings(false);
-  } else if (context.isSlideshowActive) {
+    return true;
+  }
+  if (context.isCompareMode || context.isCropMode) return false;
+
+  event.preventDefault();
+  if (context.isSlideshowActive) {
     clearPendingEscapeQuit();
     void handlers.stopSlideshow();
   } else if (context.zoomMode !== 'fit') {

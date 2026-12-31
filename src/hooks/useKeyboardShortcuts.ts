@@ -97,6 +97,10 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
       )
         return;
 
+      if (showSettings || showCommandPalette) {
+        return;
+      }
+
       const cropResult = dispatchCropShortcut(e, {
         isCropMode,
         cropRect: useViewerStore.getState().cropRect,

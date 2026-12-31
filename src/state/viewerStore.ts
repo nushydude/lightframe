@@ -6,6 +6,7 @@ import {
   onSessionInvalidated,
   type FolderSessionSnapshot,
 } from '../services/folderSession';
+import { clearMarkedSelectionHydration } from '../services/markedSelectionHydration';
 import type { ImageFile } from '../types/image';
 import { invalidateImageAsset } from '../services/imageAssetCache';
 import { invalidateThumbnail } from '../services/thumbnailCache';
@@ -1761,6 +1762,7 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       const sessionId = get().sessionId;
       if (sessionId && getCurrentWindow().label === 'main')
         void closeFolderSession(sessionId).catch(() => undefined);
+      clearMarkedSelectionHydration();
       set((state) => ({
         ...initialState,
         defaultZoomMode: state.defaultZoomMode,

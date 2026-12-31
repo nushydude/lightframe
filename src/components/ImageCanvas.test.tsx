@@ -1727,4 +1727,65 @@ describe('ImageCanvas', () => {
       globalThis.ResizeObserver = originalResizeObserver;
     }
   });
+
+  it('does not reconstruct ResizeObserver across panX/panY ticks', async () => {
+    const currentPath = 'C:/Photos/pan-observer.jpg';
+    useViewerStore.setState({
+      currentImagePath: currentPath,
+      images: [
+        {
+          path: currentPath,
+          file_name: 'pan-observer.jpg',
+          extension: 'jpg',
+          size_bytes: 1024,
+          modified_at: '1000',
+        },
+      ],
+      currentIndex: 0,
+      zoomMode: 'custom',
+      isCropMode: false,
+      pendingCropPreview: { x: 0.1, y: 0.25, width: 0.5, height: 0.5 },
+    });
+
+    const originalResizeObserver = globalThis.ResizeObserver;
+    let constructorCount = 0;
+    const observeMock = vi.fn();
+    const disconnectMock = vi.fn();
+    globalThis.ResizeObserver = class {
+      constructor() {
+        constructorCount += 1;
+      }
+      observe = observeMock;
+      unobserve = vi.fn();
+      disconnect = disconnectMock;
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const { rerender, unmount } = render(<ImageCanvas />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const initialConstructors = constructorCount;
+      expect(initialConstructors).toBeGreaterThan(0);
+
+      zoomPanState.panX = 12;
+      zoomPanState.panY = -8;
+      rerender(<ImageCanvas />);
+      zoomPanState.panX = 24;
+      zoomPanState.panY = -16;
+      rerender(<ImageCanvas />);
+
+      expect(constructorCount).toBe(initialConstructors);
+      expect(disconnectMock).not.toHaveBeenCalled();
+
+      unmount();
+      expect(disconnectMock).toHaveBeenCalledTimes(1);
+    } finally {
+      zoomPanState.panX = 0;
+      zoomPanState.panY = 0;
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
+  });
 });

@@ -13,7 +13,24 @@ describe('ErrorBoundary', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearClientLogEntriesForTests();
-    vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === 'get_diagnostics_logs') {
+        return {
+          logDir: 'logs',
+          recentLines: ['[ERROR] backend failure line'],
+          lastPanic: {
+            timestamp: '2026-06-01T00:00:00.000Z',
+            version: '9.7.0',
+            thread: 'main',
+            location: 'src-tauri/src/lib.rs:42:1',
+            message: 'previous panic',
+            backtracePreview: '0: frame',
+          },
+          settingsQuarantineNotice: null,
+        };
+      }
+      return undefined;
+    });
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -25,7 +42,7 @@ describe('ErrorBoundary', () => {
     vi.restoreAllMocks();
   });
 
-  it('logs caught errors to clientLogger and copies a sanitized crash report', async () => {
+  it('logs caught errors to clientLogger and copies a sanitized crash report with backend logs', async () => {
     useSettingsStore.setState({
       loadStatus: 'error',
       loadError: 'Failed reading C:\\Users\\Alice\\settings.json',
@@ -60,6 +77,8 @@ describe('ErrorBoundary', () => {
     expect(reportText).toContain('LightFrame Crash Report');
     expect(reportText).toContain('Render crash at [redacted-path]');
     expect(reportText).toContain('Failed reading [redacted-path]');
+    expect(reportText).toContain('[ERROR] backend failure line');
+    expect(reportText).toContain('previous panic');
     expect(reportText).not.toContain('C:\\Users\\Alice');
   });
 });
