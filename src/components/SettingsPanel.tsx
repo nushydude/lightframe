@@ -1298,6 +1298,10 @@ function formatCacheScope(scope: string): string {
       return 'Tiles';
     case 'animationFrames':
       return 'Animation Frames';
+    case 'folderIndex':
+      return 'Folder Index';
+    case 'tempFallback':
+      return 'Temp Fallback';
     default:
       return scope;
   }

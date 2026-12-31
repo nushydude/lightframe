@@ -43,10 +43,31 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
     {
         use std::ffi::OsString;
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::Prefix;
+
+        // Normalize Windows verbatim disk (`\\?\C:\...`) and verbatim UNC
+        // (`\\?\UNC\server\share\...`) prefixes to standard `C:\...` and
+        // `\\server\share\...` so >= 260-char canonicalized paths match
+        // standard roots and sidecars, while preserving device volume GUIDs
+        // (`\\?\Volume{...}\`).
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let (prefix_replacement, slice_start): (&[u16], usize) = match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(_) if wide.len() >= 4 => (&[], 4),
+                Prefix::VerbatimUNC(_, _) if wide.len() >= 8 => {
+                    const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+                    (&UNC_PREFIX, 8)
+                }
+                _ => (&[], 0),
+            },
+            _ => (&[], 0),
+        };
+
         // Preserve native UTF-16, including unpaired surrogates, while folding
         // case. PathBuf comparisons supply Windows separator/component rules.
-        let mut folded = Vec::new();
-        for character in char::decode_utf16(path.as_os_str().encode_wide()) {
+        let mut folded = Vec::with_capacity(prefix_replacement.len() + wide.len() - slice_start);
+        folded.extend_from_slice(prefix_replacement);
+        for character in char::decode_utf16(wide[slice_start..].iter().copied()) {
             match character {
                 Ok(character) => {
                     for lowercase in character.to_lowercase() {
@@ -551,18 +572,34 @@ impl Authority {
         }
         Ok(())
     }
-    pub fn revoke_window(&self, window: &str) {
+    /// Non-blocking immediate invalidation for `CloseRequested`: bumps
+    /// `open_generation` and clears active session/grants/pending drop under
+    /// `self.inner` without blocking on in-flight `operation.read()` leases.
+    pub fn begin_revoke_window(&self, window: &str) {
         if window != "main" {
             return;
         }
         self.open_generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(_operation) = self.operation.write() {
-            if let Ok(mut registry) = self.lock() {
-                registry.session = None;
-                registry.grants.clear();
-                registry.pending_drop = None;
-            }
+        if let Ok(mut registry) = self.lock() {
+            registry.session = None;
+            registry.grants.clear();
+            registry.pending_drop = None;
         }
+    }
+
+    /// Blocks until all in-flight `operation.read()` leases have released.
+    /// Safe to invoke on a background teardown thread after `begin_revoke_window`.
+    pub fn drain_operations(&self) {
+        drop(self.operation.write());
+    }
+
+    #[cfg(test)]
+    pub fn revoke_window(&self, window: &str) {
+        if window != "main" {
+            return;
+        }
+        self.begin_revoke_window(window);
+        self.drain_operations();
     }
     pub fn image(
         &self,

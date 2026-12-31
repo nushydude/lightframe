@@ -83,6 +83,20 @@ impl FolderWatcherSession {
             let _ = worker.join();
         }
     }
+
+    fn shutdown_nonblocking(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Move both OS watcher drop and worker.join() off the UI thread so
+        // CloseRequested never stalls on platform watcher teardown or worker exit.
+        let watcher = self._watcher;
+        let worker = self.worker.take();
+        let _ = thread::Builder::new().name("watcher-teardown".to_string()).spawn(move || {
+            drop(watcher);
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+        });
+    }
 }
 
 pub fn watch_folder(
@@ -122,6 +136,19 @@ pub fn unwatch_folder(watch_id: Option<String>) -> Result<(), String> {
 
 pub fn unwatch_active_folder() {
     shutdown_active_watcher(None, None);
+}
+
+/// Non-blocking shutdown for UI-thread `CloseRequested`: signals stop and drops
+/// the OS watcher immediately, joining the worker thread asynchronously.
+pub fn signal_unwatch_active_folder() {
+    let previous = {
+        let mut active = active_watcher().lock().unwrap_or_else(|err| err.into_inner());
+        active.take()
+    };
+
+    if let Some(previous) = previous {
+        previous.shutdown_nonblocking();
+    }
 }
 
 pub fn unwatch_folder_session(session_id: &str) {
@@ -925,5 +952,38 @@ mod tests {
         assert_eq!(coalesced.len(), 1);
         assert_eq!(coalesced[0].kind, FolderWatcherChangeKind::Modified);
         assert_eq!(coalesced[0].image.as_ref().unwrap().size_bytes, 6);
+    }
+
+    #[test]
+    fn signal_unwatch_active_folder_returns_without_blocking_on_worker_join() {
+        let watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (exited_tx, exited_rx) = mpsc::channel::<()>();
+        let worker_shutdown = shutdown.clone();
+        let worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+            assert!(worker_shutdown.load(Ordering::Acquire));
+            let _ = exited_tx.send(());
+        });
+
+        {
+            let mut active = active_watcher().lock().unwrap();
+            *active = Some(FolderWatcherSession {
+                _watcher: watcher,
+                shutdown: shutdown.clone(),
+                worker: Some(worker),
+                watch_id: "nonblocking-watch".into(),
+                session_id: "nonblocking-session".into(),
+            });
+        }
+
+        // Must return immediately while the worker thread is still blocked.
+        signal_unwatch_active_folder();
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(active_watcher().lock().unwrap().is_none());
+
+        release_tx.send(()).unwrap();
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

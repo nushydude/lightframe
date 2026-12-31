@@ -112,6 +112,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 const MAX_RECENT_FOLDERS = 12;
+export const MAX_PERSISTED_MARKED_FOLDERS = 12;
+export const MAX_MARKED_PATHS_PER_FOLDER = 5000;
+
+export function persistedMarkedFoldersToRust(
+  folders: PersistedMarkedFolder[]
+): Array<{ folder_path: string; marked_paths: string[]; updated_at: number }> {
+  return folders.map((folder) => ({
+    folder_path: folder.folderPath,
+    marked_paths: folder.markedPaths,
+    updated_at: folder.updatedAt,
+  }));
+}
 
 /** Convert frontend camelCase settings to Rust snake_case format */
 export function settingsToRust(settings: AppSettings): Record<string, unknown> {
@@ -155,11 +167,7 @@ export function settingsToRust(settings: AppSettings): Record<string, unknown> {
     pinned_toolbar_actions: settings.pinnedToolbarActions,
     external_editor_path: settings.externalEditorPath,
     external_editor_label: settings.externalEditorLabel,
-    persisted_marked_folders: settings.persistedMarkedFolders.map((folder) => ({
-      folder_path: folder.folderPath,
-      marked_paths: folder.markedPaths,
-      updated_at: folder.updatedAt,
-    })),
+    persisted_marked_folders: persistedMarkedFoldersToRust(settings.persistedMarkedFolders),
     skip_delete_confirmation: settings.skipDeleteConfirmation,
     sync_curation_to_xmp_sidecar: settings.syncCurationToXmpSidecar,
   };
@@ -382,14 +390,43 @@ function parseWindowBoundsByDisplay(raw: unknown): Record<string, WindowBounds> 
   return parsed;
 }
 
+function parseMarkedPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  const seenPaths = new Set<string>();
+  const markedPaths: string[] = [];
+  for (const rawPath of raw) {
+    if (markedPaths.length >= MAX_MARKED_PATHS_PER_FOLDER) {
+      break;
+    }
+    const trimmed = String(rawPath ?? '').trim();
+    if (!trimmed) {
+      continue;
+    }
+    const normalizedPath = trimmed.replace(/\\/g, '/').toLowerCase();
+    if (seenPaths.has(normalizedPath)) {
+      continue;
+    }
+    seenPaths.add(normalizedPath);
+    markedPaths.push(trimmed);
+  }
+
+  return markedPaths;
+}
+
 function parsePersistedMarkedFolders(raw: unknown): PersistedMarkedFolder[] {
   if (!Array.isArray(raw)) {
     return DEFAULT_SETTINGS.persistedMarkedFolders;
   }
 
-  const seen = new Set<string>();
+  const seenFolders = new Set<string>();
   const folders: PersistedMarkedFolder[] = [];
   for (const value of raw) {
+    if (folders.length >= MAX_PERSISTED_MARKED_FOLDERS) {
+      break;
+    }
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       continue;
     }
@@ -401,28 +438,14 @@ function parsePersistedMarkedFolders(raw: unknown): PersistedMarkedFolder[] {
     }
 
     const normalizedKey = folderPath.replace(/\\/g, '/').toLowerCase();
-    if (seen.has(normalizedKey)) {
+    if (seenFolders.has(normalizedKey)) {
       continue;
     }
 
-    const markedPaths = Array.isArray(entry.marked_paths)
-      ? entry.marked_paths
-          .map((path) => String(path ?? '').trim())
-          .filter(Boolean)
-          .filter((path, index, array) => {
-            const normalizedPath = path.replace(/\\/g, '/').toLowerCase();
-            return (
-              array.findIndex(
-                (candidate) => candidate.replace(/\\/g, '/').toLowerCase() === normalizedPath
-              ) === index
-            );
-          })
-      : [];
-
-    seen.add(normalizedKey);
+    seenFolders.add(normalizedKey);
     folders.push({
       folderPath,
-      markedPaths,
+      markedPaths: parseMarkedPaths(entry.marked_paths),
       updatedAt: finiteNumberSetting(entry.updated_at) ?? 0,
     });
   }

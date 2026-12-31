@@ -34,6 +34,7 @@ vi.mock('../services/tauriCommands', () => ({
   readCurationMetadataForPaths: vi.fn().mockResolvedValue({}),
   refreshFolderIndex: vi.fn(),
   writeSettings: vi.fn().mockResolvedValue(undefined),
+  writeMarkedSelections: vi.fn().mockResolvedValue(undefined),
   watchFolder: vi.fn().mockResolvedValue(undefined),
   unwatchFolder: vi.fn().mockResolvedValue(undefined),
   listenToFolderWatcherChanges: vi.fn().mockResolvedValue(vi.fn()),

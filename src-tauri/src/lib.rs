@@ -115,18 +115,32 @@ pub fn run() {
             }
 
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                window.app_handle().state::<authority::Authority>().revoke_window("main");
+                // Signal cancellation to all workers BEFORE revoking authority,
+                // and never block the Win32 UI thread on operation.write() or
+                // watcher worker.join().
                 if let Some(ai_jobs) =
                     window.app_handle().try_state::<ai::job_manager::AiJobManager>()
                 {
                     ai_jobs.cancel_all_jobs();
                 }
+                if let Some(executor) =
+                    window.app_handle().try_state::<media_executor::MediaExecutor>()
+                {
+                    executor.shutdown();
+                }
+                folder_watcher::signal_unwatch_active_folder();
+                let authority = window.app_handle().state::<authority::Authority>().inner().clone();
+                authority.begin_revoke_window("main");
+                let _ = std::thread::Builder::new()
+                    .name("authority-revoke-drain".to_string())
+                    .spawn(move || {
+                        authority.drain_operations();
+                    });
                 if let Some(inhibition) =
                     window.app_handle().try_state::<display_inhibition::DisplayInhibition>()
                 {
                     let _ = inhibition.inner().release();
                 }
-                folder_watcher::unwatch_active_folder();
                 if let Some(projector_window) = window.app_handle().get_webview_window("secondary")
                 {
                     let _ = projector_window.close();
@@ -163,6 +177,7 @@ pub fn run() {
             authority::commands::get_image_tile,
             commands::read_settings,
             commands::write_settings,
+            commands::write_marked_selections,
             update_channels::check_update_channel,
             authority::commands::save_diagnostics_snapshot,
             authority::commands::read_curation_metadata_for_paths,
@@ -212,7 +227,12 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(ai_jobs) = app.try_state::<ai::job_manager::AiJobManager>() {
+                    ai_jobs.cancel_all_jobs();
+                }
                 app.state::<media_executor::MediaExecutor>().shutdown();
+                folder_watcher::signal_unwatch_active_folder();
+                app.state::<authority::Authority>().begin_revoke_window("main");
             }
         });
 }

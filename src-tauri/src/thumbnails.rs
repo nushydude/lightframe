@@ -2125,6 +2125,7 @@ fn store_generated_asset(
     generation.checkpoint()?;
     let asset_path = generated_asset_path(root, cache_hash, format);
     if asset_path.is_file() {
+        generation.validate_source()?;
         return Ok(build_generated_image_asset(&asset_path, cache_hash, format, dimensions));
     }
 
@@ -2200,8 +2201,50 @@ fn generated_asset_dimensions(
     image::image_dimensions(asset_path).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TEMP_GENERATED_ASSET_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ScopedTempGeneratedAssetRoot {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl ScopedTempGeneratedAssetRoot {
+    fn new(path: PathBuf) -> Self {
+        let previous = TEST_TEMP_GENERATED_ASSET_ROOT.with(|slot| slot.borrow_mut().replace(path));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTempGeneratedAssetRoot {
+    fn drop(&mut self) {
+        TEST_TEMP_GENERATED_ASSET_ROOT.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 fn temp_generated_asset_root() -> PathBuf {
-    std::env::temp_dir().join("lightframe-generated-assets")
+    #[cfg(test)]
+    {
+        if let Some(overridden) = TEST_TEMP_GENERATED_ASSET_ROOT.with(|slot| slot.borrow().clone())
+        {
+            return overridden;
+        }
+        return std::env::temp_dir().join(format!(
+            "lightframe-generated-assets-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    }
+    #[cfg(not(test))]
+    {
+        std::env::temp_dir().join("lightframe-generated-assets")
+    }
 }
 
 pub(crate) fn get_or_create_cached_png_asset(
@@ -2253,11 +2296,13 @@ fn cache_asset_bytes(
     dimensions: Option<(u32, u32)>,
 ) -> Result<GeneratedImageAsset, String> {
     generation.checkpoint()?;
+    generation.validate_source()?;
     if cache_available {
         match store_generated_asset(generation, cache_root, cache_hash, format, bytes, dimensions) {
             Ok(asset) => return Ok(asset),
             Err(error) => {
                 generation.checkpoint()?;
+                generation.validate_source()?;
                 crate::logging::warn!(
                     "thumbnails",
                     "{}. Falling back to temporary generated asset storage.",
@@ -2359,10 +2404,36 @@ pub fn generated_asset_runtime_stats() -> GeneratedAssetRuntimeStats {
 }
 
 pub fn generated_cache_summary(app_cache_dir: &Path) -> GeneratedCacheSummary {
-    let buckets: Vec<GeneratedCacheBucket> = generated_cache_scope_roots(app_cache_dir)
+    let mut buckets: Vec<GeneratedCacheBucket> = generated_cache_scope_roots(app_cache_dir)
         .into_iter()
         .map(|(scope, path)| generated_cache_bucket(scope, &path))
         .collect();
+
+    let (folder_index_files, folder_index_bytes) =
+        crate::folder_index::folder_index_cache_stats(app_cache_dir);
+    buckets.push(GeneratedCacheBucket {
+        scope: "folderIndex".to_string(),
+        path: crate::folder_index::folder_index_root(app_cache_dir).to_string_lossy().to_string(),
+        file_count: folder_index_files,
+        size_bytes: folder_index_bytes,
+    });
+
+    let temp_root = temp_generated_asset_root();
+    if let Ok(entries) = generated_cache_entries(&temp_root) {
+        if !entries.is_empty() {
+            let (file_count, size_bytes) =
+                entries.into_iter().fold((0_usize, 0_u64), |(count, bytes), (_, size)| {
+                    (count + 1, bytes.saturating_add(size))
+                });
+            buckets.push(GeneratedCacheBucket {
+                scope: "tempFallback".to_string(),
+                path: temp_root.to_string_lossy().to_string(),
+                file_count,
+                size_bytes,
+            });
+        }
+    }
+
     let total_file_count = buckets.iter().map(|bucket| bucket.file_count).sum();
     let total_size_bytes = buckets.iter().map(|bucket| bucket.size_bytes).sum();
 
@@ -2383,6 +2454,15 @@ pub fn clear_generated_cache(
         .filter(|(candidate, _)| cache_scope_matches(scope, *candidate))
     {
         clear_generated_cache_root(&cache_root)?;
+    }
+
+    if scope == GeneratedCacheClearScope::All {
+        crate::folder_index::clear_folder_index(app_cache_dir)?;
+        let temp_root = temp_generated_asset_root();
+        if temp_root.exists() {
+            clear_generated_cache_root(&temp_root)?;
+            let _ = fs::remove_dir(&temp_root);
+        }
     }
 
     Ok(generated_cache_summary(app_cache_dir))
@@ -2482,6 +2562,7 @@ fn clear_generated_cache_root(cache_root: &Path) -> Result<(), String> {
             fs::remove_file(&path)
                 .map_err(|error| format!("Failed to remove '{}': {}", path.display(), error))?;
         }
+        prune_stale_temp_files(cache_root);
         Ok(())
     })();
     invalidate_cache_accounting(cache_root);
@@ -2659,6 +2740,48 @@ fn is_redirected_cache_root(cache_root: &Path) -> bool {
     {
         file_type.is_symlink()
     }
+}
+
+fn prune_stale_temp_files(cache_root: &Path) {
+    if !cache_root.exists() || is_redirected_cache_root(cache_root) {
+        return;
+    }
+    let Ok(root) = fs::canonicalize(cache_root) else {
+        return;
+    };
+    let Ok(read_dir) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !is_generated_cache_temp_filename(&name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.file_type().is_file()
+            || is_windows_reparse_point(&metadata)
+        {
+            continue;
+        }
+        let _ = fs::remove_file(&entry_path);
+    }
+}
+
+fn is_generated_cache_temp_filename(file_name: &str) -> bool {
+    let Some(without_tmp) = file_name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((base_name, suffix)) = without_tmp.rsplit_once('.') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && is_generated_cache_filename(base_name)
 }
 
 fn is_generated_cache_filename(file_name: &str) -> bool {
@@ -4177,6 +4300,8 @@ mod tests {
     #[test]
     fn thumbnail_generation_falls_back_to_temp_storage_when_cache_setup_fails() {
         let dir = tempdir().unwrap();
+        let temp_fallback_dir = dir.path().join("lightframe-generated-assets");
+        let _temp_root_guard = ScopedTempGeneratedAssetRoot::new(temp_fallback_dir.clone());
         let image_path = dir.path().join("sample.png");
         let cache_root_file = dir.path().join("cache-root-is-file");
         let invalid_cache_dir = cache_root_file.join("thumbnails");
@@ -4190,12 +4315,15 @@ mod tests {
 
         assert!(asset.file_path.ends_with(".jpg"));
         assert!(asset.file_path.contains("lightframe-generated-assets"));
+        assert!(Path::new(&asset.file_path).starts_with(&temp_fallback_dir));
         assert!(Path::new(&asset.file_path).exists());
     }
 
     #[test]
     fn preview_generation_falls_back_to_temp_storage_when_cache_setup_fails() {
         let dir = tempdir().unwrap();
+        let temp_fallback_dir = dir.path().join("lightframe-generated-assets");
+        let _temp_root_guard = ScopedTempGeneratedAssetRoot::new(temp_fallback_dir.clone());
         let image_path = dir.path().join("sample.jpg");
         let cache_root_file = dir.path().join("cache-root-is-file");
         let invalid_cache_dir = cache_root_file.join("previews");
@@ -4209,7 +4337,127 @@ mod tests {
 
         assert!(asset.file_path.ends_with(".jpg"));
         assert!(asset.file_path.contains("lightframe-generated-assets"));
+        assert!(Path::new(&asset.file_path).starts_with(&temp_fallback_dir));
         assert!(Path::new(&asset.file_path).exists());
+    }
+
+    #[test]
+    fn clear_generated_cache_all_clears_folder_index_legacy_dirs_and_temp_fallback() {
+        let dir = tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let temp_fallback_dir = dir.path().join("lightframe-generated-assets");
+        let _temp_root_guard = ScopedTempGeneratedAssetRoot::new(temp_fallback_dir.clone());
+
+        let thumbnails_dir = cache_root.join("thumbnails");
+        fs::create_dir_all(&thumbnails_dir).unwrap();
+        fs::write(thumbnails_dir.join(cache_file_name_for_index(1, "jpg")), b"thumb").unwrap();
+
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+        let photo_path = photos_dir.join("one.jpg");
+        fs::write(&photo_path, b"jpg").unwrap();
+        let index_root = crate::folder_index::index_root(&cache_root);
+        crate::folder_index::write_folder_images(
+            &index_root,
+            &photos_dir,
+            &[crate::commands::ImageFile {
+                path: photo_path.to_string_lossy().to_string(),
+                file_name: "one.jpg".to_string(),
+                extension: "jpg".to_string(),
+                size_bytes: 3,
+                modified_at: Some("100".to_string()),
+                created_at: None,
+            }],
+        )
+        .unwrap();
+
+        let legacy_v2 = crate::folder_index::folder_index_root(&cache_root)
+            .join("v2")
+            .join("ab")
+            .join("legacy.json");
+        let legacy_v4 = crate::folder_index::folder_index_root(&cache_root)
+            .join("v4")
+            .join("cd")
+            .join("legacy.json");
+        fs::create_dir_all(legacy_v2.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_v4.parent().unwrap()).unwrap();
+        fs::write(&legacy_v2, b"v2-bytes").unwrap();
+        fs::write(&legacy_v4, b"v4-bytes").unwrap();
+
+        fs::create_dir_all(&temp_fallback_dir).unwrap();
+        let temp_asset = temp_fallback_dir.join(cache_file_name_for_index(9, "jpg"));
+        let stale_tmp =
+            temp_fallback_dir.join(format!("{}.1.tmp", cache_file_name_for_index(10, "jpg")));
+        fs::write(&temp_asset, b"fallback-jpg").unwrap();
+        fs::write(&stale_tmp, b"stale-tmp").unwrap();
+
+        let before = generated_cache_summary(&cache_root);
+        assert!(before.total_file_count >= 5);
+        assert!(before
+            .buckets
+            .iter()
+            .any(|bucket| bucket.scope == "folderIndex" && bucket.file_count == 3));
+        assert!(before
+            .buckets
+            .iter()
+            .any(|bucket| bucket.scope == "tempFallback" && bucket.file_count == 1));
+
+        let after = clear_generated_cache(&cache_root, GeneratedCacheClearScope::All).unwrap();
+        assert_eq!(after.total_file_count, 0);
+        assert_eq!(after.total_size_bytes, 0);
+        assert!(!legacy_v2.exists());
+        assert!(!legacy_v4.exists());
+        assert!(!temp_asset.exists());
+        assert!(!stale_tmp.exists());
+        assert!(crate::folder_index::read_folder_images(&index_root, &photos_dir).is_empty());
+    }
+
+    #[test]
+    fn cache_asset_bytes_rejects_stale_source_without_temp_fallback_or_stale_hit() {
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbnails");
+        let temp_fallback_dir = dir.path().join("lightframe-generated-assets");
+        let _temp_root_guard = ScopedTempGeneratedAssetRoot::new(temp_fallback_dir.clone());
+        let source_path = dir.path().join("source.jpg");
+        fs::write(&source_path, b"initial-image-bytes").unwrap();
+
+        let initial_meta = resolve_source_metadata(&source_path, None, None).unwrap();
+        let generation =
+            CacheGeneration::for_source(&cache_dir, &source_path, &initial_meta).unwrap();
+        let cache_hash = "a".repeat(64);
+
+        // Modify source after capturing generation so source validation fails.
+        fs::write(&source_path, b"modified-image-bytes-longer").unwrap();
+
+        let err = cache_asset_bytes(
+            &generation,
+            &cache_dir,
+            false,
+            &cache_hash,
+            GeneratedImageFormat::Jpeg,
+            b"stale-bytes",
+            Some((16, 16)),
+        )
+        .unwrap_err();
+        assert!(err.contains("source changed"), "unexpected error: {err}");
+        assert!(!temp_fallback_dir.exists());
+
+        // Even if a matching cached file already exists, store_generated_asset must reject stale source.
+        fs::create_dir_all(&temp_fallback_dir).unwrap();
+        let existing_asset =
+            generated_asset_path(&temp_fallback_dir, &cache_hash, GeneratedImageFormat::Jpeg);
+        fs::write(&existing_asset, b"stale-cached-bytes").unwrap();
+
+        let err = store_generated_asset(
+            &generation,
+            &temp_fallback_dir,
+            &cache_hash,
+            GeneratedImageFormat::Jpeg,
+            b"stale-bytes",
+            Some((16, 16)),
+        )
+        .unwrap_err();
+        assert!(err.contains("source changed"), "unexpected error: {err}");
     }
 
     #[test]
