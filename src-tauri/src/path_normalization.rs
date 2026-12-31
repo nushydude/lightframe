@@ -1,4 +1,24 @@
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(component),
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(component);
+            }
+        }
+    }
+    stack.iter().collect()
+}
 
 fn normalize_key_str(raw: &str, windows_rules: bool) -> String {
     let mut normalized = raw.replace('\\', "/");
@@ -44,8 +64,10 @@ pub fn normalize_path_for_key(path: &Path) -> String {
         std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
     };
 
-    let canonical = dunce::canonicalize(&absolute)
-        .unwrap_or_else(|_| std::path::absolute(&absolute).unwrap_or(absolute));
+    let canonical = dunce::canonicalize(&absolute).unwrap_or_else(|_| {
+        let abs = std::path::absolute(&absolute).unwrap_or(absolute);
+        lexical_normalize(&abs)
+    });
     let raw = canonical.to_string_lossy();
     normalize_key_str(&raw, cfg!(windows))
 }
@@ -108,6 +130,16 @@ mod tests {
         assert_eq!(normalize_key_str(r"\\?\C:\", true), "c:/");
         assert_eq!(normalize_key_str("/photos/trip/", false), "/photos/trip");
         assert_eq!(normalize_key_str("/", false), "/");
+    }
+
+    #[test]
+    fn lexical_normalize_collapses_cur_and_parent_segments_portably() {
+        assert_eq!(
+            lexical_normalize(Path::new("/tmp/album/sub/.././photo.jpg")),
+            PathBuf::from("/tmp/album/photo.jpg")
+        );
+        assert_eq!(lexical_normalize(Path::new("/../../photo.jpg")), PathBuf::from("/photo.jpg"));
+        assert_eq!(lexical_normalize(Path::new("a/b/../c/./d.png")), PathBuf::from("a/c/d.png"));
     }
 
     #[test]
