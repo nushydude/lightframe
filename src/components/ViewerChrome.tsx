@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -58,7 +57,14 @@ import { CurationFilterMenu } from './CurationFilterMenu';
 import { ToolbarIcon } from './ToolbarIcon';
 import { FolderSortMenu } from './FolderSortMenu';
 import { MenuLabel, SlideshowOptions } from './ViewerChromeMenus';
-import { clampMenuPosition } from '../services/contextMenuPosition';
+import { LongPressIndicator } from './LongPressIndicator';
+import { ViewerContextMenu } from './ViewerContextMenu';
+import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
+import {
+  extractFileNameFromPath,
+  shouldUseTouchMenuPresentation,
+  type ContextMenuTrigger,
+} from '../services/longPress';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
 
 const loadExifPanel = () => import('./ExifPanel').then(({ ExifPanel }) => ({ default: ExifPanel }));
@@ -118,6 +124,7 @@ interface ContextMenuState {
   y: number;
   open: boolean;
   path: string | null;
+  touchFriendly: boolean;
 }
 
 function getMediaQueryMatch(query: string): boolean {
@@ -340,8 +347,8 @@ export function ViewerChrome({
     y: 0,
     open: false,
     path: null,
+    touchFriendly: false,
   });
-  const [contextMenuSize, setContextMenuSize] = useState({ width: 240, height: 340 });
   const { isProjectorOpen, refreshProjectorState } = useProjectorState();
   const chromeRootRef = useRef<HTMLDivElement | null>(null);
   const markedActionsMenuRef = useRef<HTMLDetailsElement | null>(null);
@@ -489,8 +496,66 @@ export function ViewerChrome({
   ]);
 
   const closeContextMenu = useCallback(() => {
-    setContextMenu((current) => (current.open ? { ...current, open: false, path: null } : current));
+    setContextMenu((current) =>
+      current.open ? { ...current, open: false, path: null, touchFriendly: false } : current
+    );
   }, []);
+
+  const openContextMenu = useCallback(
+    (x: number, y: number, path: string, trigger: ContextMenuTrigger) => {
+      closeOverflowMenus();
+      setContextMenu({
+        x,
+        y,
+        open: true,
+        path,
+        touchFriendly: shouldUseTouchMenuPresentation(trigger),
+      });
+    },
+    [closeOverflowMenus]
+  );
+
+  const resolveLongPressTarget = useCallback(
+    (event: PointerEvent) => {
+      if (!currentImagePath) {
+        return null;
+      }
+      const target = event.target as HTMLElement | null;
+      if (!target) {
+        return null;
+      }
+      const thumbnailItem = target.closest('.thumbnail-item');
+      if (thumbnailItem) {
+        return { path: thumbnailItem.getAttribute('data-image-path') || currentImagePath };
+      }
+      if (
+        target.closest(
+          'input, textarea, select, button, summary, a, .settings-panel, .context-menu, .animation-controls, .crop-overlay'
+        )
+      ) {
+        return null;
+      }
+      if (target.closest('.image-canvas')) {
+        return { path: currentImagePath };
+      }
+      return null;
+    },
+    [currentImagePath]
+  );
+
+  const handleLongPress = useCallback(
+    ({ x, y, resolved }: { x: number; y: number; resolved: { path: string } }) => {
+      openContextMenu(x, y, resolved.path, 'long-press');
+    },
+    [openContextMenu]
+  );
+
+  const { holdFeedback: longPressFeedback, shouldSuppressNativeContextMenu } =
+    useLongPressContextMenu({
+      enabled: Boolean(currentImagePath) && viewMode === 'viewer' && !isCropMode,
+      resolveTarget: resolveLongPressTarget,
+      onLongPress: handleLongPress,
+    });
 
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
@@ -501,7 +566,7 @@ export function ViewerChrome({
 
       if (
         target.closest(
-          '.top-bar-menu, .top-bar-submenu, .quality-menu, .crop-actions-menu, .bottom-controls-menu, .edit-queue-menu, .slideshow-options-menu, .context-menu'
+          '.top-bar-menu, .top-bar-submenu, .quality-menu, .crop-actions-menu, .bottom-controls-menu, .edit-queue-menu, .slideshow-options-menu, .context-menu, #btn-image-actions'
         )
       ) {
         return;
@@ -562,24 +627,14 @@ export function ViewerChrome({
     showProjectorGridPrompt,
   ]);
 
-  useLayoutEffect(() => {
-    if (!contextMenu.open || !contextMenuRef.current) {
-      return;
-    }
-
-    const rect = contextMenuRef.current.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      setContextMenuSize((current) =>
-        current.width === rect.width && current.height === rect.height
-          ? current
-          : { width: rect.width, height: rect.height }
-      );
-    }
-  }, [contextMenu.open, contextMenu.path]);
-
   useEffect(() => {
     const handleContextMenu = (event: MouseEvent) => {
       if (!currentImagePath || viewMode !== 'viewer' || isCropMode) {
+        return;
+      }
+
+      if (shouldSuppressNativeContextMenu()) {
+        event.preventDefault();
         return;
       }
 
@@ -604,17 +659,21 @@ export function ViewerChrome({
       }
 
       event.preventDefault();
-      closeOverflowMenus();
       const thumbnailPath = thumbnailItem?.getAttribute('data-image-path');
-      setContextMenu({
-        x: event.clientX,
-        y: event.clientY,
-        open: true,
-        path: thumbnailPath || currentImagePath,
-      });
+      openContextMenu(
+        event.clientX,
+        event.clientY,
+        thumbnailPath || currentImagePath,
+        'contextmenu'
+      );
     };
 
-    const handleScroll = () => closeContextMenu();
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && contextMenuRef.current?.contains(event.target)) {
+        return;
+      }
+      closeContextMenu();
+    };
 
     document.addEventListener('contextmenu', handleContextMenu);
     window.addEventListener('scroll', handleScroll, true);
@@ -622,7 +681,14 @@ export function ViewerChrome({
       document.removeEventListener('contextmenu', handleContextMenu);
       window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [closeContextMenu, closeOverflowMenus, currentImagePath, isCropMode, viewMode]);
+  }, [
+    closeContextMenu,
+    currentImagePath,
+    isCropMode,
+    openContextMenu,
+    shouldSuppressNativeContextMenu,
+    viewMode,
+  ]);
 
   const togglePinnedAction = async (actionId: PinnableToolbarActionId) => {
     const nextPinnedActions = pinnedToolbarActions.includes(actionId)
@@ -1961,180 +2027,72 @@ export function ViewerChrome({
         </div>
       </div>
 
-      {contextMenu.open &&
-        (() => {
-          const menuPosition = clampMenuPosition(
-            contextMenu.x,
-            contextMenu.y,
-            contextMenuSize.width,
-            contextMenuSize.height,
-            window.innerWidth,
-            window.innerHeight
-          );
-          return (
-            <div
-              className="context-menu"
-              role="menu"
-              aria-label="Image actions"
-              ref={contextMenuRef}
-              style={{ left: menuPosition.left, top: menuPosition.top }}
-            >
-              <div
-                className="context-menu-section"
-                role="presentation"
-                aria-label="Selection actions"
-              >
-                <div className="context-menu-section-label">Selection</div>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={() => {
-                    if (currentImagePath) {
-                      toggleMarkFromUi(contextMenuPath ?? currentImagePath);
-                    }
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel
-                    label={isContextMenuPathMarked ? 'Unmark Current Image' : 'Mark Current Image'}
-                    icon="pin"
-                    shortcut="M"
-                  />
-                </button>
-              </div>
-              <div className="context-menu-divider" role="separator" />
-              <div className="context-menu-section" role="presentation" aria-label="Copy actions">
-                <div className="context-menu-section-label">Copy</div>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={async () => {
-                    await copyCurrentImage(contextMenuPath);
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Copy Image" icon="copy" />
-                </button>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={() => {
-                    const targetPath = contextMenuPath ?? currentImagePath;
-                    closeContextMenu();
-                    if (targetPath) {
-                      void useAiStore.getState().requestExtractText(targetPath);
-                    }
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Copy Text from Image" icon="caption" />
-                </button>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={async () => {
-                    await copyCurrentImageFileName(contextMenuPath);
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Copy Filename" icon="file" />
-                </button>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={async () => {
-                    await copyCurrentImagePath(contextMenuPath);
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Copy Path" icon="copy" shortcut="Ctrl+Shift+C" />
-                </button>
-              </div>
-              <div className="context-menu-divider" role="separator" />
-              <div className="context-menu-section" role="presentation" aria-label="AI actions">
-                <div className="context-menu-section-label">AI</div>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={() => {
-                    const targetPath = contextMenuPath ?? currentImagePath;
-                    closeContextMenu();
-                    if (targetPath) {
-                      void useAiStore.getState().requestFindSimilar(targetPath);
-                    }
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Find Similar Images" icon="favorites" />
-                </button>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={() => {
-                    const targetPath = contextMenuPath ?? currentImagePath;
-                    closeContextMenu();
-                    if (targetPath) {
-                      void useAiStore.getState().requestRemoveBackground(targetPath);
-                    }
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Save Subject Cutout (PNG)" icon="edit" />
-                </button>
-              </div>
-              <div className="context-menu-divider" role="separator" />
-              <div className="context-menu-section" role="presentation" aria-label="Open actions">
-                <div className="context-menu-section-label">Open</div>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={async () => {
-                    await revealCurrentImage(contextMenuPath);
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Reveal" icon="reveal" shortcut="Ctrl+Shift+O" />
-                </button>
-                <button
-                  className="top-bar-menu-item context-menu-item"
-                  onClick={async () => {
-                    await openCurrentImageInEditor(
-                      contextMenuPath,
-                      externalEditorPath,
-                      externalEditorLabel
-                    );
-                    closeContextMenu();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel
-                    label={externalEditorLabel ? `Edit in ${externalEditorLabel}` : 'Edit'}
-                    icon="edit"
-                    shortcut="Ctrl+E"
-                  />
-                </button>
-              </div>
-              <div className="context-menu-divider" role="separator" />
-              <div className="context-menu-section" role="presentation" aria-label="Danger actions">
-                <div className="context-menu-section-label">Danger</div>
-                <button
-                  className="top-bar-menu-item context-menu-item context-menu-item-danger"
-                  onClick={() => void handleContextMenuDelete()}
-                  role="menuitem"
-                  type="button"
-                >
-                  <MenuLabel label="Delete" icon="delete" shortcut="Delete" />
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+      {contextMenu.open && (
+        <ViewerContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          touchFriendly={contextMenu.touchFriendly}
+          fileName={extractFileNameFromPath(contextMenuPath ?? currentImagePath)}
+          isMarked={isContextMenuPathMarked}
+          externalEditorLabel={externalEditorLabel}
+          menuRef={contextMenuRef}
+          onClose={closeContextMenu}
+          onToggleMark={() => {
+            if (currentImagePath) {
+              toggleMarkFromUi(contextMenuPath ?? currentImagePath);
+            }
+            closeContextMenu();
+          }}
+          onCopyImage={async () => {
+            await copyCurrentImage(contextMenuPath);
+            closeContextMenu();
+          }}
+          onCopyText={() => {
+            const targetPath = contextMenuPath ?? currentImagePath;
+            closeContextMenu();
+            if (targetPath) {
+              void useAiStore.getState().requestExtractText(targetPath);
+            }
+          }}
+          onCopyFileName={async () => {
+            await copyCurrentImageFileName(contextMenuPath);
+            closeContextMenu();
+          }}
+          onCopyPath={async () => {
+            await copyCurrentImagePath(contextMenuPath);
+            closeContextMenu();
+          }}
+          onFindSimilar={() => {
+            const targetPath = contextMenuPath ?? currentImagePath;
+            closeContextMenu();
+            if (targetPath) {
+              void useAiStore.getState().requestFindSimilar(targetPath);
+            }
+          }}
+          onRemoveBackground={() => {
+            const targetPath = contextMenuPath ?? currentImagePath;
+            closeContextMenu();
+            if (targetPath) {
+              void useAiStore.getState().requestRemoveBackground(targetPath);
+            }
+          }}
+          onReveal={async () => {
+            await revealCurrentImage(contextMenuPath);
+            closeContextMenu();
+          }}
+          onOpenInEditor={async () => {
+            await openCurrentImageInEditor(
+              contextMenuPath,
+              externalEditorPath,
+              externalEditorLabel
+            );
+            closeContextMenu();
+          }}
+          onDelete={handleContextMenuDelete}
+        />
+      )}
+
+      <LongPressIndicator feedback={longPressFeedback} />
 
       {showProjectorGridPrompt && (
         <div className="projector-grid-prompt-overlay" role="presentation">
@@ -2480,6 +2438,38 @@ export function ViewerChrome({
         >
           1:1
         </button>
+
+        {viewMode === 'viewer' && !isCropMode && (
+          <button
+            id="btn-image-actions"
+            className={`control-btn control-btn--text control-btn--actions has-tooltip ${contextMenu.open ? 'active' : ''}`}
+            onClick={(event) => {
+              if (contextMenu.open) {
+                closeContextMenu();
+                return;
+              }
+              if (!currentImagePath) {
+                return;
+              }
+              const rect = event.currentTarget.getBoundingClientRect();
+              openContextMenu(
+                rect.left,
+                Math.max(8, rect.top - 548),
+                currentImagePath,
+                'actions-button'
+              );
+            }}
+            aria-label="Image actions"
+            aria-haspopup="menu"
+            aria-expanded={contextMenu.open}
+            title="Image actions (Right-click or press and hold image)"
+            data-tooltip="Image actions (Right-click or hold)"
+            type="button"
+          >
+            <ToolbarIcon name="more" />
+            <span>Actions</span>
+          </button>
+        )}
 
         {viewMode === 'compare' && (
           <button

@@ -1,4 +1,11 @@
-import { useCallback, useRef, useState, type WheelEvent as ReactWheelEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import { CANCEL_CANVAS_DRAG_EVENT } from '../services/longPress';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 
@@ -64,6 +71,9 @@ export function useZoomPan(
   /** Start panning */
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
+      if (e.button !== 0) {
+        return;
+      }
       if (zoomMode === 'custom' || zoomMode === 'actual' || zoomLevel > 1) {
         setIsDragging(true);
         dragStartRef.current = { x: e.clientX, y: e.clientY };
@@ -73,6 +83,16 @@ export function useZoomPan(
     },
     [zoomMode, zoomLevel, panX, panY]
   );
+
+  useEffect(() => {
+    const cancelDrag = () => setIsDragging(false);
+    window.addEventListener(CANCEL_CANVAS_DRAG_EVENT, cancelDrag);
+    window.addEventListener('blur', cancelDrag);
+    return () => {
+      window.removeEventListener(CANCEL_CANVAS_DRAG_EVENT, cancelDrag);
+      window.removeEventListener('blur', cancelDrag);
+    };
+  }, []);
 
   /** Continue panning */
   const handleMouseMove = useCallback(

@@ -1,14 +1,18 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { clampMenuPosition } from '../services/contextMenuPosition';
 import type { QuickDestination } from '../types/settings';
+import { ContextMenuBackdrop, ContextMenuTouchHeader } from './ContextMenuTouchChrome';
 import { ToolbarIcon } from './ToolbarIcon';
 
-const VIEWPORT_PADDING_PX = 8;
 const FALLBACK_MENU_WIDTH_PX = 250;
 const FALLBACK_MENU_HEIGHT_PX = 420;
+const TOUCH_FALLBACK_MENU_WIDTH_PX = 320;
+const TOUCH_FALLBACK_MENU_HEIGHT_PX = 560;
 
 export interface ContactSheetContextMenuProps {
   x: number;
   y: number;
+  touchFriendly?: boolean;
   fileName: string;
   isMarked: boolean;
   isFavorite: boolean;
@@ -53,26 +57,24 @@ interface ContextMenuSectionSpec {
   items: ContextMenuItemSpec[];
 }
 
-function clampCoordinate(value: number, size: number, viewportSize: number): number {
-  const max = Math.max(VIEWPORT_PADDING_PX, viewportSize - size - VIEWPORT_PADDING_PX);
-  return Math.max(VIEWPORT_PADDING_PX, Math.min(value, max));
-}
-
-function useClampedMenuPosition(menuRef: RefObject<HTMLDivElement | null>, x: number, y: number) {
-  const [position, setPosition] = useState(() => ({
-    left: clampCoordinate(x, FALLBACK_MENU_WIDTH_PX, window.innerWidth),
-    top: clampCoordinate(y, FALLBACK_MENU_HEIGHT_PX, window.innerHeight),
-  }));
+function useClampedMenuPosition(
+  menuRef: RefObject<HTMLDivElement | null>,
+  x: number,
+  y: number,
+  touchFriendly: boolean
+) {
+  const fallbackWidth = touchFriendly ? TOUCH_FALLBACK_MENU_WIDTH_PX : FALLBACK_MENU_WIDTH_PX;
+  const fallbackHeight = touchFriendly ? TOUCH_FALLBACK_MENU_HEIGHT_PX : FALLBACK_MENU_HEIGHT_PX;
+  const [position, setPosition] = useState(() =>
+    clampMenuPosition(x, y, fallbackWidth, fallbackHeight, window.innerWidth, window.innerHeight)
+  );
 
   useLayoutEffect(() => {
     const rect = menuRef.current?.getBoundingClientRect();
-    const width = rect && rect.width > 0 ? rect.width : FALLBACK_MENU_WIDTH_PX;
-    const height = rect && rect.height > 0 ? rect.height : FALLBACK_MENU_HEIGHT_PX;
-    setPosition({
-      left: clampCoordinate(x, width, window.innerWidth),
-      top: clampCoordinate(y, height, window.innerHeight),
-    });
-  }, [menuRef, x, y]);
+    const width = rect && rect.width > 0 ? rect.width : fallbackWidth;
+    const height = rect && rect.height > 0 ? rect.height : fallbackHeight;
+    setPosition(clampMenuPosition(x, y, width, height, window.innerWidth, window.innerHeight));
+  }, [fallbackHeight, fallbackWidth, menuRef, touchFriendly, x, y]);
 
   return position;
 }
@@ -360,8 +362,9 @@ function ContextMenuTransferSubmenu({
 }
 
 export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
+  const touchFriendly = Boolean(props.touchFriendly);
   const menuRef = useRef<HTMLDivElement>(null);
-  const position = useClampedMenuPosition(menuRef, props.x, props.y);
+  const position = useClampedMenuPosition(menuRef, props.x, props.y, touchFriendly);
   useContextMenuDismiss(menuRef, props.onClose);
 
   const sections = buildContextMenuSections(props);
@@ -369,49 +372,73 @@ export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
     props.onTransferToDestination || props.onChooseTransferFolder
   );
   const quickDestinations = props.quickDestinations ?? [];
+  const headerTitle =
+    props.bulkTargetCount > 1
+      ? `${props.fileName} · ${props.bulkTargetCount} selected`
+      : props.fileName;
 
   return (
-    <div
-      ref={menuRef}
-      className="context-menu contact-sheet-context-menu"
-      role="menu"
-      aria-label={`Actions for ${props.fileName}`}
-      style={{ left: position.left, top: position.top }}
-      onClick={(event) => event.stopPropagation()}
-      onDoubleClick={(event) => event.stopPropagation()}
-      onContextMenu={(event) => event.preventDefault()}
-    >
-      {sections.map((section, index) => (
-        <Fragment key={section.id}>
-          {index > 0 && <div className="context-menu-divider" role="separator" />}
-          <div className="context-menu-section" role="presentation" aria-label={section.ariaLabel}>
-            <div className="context-menu-section-label">{section.title}</div>
-            {section.items.map((item) => (
-              <ContextMenuItem key={item.id} item={item} onClose={props.onClose} />
-            ))}
-            {section.id === 'file' && showTransferSubmenus && (
-              <>
-                <ContextMenuTransferSubmenu
-                  mode="copy"
-                  bulkTargetCount={props.bulkTargetCount}
-                  quickDestinations={quickDestinations}
-                  onTransferToDestination={props.onTransferToDestination}
-                  onChooseTransferFolder={props.onChooseTransferFolder}
-                  onClose={props.onClose}
-                />
-                <ContextMenuTransferSubmenu
-                  mode="move"
-                  bulkTargetCount={props.bulkTargetCount}
-                  quickDestinations={quickDestinations}
-                  onTransferToDestination={props.onTransferToDestination}
-                  onChooseTransferFolder={props.onChooseTransferFolder}
-                  onClose={props.onClose}
-                />
-              </>
-            )}
-          </div>
-        </Fragment>
-      ))}
-    </div>
+    <>
+      {touchFriendly && (
+        <ContextMenuBackdrop
+          className="contact-sheet-context-menu-backdrop"
+          onClose={props.onClose}
+        />
+      )}
+      <div
+        ref={menuRef}
+        className={`context-menu contact-sheet-context-menu${touchFriendly ? ' context-menu--touch' : ''}`}
+        role="menu"
+        aria-label={`Actions for ${props.fileName}`}
+        data-presentation={touchFriendly ? 'touch' : 'pointer'}
+        style={{ left: position.left, top: position.top }}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onContextMenu={(event) => event.preventDefault()}
+      >
+        {touchFriendly && (
+          <ContextMenuTouchHeader
+            title={headerTitle}
+            closeLabel="Close actions menu"
+            onClose={props.onClose}
+          />
+        )}
+        {sections.map((section, index) => (
+          <Fragment key={section.id}>
+            {index > 0 && <div className="context-menu-divider" role="separator" />}
+            <div
+              className="context-menu-section"
+              role="presentation"
+              aria-label={section.ariaLabel}
+            >
+              <div className="context-menu-section-label">{section.title}</div>
+              {section.items.map((item) => (
+                <ContextMenuItem key={item.id} item={item} onClose={props.onClose} />
+              ))}
+              {section.id === 'file' && showTransferSubmenus && (
+                <>
+                  <ContextMenuTransferSubmenu
+                    mode="copy"
+                    bulkTargetCount={props.bulkTargetCount}
+                    quickDestinations={quickDestinations}
+                    onTransferToDestination={props.onTransferToDestination}
+                    onChooseTransferFolder={props.onChooseTransferFolder}
+                    onClose={props.onClose}
+                  />
+                  <ContextMenuTransferSubmenu
+                    mode="move"
+                    bulkTargetCount={props.bulkTargetCount}
+                    quickDestinations={quickDestinations}
+                    onTransferToDestination={props.onTransferToDestination}
+                    onChooseTransferFolder={props.onChooseTransferFolder}
+                    onClose={props.onClose}
+                  />
+                </>
+              )}
+            </div>
+          </Fragment>
+        ))}
+      </div>
+    </>
   );
 }

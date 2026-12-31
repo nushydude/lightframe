@@ -2881,4 +2881,242 @@ describe('ViewerChrome', () => {
       window.removeEventListener('keydown', windowEscapeListener);
     }
   });
+
+  describe('tap-and-hold and touch-friendly context menu', () => {
+    function setupViewerWithCanvasAndThumbnail() {
+      useViewerStore.setState({
+        currentImagePath: 'C:/Images/hero.jpg',
+        images: [
+          {
+            path: 'C:/Images/hero.jpg',
+            file_name: 'hero.jpg',
+            extension: 'jpg',
+            size_bytes: 100,
+            modified_at: '1',
+          },
+          {
+            path: 'C:/Images/other.jpg',
+            file_name: 'other.jpg',
+            extension: 'jpg',
+            size_bytes: 100,
+            modified_at: '2',
+          },
+        ],
+        currentIndex: 0,
+        viewMode: 'viewer',
+        isCropMode: false,
+      });
+
+      const canvas = document.createElement('div');
+      canvas.className = 'image-canvas';
+      const thumb = document.createElement('button');
+      thumb.className = 'thumbnail-item';
+      thumb.setAttribute('data-image-path', 'C:/Images/other.jpg');
+      document.body.appendChild(canvas);
+      document.body.appendChild(thumb);
+      return { canvas, thumb };
+    }
+
+    it('opens touch-friendly menu on 500ms primary mouse or touch hold and keeps desktop right-click compact', () => {
+      vi.useFakeTimers();
+      try {
+        const { canvas } = setupViewerWithCanvasAndThumbnail();
+        render(<ViewerChrome {...defaultProps} />);
+
+        // Desktop right-click stays compact
+        fireEvent.contextMenu(canvas, { clientX: 80, clientY: 90 });
+        const pointerMenu = screen.getByRole('menu', { name: 'Image actions' });
+        expect(pointerMenu).toHaveAttribute('data-presentation', 'pointer');
+        expect(pointerMenu).not.toHaveClass('context-menu--touch');
+        expect(document.querySelector('.context-menu-backdrop')).toBeNull();
+        fireEvent.pointerDown(document.body);
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+
+        // Tap-and-hold via primary mouse (CRD) and touch
+        for (const pointerType of ['mouse', 'touch'] as const) {
+          act(() => {
+            fireEvent.pointerDown(canvas, {
+              button: 0,
+              pointerId: 1,
+              pointerType,
+              isPrimary: true,
+              clientX: 120,
+              clientY: 160,
+            });
+            vi.advanceTimersByTime(500);
+          });
+
+          const touchMenu = screen.getByRole('menu', { name: 'Image actions' });
+          expect(touchMenu).toHaveAttribute('data-presentation', 'touch');
+          expect(touchMenu).toHaveClass('context-menu--touch');
+          expect(within(touchMenu).getByText('hero.jpg')).toBeInTheDocument();
+          expect(
+            within(touchMenu).getByRole('button', { name: 'Close image actions' })
+          ).toBeInTheDocument();
+          expect(document.querySelector('.context-menu-backdrop')).not.toBeNull();
+
+          // Trailing native contextmenu immediately after long-press does NOT downgrade menu
+          fireEvent.contextMenu(canvas, { clientX: 120, clientY: 160 });
+          expect(screen.getByRole('menu', { name: 'Image actions' })).toHaveAttribute(
+            'data-presentation',
+            'touch'
+          );
+
+          // Dismiss via close button
+          fireEvent.click(screen.getByRole('button', { name: 'Close image actions' }));
+          expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+          act(() => {
+            vi.advanceTimersByTime(900);
+          });
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('binds thumbnail long-press to data-image-path and suppresses trailing click', () => {
+      vi.useFakeTimers();
+      try {
+        const { thumb } = setupViewerWithCanvasAndThumbnail();
+        const thumbClick = vi.fn();
+        thumb.addEventListener('click', thumbClick);
+        render(<ViewerChrome {...defaultProps} />);
+
+        act(() => {
+          fireEvent.pointerDown(thumb, {
+            button: 0,
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 50,
+            clientY: 50,
+          });
+          vi.advanceTimersByTime(500);
+        });
+
+        expect(screen.getByText('other.jpg')).toBeInTheDocument();
+        act(() => {
+          fireEvent.pointerUp(window, { pointerId: 1, button: 0 });
+          fireEvent.click(thumb);
+        });
+        expect(thumbClick).not.toHaveBeenCalled();
+
+        const copyPathSpy = vi
+          .spyOn(viewerActions, 'copyCurrentImagePath')
+          .mockResolvedValue(undefined);
+        act(() => {
+          vi.advanceTimersByTime(1);
+        });
+        fireEvent.click(screen.getByRole('menuitem', { name: /Copy Path/ }));
+        expect(copyPathSpy).toHaveBeenCalledWith('C:/Images/other.jpg');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ignores move >10px and early release, and manages scroll and backdrop dismissal', () => {
+      vi.useFakeTimers();
+      try {
+        const { canvas } = setupViewerWithCanvasAndThumbnail();
+        render(<ViewerChrome {...defaultProps} />);
+
+        // Move > 10px cancels
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            pointerId: 1,
+            isPrimary: true,
+            clientX: 100,
+            clientY: 100,
+          });
+          fireEvent.pointerMove(window, { pointerId: 1, clientX: 120, clientY: 100 });
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+
+        // Early release cancels
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            pointerId: 1,
+            isPrimary: true,
+            clientX: 100,
+            clientY: 100,
+          });
+          vi.advanceTimersByTime(300);
+          fireEvent.pointerUp(window, { pointerId: 1, button: 0 });
+          vi.advanceTimersByTime(300);
+        });
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+
+        // Open touch menu
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            pointerId: 1,
+            isPrimary: true,
+            clientX: 100,
+            clientY: 100,
+          });
+          vi.advanceTimersByTime(500);
+        });
+        const menu = screen.getByRole('menu', { name: 'Image actions' });
+
+        // Scrolling inside menu does NOT close it
+        fireEvent.scroll(menu);
+        expect(screen.getByRole('menu', { name: 'Image actions' })).toBeInTheDocument();
+
+        // Scrolling outside DOES close it
+        fireEvent.scroll(canvas);
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+
+        // Reopen and dismiss via backdrop
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            pointerId: 2,
+            isPrimary: true,
+            clientX: 100,
+            clientY: 100,
+          });
+          vi.advanceTimersByTime(500);
+        });
+        fireEvent.pointerDown(document.querySelector('.context-menu-backdrop')!);
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('toggles touch-friendly menu via #btn-image-actions and hides it in crop/compare modes', () => {
+      setupViewerWithCanvasAndThumbnail();
+      render(<ViewerChrome {...defaultProps} />);
+
+      const actionsButton = screen.getByRole('button', { name: 'Image actions' });
+      expect(actionsButton).toHaveAttribute('id', 'btn-image-actions');
+      expect(actionsButton).toHaveAttribute('aria-expanded', 'false');
+
+      fireEvent.click(actionsButton);
+      expect(actionsButton).toHaveAttribute('aria-expanded', 'true');
+      const menu = screen.getByRole('menu', { name: 'Image actions' });
+      expect(menu).toHaveAttribute('data-presentation', 'touch');
+      expect(menu).toHaveClass('context-menu--touch');
+
+      // Clicking again cleanly toggles closed (pointerdown exclusion works)
+      fireEvent.pointerDown(actionsButton);
+      fireEvent.click(actionsButton);
+      expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+      expect(actionsButton).toHaveAttribute('aria-expanded', 'false');
+
+      act(() => {
+        useViewerStore.setState({ isCropMode: true });
+      });
+      expect(screen.queryByRole('button', { name: 'Image actions' })).not.toBeInTheDocument();
+
+      act(() => {
+        useViewerStore.setState({ isCropMode: false, viewMode: 'compare' });
+      });
+      expect(screen.queryByRole('button', { name: 'Image actions' })).not.toBeInTheDocument();
+    });
+  });
 });
