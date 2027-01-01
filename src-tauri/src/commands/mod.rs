@@ -742,7 +742,7 @@ pub struct AppSettings {
     pub external_editor_path: Option<String>,
     #[serde(default)]
     pub external_editor_label: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persisted_marked_folders: Vec<PersistedMarkedFolder>,
     #[serde(default)]
     pub skip_delete_confirmation: bool,
