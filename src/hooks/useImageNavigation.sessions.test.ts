@@ -324,6 +324,31 @@ describe('authorized image navigation', () => {
     expect(useViewerStore.getState().errorMessage).toContain('Reopen the folder');
   });
 
+  it('transient refresh errors preserve the active session and unsaved pending edits', async () => {
+    const { result } = renderHook(useImageNavigation);
+    await act(() => result.current.openFolderPicker());
+    act(() => {
+      useViewerStore.getState().rotateClockwise();
+    });
+    expect(useViewerStore.getState().pendingEditsByPath['C:/Images/a.png']?.rotationDegrees).toBe(
+      90
+    );
+
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('EBUSY: resource temporarily busy'));
+    await act(() => result.current.refreshFolder());
+
+    expect(viewerSnapshot()).toMatchObject({
+      sessionId: 'session',
+      currentImageId: 'a',
+      isFolderScanning: false,
+    });
+    expect(useViewerStore.getState().images).toHaveLength(3);
+    expect(useViewerStore.getState().pendingEditsByPath['C:/Images/a.png']?.rotationDegrees).toBe(
+      90
+    );
+    expect(useViewerStore.getState().errorMessage).toContain('Failed to refresh folder');
+  });
+
   it.each(['folder', 'file'] as const)(
     'closes a late committed %s session after Home without installing it',
     async (kind) => {

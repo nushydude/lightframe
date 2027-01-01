@@ -133,32 +133,32 @@ function hasActiveOutputPathConflict(jobs: EditQueueJob[], outputPath: string): 
   );
 }
 
-function updateJobAtIndex(
+function replaceJobAtIndex(
   jobs: EditQueueJob[],
   index: number,
   updates: Partial<EditQueueJob>
-): boolean {
+): EditQueueJob[] | null {
   if (index < 0 || index >= jobs.length) {
-    return false;
+    return null;
   }
 
-  Object.assign(jobs[index], updates);
-  return true;
+  const nextJobs = jobs.slice();
+  nextJobs[index] = { ...jobs[index], ...updates } as EditQueueJob;
+  return nextJobs;
 }
 
-function updateJobById(
+function replaceJobById(
   jobs: EditQueueJob[],
   jobId: string,
   expectedStatus: EditQueueJobStatus,
   updates: Partial<EditQueueJob>
-): boolean {
+): EditQueueJob[] | null {
   const index = jobs.findIndex((job) => job.id === jobId);
   if (index < 0 || jobs[index].status !== expectedStatus) {
-    return false;
+    return null;
   }
 
-  Object.assign(jobs[index], updates);
-  return true;
+  return replaceJobAtIndex(jobs, index, updates);
 }
 
 function updateSummaryForStatusChange(
@@ -224,20 +224,88 @@ async function runJob(job: EditQueueJob): Promise<void> {
   await saveCroppedCopy(job.sourceReference, job.cropRect, job.outputGrant, job.rotationDegrees);
 }
 
+function buildRunningJobUpdate(
+  state: EditQueueState,
+  nextJobIndex: number,
+  nextJobId: string
+): Partial<EditQueueState> {
+  const nextJobs = replaceJobAtIndex(state.jobs, nextJobIndex, {
+    status: 'running',
+    startedAt: Date.now(),
+    error: undefined,
+  });
+  if (!nextJobs) {
+    return {};
+  }
+
+  return {
+    jobs: nextJobs,
+    jobsVersion: state.jobsVersion + 1,
+    summary: updateSummaryForStatusChange(state.summary, 'queued', 'running', nextJobId),
+  };
+}
+
+function buildFinishedJobUpdate(
+  state: EditQueueState,
+  jobId: string,
+  status: 'completed' | 'failed',
+  error?: string
+): Partial<EditQueueState> {
+  const nextJobs = replaceJobById(state.jobs, jobId, 'running', {
+    status,
+    finishedAt: Date.now(),
+    error,
+  });
+  if (!nextJobs) {
+    return {};
+  }
+
+  return {
+    jobs: nextJobs,
+    jobsVersion: state.jobsVersion + 1,
+    summary: updateSummaryForStatusChange(state.summary, 'running', status, null),
+  };
+}
+
 export const useEditQueueStore = create<EditQueueState>((set, get) => {
-  let isDraining = false;
+  let activeDrainGeneration: number | null = null;
   let nextQueuedSearchIndex = 0;
   let drainGeneration = 0;
 
+  const executeQueuedJob = async (
+    nextJob: EditQueueJob,
+    nextJobIndex: number,
+    generation: number
+  ): Promise<boolean> => {
+    set((state) => buildRunningJobUpdate(state, nextJobIndex, nextJob.id));
+
+    try {
+      await runJob(nextJob);
+      if (generation !== drainGeneration) {
+        return false;
+      }
+      set((state) => buildFinishedJobUpdate(state, nextJob.id, 'completed'));
+      return true;
+    } catch (error) {
+      if (generation !== drainGeneration) {
+        return false;
+      }
+      set((state) =>
+        buildFinishedJobUpdate(state, nextJob.id, 'failed', getJobErrorMessage(error))
+      );
+      return true;
+    }
+  };
+
   const drainQueue = async () => {
-    if (isDraining) {
+    const generation = drainGeneration;
+    if (activeDrainGeneration === generation) {
       return;
     }
 
-    isDraining = true;
-    const generation = drainGeneration;
+    activeDrainGeneration = generation;
     try {
-      while (get().isRunning && get().summary.queuedCount > 0) {
+      while (generation === drainGeneration && get().isRunning && get().summary.queuedCount > 0) {
         const state = get();
         const nextJobIndex = findNextQueuedJobIndex(state.jobs, nextQueuedSearchIndex);
 
@@ -248,65 +316,20 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
 
         const nextJob = state.jobs[nextJobIndex];
         nextQueuedSearchIndex = nextJobIndex + 1;
-        set((state) => ({
-          ...(updateJobAtIndex(state.jobs, nextJobIndex, {
-            status: 'running',
-            startedAt: Date.now(),
-            error: undefined,
-          })
-            ? { jobsVersion: state.jobsVersion + 1 }
-            : {}),
-          summary: updateSummaryForStatusChange(state.summary, 'queued', 'running', nextJob.id),
-        }));
-
-        try {
-          await runJob(nextJob);
-          if (generation !== drainGeneration) {
-            return;
-          }
-          set((state) => {
-            const didUpdate = updateJobById(state.jobs, nextJob.id, 'running', {
-              status: 'completed',
-              finishedAt: Date.now(),
-              error: undefined,
-            });
-            if (!didUpdate) {
-              return {};
-            }
-
-            return {
-              jobsVersion: state.jobsVersion + 1,
-              summary: updateSummaryForStatusChange(state.summary, 'running', 'completed', null),
-            };
-          });
-        } catch (error) {
-          if (generation !== drainGeneration) {
-            return;
-          }
-          set((state) => {
-            const didUpdate = updateJobById(state.jobs, nextJob.id, 'running', {
-              status: 'failed',
-              finishedAt: Date.now(),
-              error: getJobErrorMessage(error),
-            });
-            if (!didUpdate) {
-              return {};
-            }
-
-            return {
-              jobsVersion: state.jobsVersion + 1,
-              summary: updateSummaryForStatusChange(state.summary, 'running', 'failed', null),
-            };
-          });
+        const shouldContinue = await executeQueuedJob(nextJob, nextJobIndex, generation);
+        if (!shouldContinue) {
+          return;
         }
       }
 
-      if (get().summary.queuedCount === 0) {
+      if (generation === drainGeneration && get().summary.queuedCount === 0) {
         set({ isRunning: false });
       }
     } finally {
-      isDraining = false;
-      if (get().isRunning && get().summary.queuedCount > 0) {
+      if (activeDrainGeneration === generation) {
+        activeDrainGeneration = null;
+      }
+      if (generation === drainGeneration && get().isRunning && get().summary.queuedCount > 0) {
         void drainQueue();
       }
     }
@@ -354,20 +377,26 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
 
       const previousStatus = job.status;
       if (hasActiveOutputPathConflict(get().jobs, job.outputPath)) {
-        set((state) => ({
-          ...(updateJobAtIndex(
+        set((state) => {
+          const nextJobs = replaceJobAtIndex(
             state.jobs,
             state.jobs.findIndex((item) => item.id === jobId),
             { error: getDuplicateOutputPathError(job.outputPath) }
-          )
-            ? { jobsVersion: state.jobsVersion + 1 }
-            : {}),
-        }));
+          );
+          if (!nextJobs) {
+            return {};
+          }
+
+          return {
+            jobs: nextJobs,
+            jobsVersion: state.jobsVersion + 1,
+          };
+        });
         return;
       }
 
-      set((state) => ({
-        ...(updateJobAtIndex(
+      set((state) => {
+        const nextJobs = replaceJobAtIndex(
           state.jobs,
           state.jobs.findIndex((item) => item.id === jobId),
           {
@@ -376,16 +405,22 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
             finishedAt: undefined,
             error: undefined,
           }
-        )
-          ? { jobsVersion: state.jobsVersion + 1 }
-          : {}),
-        summary: updateSummaryForStatusChange(
-          state.summary,
-          previousStatus,
-          'queued',
-          state.summary.currentJobId
-        ),
-      }));
+        );
+        if (!nextJobs) {
+          return {};
+        }
+
+        return {
+          jobs: nextJobs,
+          jobsVersion: state.jobsVersion + 1,
+          summary: updateSummaryForStatusChange(
+            state.summary,
+            previousStatus,
+            'queued',
+            state.summary.currentJobId
+          ),
+        };
+      });
 
       if (get().isRunning) {
         void drainQueue();
@@ -397,21 +432,27 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
         return;
       }
 
-      set((state) => ({
-        ...(updateJobAtIndex(
+      set((state) => {
+        const nextJobs = replaceJobAtIndex(
           state.jobs,
           state.jobs.findIndex((item) => item.id === jobId),
           { status: 'canceled', finishedAt: Date.now() }
-        )
-          ? { jobsVersion: state.jobsVersion + 1 }
-          : {}),
-        summary: updateSummaryForStatusChange(
-          state.summary,
-          'queued',
-          'canceled',
-          state.summary.currentJobId
-        ),
-      }));
+        );
+        if (!nextJobs) {
+          return {};
+        }
+
+        return {
+          jobs: nextJobs,
+          jobsVersion: state.jobsVersion + 1,
+          summary: updateSummaryForStatusChange(
+            state.summary,
+            'queued',
+            'canceled',
+            state.summary.currentJobId
+          ),
+        };
+      });
     },
     clearFinished: () => {
       const jobs = get().jobs.filter((job) => job.status === 'queued' || job.status === 'running');
@@ -433,7 +474,7 @@ export const useEditQueueStore = create<EditQueueState>((set, get) => {
       nextJobNumber = 1;
       nextQueuedSearchIndex = 0;
       drainGeneration += 1;
-      isDraining = false;
+      activeDrainGeneration = null;
       set((state) => ({
         jobs: [],
         jobsVersion: state.jobsVersion + 1,

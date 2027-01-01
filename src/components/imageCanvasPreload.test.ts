@@ -17,4 +17,22 @@ describe('getAdjacentPreloadPlan', () => {
     expect(plan.preloadIndices).toEqual([1]);
     expect(plan.leadingIndices).toEqual(new Set());
   });
+
+  it('returns empty indices when currentIndex is out of bounds or imageCount is zero', () => {
+    expect(getAdjacentPreloadPlan(5, 3, 'forward', 2, 2)).toEqual({
+      keepIndices: [],
+      preloadIndices: [],
+      leadingIndices: new Set(),
+    });
+    expect(getAdjacentPreloadPlan(-1, 3, 'forward', 2, 2)).toEqual({
+      keepIndices: [],
+      preloadIndices: [],
+      leadingIndices: new Set(),
+    });
+    expect(getAdjacentPreloadPlan(0, 0, 'idle', 2, 2)).toEqual({
+      keepIndices: [],
+      preloadIndices: [],
+      leadingIndices: new Set(),
+    });
+  });
 });

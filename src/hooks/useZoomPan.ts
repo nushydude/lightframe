@@ -16,7 +16,7 @@ type UseZoomPanOptions = {
 
 /** Hook for zoom and pan functionality */
 export function useZoomPan(
-  _containerRef: React.RefObject<HTMLDivElement | null>,
+  containerRef: React.RefObject<HTMLDivElement | null>,
   options: UseZoomPanOptions = {}
 ) {
   const { onWheelNext, onWheelPrev } = options;
@@ -36,15 +36,15 @@ export function useZoomPan(
   const dragStartRef = useRef({ x: 0, y: 0 });
   const panStartRef = useRef({ x: 0, y: 0 });
   const lastWheelNavigationAtRef = useRef(0);
+  const lastHandledNativeWheelRef = useRef<Event | null>(null);
   const wheelNavigationThrottleMs = 220;
 
-  /** Handle mouse wheel for zoom or navigation */
-  const handleWheel = useCallback(
+  const processWheelEvent = useCallback(
     (e: WheelEvent | ReactWheelEvent<HTMLDivElement>) => {
-      e.preventDefault();
       if (mouseWheelBehavior === 'zoom') {
+        const currentZoomLevel = useViewerStore.getState().zoomLevel;
         const delta = e.deltaY > 0 ? 0.9 : 1.1;
-        const newLevel = Math.max(0.1, Math.min(20, zoomLevel * delta));
+        const newLevel = Math.max(0.1, Math.min(20, currentZoomLevel * delta));
         setZoomLevel(newLevel);
         return;
       }
@@ -65,7 +65,48 @@ export function useZoomPan(
         onWheelPrev?.();
       }
     },
-    [zoomLevel, mouseWheelBehavior, setZoomLevel, onWheelNext, onWheelPrev]
+    [mouseWheelBehavior, setZoomLevel, onWheelNext, onWheelPrev]
+  );
+
+  const processWheelEventRef = useRef(processWheelEvent);
+  processWheelEventRef.current = processWheelEvent;
+
+  // Attach a non-passive native wheel listener on containerRef so preventDefault()
+  // works without React passive-listener errors and without re-attaching on every zoom tick.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) {
+      return;
+    }
+
+    const onNativeWheel = (event: WheelEvent) => {
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      lastHandledNativeWheelRef.current = event;
+      processWheelEventRef.current(event);
+    };
+
+    container.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [containerRef]);
+
+  /** Handle mouse wheel for zoom or navigation */
+  const handleWheel = useCallback(
+    (e: WheelEvent | ReactWheelEvent<HTMLDivElement>) => {
+      const isSynthetic = 'nativeEvent' in e;
+      const nativeEvent = isSynthetic ? e.nativeEvent : e;
+      if (nativeEvent === lastHandledNativeWheelRef.current) {
+        return;
+      }
+      if (!isSynthetic && e.cancelable) {
+        e.preventDefault();
+      }
+      processWheelEvent(e);
+    },
+    [processWheelEvent]
   );
 
   /** Start panning */
@@ -88,9 +129,15 @@ export function useZoomPan(
     const cancelDrag = () => setIsDragging(false);
     window.addEventListener(CANCEL_CANVAS_DRAG_EVENT, cancelDrag);
     window.addEventListener('blur', cancelDrag);
+    window.addEventListener('mouseup', cancelDrag);
+    window.addEventListener('pointerup', cancelDrag);
+    window.addEventListener('pointercancel', cancelDrag);
     return () => {
       window.removeEventListener(CANCEL_CANVAS_DRAG_EVENT, cancelDrag);
       window.removeEventListener('blur', cancelDrag);
+      window.removeEventListener('mouseup', cancelDrag);
+      window.removeEventListener('pointerup', cancelDrag);
+      window.removeEventListener('pointercancel', cancelDrag);
     };
   }, []);
 

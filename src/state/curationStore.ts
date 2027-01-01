@@ -147,6 +147,27 @@ function normalizeCurationError(error: unknown): string {
 let curationMutationQueue: Promise<void> = Promise.resolve();
 let nextMutationRevision = 0;
 let nextLoadRevision = 0;
+let nextCommittedMutationVersion = 0;
+const pathCommittedVersion = new Map<string, number>();
+
+function getIntentPaths(intent: CurationIntent): string[] {
+  if (intent.kind === 'toggleFavorite' || intent.kind === 'setRating' || intent.kind === 'clear') {
+    const trimmed = intent.filePath.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  return uniqueValidPaths(intent.filePaths);
+}
+
+function markPathsMutationCommitted(paths: string[]): void {
+  const commitVersion = ++nextCommittedMutationVersion;
+  for (const path of paths) {
+    pathCommittedVersion.set(normalizePathKey(path), commitVersion);
+  }
+}
+
+function isPathProtectedFromLoad(path: string, loadStartCommitVersion: number): boolean {
+  return (pathCommittedVersion.get(normalizePathKey(path)) ?? 0) > loadStartCommitVersion;
+}
 
 function enqueueCurationMutation(work: () => Promise<void>): Promise<void> {
   const run = curationMutationQueue.catch(() => undefined).then(work);
@@ -187,12 +208,18 @@ function buildFavoritePathIndex(curationByPath: Record<string, ImageCuration>): 
   );
 }
 
-function getMutableCurationIndex(state: CurationState): CurationIndex {
-  if (state.curationView !== state.curationByPath) {
-    state.curationIndex = createCurationIndex(state.curationByPath);
-    state.curationView = state.curationByPath;
-  }
-  return state.curationIndex;
+function getReadableCurationIndex(state: CurationState): CurationIndex {
+  return state.curationView === state.curationByPath
+    ? state.curationIndex
+    : createCurationIndex(state.curationByPath);
+}
+
+function cloneCurationIndex(state: CurationState): CurationIndex {
+  const source = getReadableCurationIndex(state);
+  return {
+    entries: new Map(source.entries),
+    pathsByKey: new Map(source.pathsByKey),
+  };
 }
 
 function applyLocalUpdates(
@@ -200,62 +227,100 @@ function applyLocalUpdates(
   updates: Array<{ filePath: string; favorite: boolean; rating: number }>
 ): void {
   set((state) => {
-    const index = getMutableCurationIndex(state);
+    const nextIndex = cloneCurationIndex(state);
     const nextFavoritePaths = new Set(state.favoritePaths);
     for (const update of updates) {
       const nextEntry = shouldPersist(update.favorite, update.rating)
         ? buildEntry(update.filePath, update.favorite, update.rating)
         : null;
-      setCurationIndexEntry(index, update.filePath, nextEntry);
+      setCurationIndexEntry(nextIndex, update.filePath, nextEntry);
       const favoritePath = nextEntry?.path ?? update.filePath;
       if (update.favorite) nextFavoritePaths.add(favoritePath);
       else nextFavoritePaths.delete(favoritePath);
     }
-    const view = createCurationView(index);
-    return { curationByPath: view, curationView: view, favoritePaths: nextFavoritePaths };
+    const view = createCurationView(nextIndex);
+    return {
+      curationByPath: view,
+      curationIndex: nextIndex,
+      curationView: view,
+      favoritePaths: nextFavoritePaths,
+    };
   });
 }
 
 function mergeScopedCuration(
   state: CurationState,
   normalized: Record<string, ImageCuration>,
-  filePaths: string[]
-): { view: Record<string, ImageCuration>; favoritePaths: Set<string> } {
-  const index = getMutableCurationIndex(state);
+  filePaths: string[],
+  loadStartRevision: number
+): { view: Record<string, ImageCuration>; index: CurationIndex; favoritePaths: Set<string> } {
+  const nextIndex = cloneCurationIndex(state);
   const nextFavoritePaths = new Set(state.favoritePaths);
   for (const filePath of uniqueValidPaths(filePaths)) {
-    const current = curationIndexEntry(index, filePath);
-    setCurationIndexEntry(index, filePath, null);
+    if (isPathProtectedFromLoad(filePath, loadStartRevision)) continue;
+    const current = curationIndexEntry(nextIndex, filePath);
+    setCurationIndexEntry(nextIndex, filePath, null);
     if (current?.favorite) nextFavoritePaths.delete(current.path);
   }
   for (const entry of Object.values(normalized)) {
-    setCurationIndexEntry(index, entry.path, entry);
+    if (isPathProtectedFromLoad(entry.path, loadStartRevision)) continue;
+    setCurationIndexEntry(nextIndex, entry.path, entry);
     if (entry.favorite) nextFavoritePaths.add(entry.path);
   }
-  const view = createCurationView(index);
-  return { view, favoritePaths: nextFavoritePaths };
+  const view = createCurationView(nextIndex);
+  return { view, index: nextIndex, favoritePaths: nextFavoritePaths };
+}
+
+function replaceCurationPreservingConcurrentMutations(
+  state: CurationState,
+  normalized: Record<string, ImageCuration>,
+  filePaths: string[] | undefined,
+  loadStartRevision: number
+): { view: Record<string, ImageCuration>; index: CurationIndex; favoritePaths: Set<string> } {
+  const nextIndex = createCurationIndex(normalized);
+  const nextFavoritePaths = buildFavoritePathIndex(normalized);
+  const liveIndex = getReadableCurationIndex(state);
+  const candidatePaths =
+    filePaths && filePaths.length > 0
+      ? uniqueValidPaths(filePaths)
+      : uniqueValidPaths([...Object.keys(normalized), ...liveIndex.entries.keys()]);
+
+  for (const path of candidatePaths) {
+    if (!isPathProtectedFromLoad(path, loadStartRevision)) continue;
+    const staleEntry = curationIndexEntry(nextIndex, path);
+    if (staleEntry?.favorite) nextFavoritePaths.delete(staleEntry.path);
+    const liveEntry = curationIndexEntry(liveIndex, path) ?? null;
+    setCurationIndexEntry(nextIndex, path, liveEntry);
+    if (liveEntry?.favorite) nextFavoritePaths.add(liveEntry.path);
+  }
+
+  const view = createCurationView(nextIndex);
+  return { view, index: nextIndex, favoritePaths: nextFavoritePaths };
 }
 
 function commitLoadedCuration(
   set: (partial: Partial<CurationState>) => void,
   get: () => CurationState,
   normalized: Record<string, ImageCuration>,
+  loadStartRevision: number,
   filePaths?: string[],
   replace = false
 ): void {
-  if (filePaths && filePaths.length > 0 && !replace) {
-    const state = get();
-    const { view, favoritePaths } = mergeScopedCuration(state, normalized, filePaths);
-    set({ curationByPath: view, curationView: view, favoritePaths });
-    return;
-  }
-  const index = createCurationIndex(normalized);
-  const view = createCurationView(index);
+  const state = get();
+  const next =
+    filePaths && filePaths.length > 0 && !replace
+      ? mergeScopedCuration(state, normalized, filePaths, loadStartRevision)
+      : replaceCurationPreservingConcurrentMutations(
+          state,
+          normalized,
+          filePaths,
+          loadStartRevision
+        );
   set({
-    curationByPath: view,
-    curationIndex: index,
-    curationView: view,
-    favoritePaths: buildFavoritePathIndex(normalized),
+    curationByPath: next.view,
+    curationIndex: next.index,
+    curationView: next.view,
+    favoritePaths: next.favoritePaths,
   });
 }
 
@@ -272,16 +337,20 @@ export const useCurationStore = create<CurationState>((set, get) => {
     return revision;
   };
 
-  const executeMutation = async (intent: CurationIntent, revision: number): Promise<void> => {
+  const executeMutation = async (
+    intent: CurationIntent,
+    revision: number,
+    intentPaths: string[]
+  ): Promise<void> => {
     try {
       if (intent.kind === 'toggleFavorite') {
-        const current = curationIndexEntry(getMutableCurationIndex(get()), intent.filePath);
+        const current = curationIndexEntry(getReadableCurationIndex(get()), intent.filePath);
         const favorite = !current?.favorite;
         const rating = clampRating(current?.rating ?? 0);
         await writeImageCuration(intent.filePath, favorite, rating);
         applyLocalUpdates(set, [{ filePath: intent.filePath, favorite, rating }]);
       } else if (intent.kind === 'setRating') {
-        const current = curationIndexEntry(getMutableCurationIndex(get()), intent.filePath);
+        const current = curationIndexEntry(getReadableCurationIndex(get()), intent.filePath);
         const rating = clampRating(intent.rating);
         const favorite = Boolean(current?.favorite) || shouldPromoteRatingToFavorite(rating);
         await writeImageCuration(intent.filePath, favorite, rating);
@@ -290,9 +359,8 @@ export const useCurationStore = create<CurationState>((set, get) => {
         await clearImageCurationCommand(intent.filePath);
         applyLocalUpdates(set, [{ filePath: intent.filePath, favorite: false, rating: 0 }]);
       } else {
-        const paths = uniqueValidPaths(intent.filePaths);
-        const index = getMutableCurationIndex(get());
-        const batchUpdates: ImageCurationUpdate[] = paths.map((filePath) => {
+        const index = getReadableCurationIndex(get());
+        const batchUpdates: ImageCurationUpdate[] = intentPaths.map((filePath) => {
           const current = curationIndexEntry(index, filePath);
           const currentRating = clampRating(current?.rating ?? 0);
           const rating =
@@ -307,7 +375,10 @@ export const useCurationStore = create<CurationState>((set, get) => {
         applyLocalUpdates(set, batchUpdates);
       }
 
-      if (get().mutationRevision === revision) {
+      markPathsMutationCommitted(intentPaths);
+
+      const latestState = get();
+      if (latestState.mutationRevision === revision && latestState.failedOperation === null) {
         set({
           mutationStatus: 'idle',
           mutationError: null,
@@ -317,7 +388,8 @@ export const useCurationStore = create<CurationState>((set, get) => {
       }
     } catch (error) {
       const message = normalizeCurationError(error);
-      if (get().mutationRevision === revision) {
+      const currentFailed = get().failedOperation;
+      if (!currentFailed || currentFailed.revision <= revision) {
         set({
           mutationStatus: 'error',
           mutationError: message,
@@ -330,17 +402,12 @@ export const useCurationStore = create<CurationState>((set, get) => {
   };
 
   const enqueueIntent = (intent: CurationIntent): Promise<void> => {
-    if (
-      intent.kind === 'toggleFavorite' ||
-      intent.kind === 'setRating' ||
-      intent.kind === 'clear'
-    ) {
-      if (!intent.filePath) return Promise.resolve();
-    } else if (uniqueValidPaths(intent.filePaths).length === 0) {
+    const intentPaths = getIntentPaths(intent);
+    if (intentPaths.length === 0) {
       return Promise.resolve();
     }
     const revision = beginMutation();
-    return enqueueCurationMutation(() => executeMutation(intent, revision));
+    return enqueueCurationMutation(() => executeMutation(intent, revision, intentPaths));
   };
 
   return {
@@ -359,13 +426,21 @@ export const useCurationStore = create<CurationState>((set, get) => {
 
     loadCuration: async (filePaths, options) => {
       const revision = ++nextLoadRevision;
+      const loadStartCommitVersion = nextCommittedMutationVersion;
       set({ loadStatus: 'loading', loadError: null, errorDismissed: false });
       try {
         const metadata =
           filePaths && filePaths.length > 0 ? await readCurationMetadataForPaths(filePaths) : {};
         if (revision === nextLoadRevision) {
           const normalized = normalizeCuration(metadata);
-          commitLoadedCuration(set, get, normalized, filePaths, options?.replace);
+          commitLoadedCuration(
+            set,
+            get,
+            normalized,
+            loadStartCommitVersion,
+            filePaths,
+            options?.replace
+          );
           set({ isLoaded: true, loadStatus: 'loaded' });
         }
       } catch (error) {

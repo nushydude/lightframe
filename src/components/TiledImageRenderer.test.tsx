@@ -264,4 +264,33 @@ describe('TiledImageRenderer', () => {
     ).length;
     expect(callsAfterReturn).toBe(2);
   });
+
+  it('aborts in-flight tile requests when the visible tile list becomes empty and positions tiles with translate3d', async () => {
+    const pending = createDeferred<{ file_path: string; cache_key: string }>();
+    getImageTileMock.mockImplementation(() => pending.promise);
+
+    const { container, rerender } = render(<Harness panX={0} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const renderer = container.querySelector('.tiled-image-renderer') as HTMLElement | null;
+    expect(renderer).not.toBeNull();
+    expect(renderer!.style.left).toBe('0px');
+    expect(renderer!.style.top).toBe('0px');
+    expect(renderer!.style.transform).toContain('translate3d(');
+
+    const contexts = getImageTileMock.mock.calls.map((call) => call[6] as { signal: AbortSignal });
+    expect(contexts.length).toBeGreaterThan(0);
+    expect(contexts.every((context) => !context.signal.aborted)).toBe(true);
+
+    // Pan far outside the viewport so getVisibleTileRequests returns an empty array
+    rerender(<Harness panX={100_000} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(contexts.every((context) => context.signal.aborted)).toBe(true);
+  });
 });

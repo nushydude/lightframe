@@ -256,11 +256,9 @@ export function TiledImageRenderer({
     const sourceWidth = metadata.width ?? 0;
     const sourceHeight = metadata.height ?? 0;
     const currentTileRequests = tileRequestsRef.current;
-    if (sourceWidth <= 0 || sourceHeight <= 0 || currentTileRequests.length === 0) {
-      return;
-    }
+    const requestedKeys =
+      sourceWidth > 0 && sourceHeight > 0 ? visibleTileKeysRef.current : new Set<string>();
 
-    const requestedKeys = visibleTileKeysRef.current;
     for (const [tileKey, tileWork] of inFlightTileWorkRef.current) {
       if (tileWork.sourceKey !== sourceKey || requestedKeys.has(tileKey)) {
         continue;
@@ -268,6 +266,10 @@ export function TiledImageRenderer({
 
       tileWork.controller.abort();
       inFlightTileWorkRef.current.delete(tileKey);
+    }
+
+    if (sourceWidth <= 0 || sourceHeight <= 0 || currentTileRequests.length === 0) {
+      return;
     }
 
     for (const request of currentTileRequests) {
@@ -387,8 +389,9 @@ export function TiledImageRenderer({
     <div
       className="tiled-image-renderer"
       style={{
-        left: layout.left,
-        top: layout.top,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${layout.left}px, ${layout.top}px, 0)`,
         width: layout.width,
         height: layout.height,
       }}
@@ -418,8 +421,9 @@ export function TiledImageRenderer({
             className="tiled-image-tile"
             decoding="async"
             style={{
-              left: request.sourceX * layout.scale,
-              top: request.sourceY * layout.scale,
+              left: 0,
+              top: 0,
+              transform: `translate3d(${request.sourceX * layout.scale}px, ${request.sourceY * layout.scale}px, 0)`,
               width: request.width * layout.scale,
               height: request.height * layout.scale,
             }}

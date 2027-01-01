@@ -663,7 +663,7 @@ export function ImageCanvas({
 
   // Preload adjacent images
   useEffect(() => {
-    if (images.length === 0 || currentIndex < 0) return;
+    if (images.length === 0 || currentIndex < 0 || currentIndex >= images.length) return;
 
     let cancelled = false;
     const preloadAbortController = new AbortController();
@@ -676,7 +676,10 @@ export function ImageCanvas({
     );
     const keepSet = new Set(currentImagePath ? [currentImagePath] : []);
     for (const index of keepIndices) {
-      keepSet.add(images[index].path);
+      const image = images[index];
+      if (image) {
+        keepSet.add(image.path);
+      }
     }
     setPreviewRetentionWindow(keepSet);
     trimFullImageAssetCache(keepSet, performanceProfile.maxFullAssetEntries);

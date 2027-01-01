@@ -703,4 +703,190 @@ describe('useSlideshow', () => {
       isFullscreen: false,
     });
   });
+
+  it('stops slideshow and releases display inhibition when images drop to 1 or fewer', async () => {
+    const { result } = renderHook(() => useSlideshow());
+
+    await act(async () => {
+      await result.current.start();
+      await Promise.resolve();
+    });
+    expect(useViewerStore.getState().isSlideshowActive).toBe(true);
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      useViewerStore.setState({ images: [images[0]], currentIndex: 0 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useViewerStore.getState().isSlideshowActive).toBe(false);
+    expect(vi.mocked(invoke).mock.calls).toEqual([['release_slideshow_display_inhibition']]);
+  });
+
+  it('does not double-acquire display inhibition across rapid pause and resume while acquire is pending', async () => {
+    let resolveAcquire!: () => void;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === 'acquire_slideshow_display_inhibition') {
+        return new Promise<void>((resolve) => {
+          resolveAcquire = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    const { result } = renderHook(() => useSlideshow());
+
+    await act(async () => {
+      await result.current.start();
+      await Promise.resolve();
+    });
+
+    act(() => result.current.togglePause());
+    act(() => result.current.togglePause());
+    resolveAcquire();
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+      'acquire_slideshow_display_inhibition',
+    ]);
+  });
+
+  it('reverts fullscreen if stop is called while auto-fullscreen start is still pending', async () => {
+    let resolveEnterFullscreen!: () => void;
+    const mockWindow = getCurrentWindow();
+    vi.mocked(mockWindow.setFullscreen).mockImplementation((enter: boolean) => {
+      if (enter) {
+        return new Promise<void>((resolve) => {
+          resolveEnterFullscreen = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        autoFullscreenOnSlideshow: true,
+      },
+    }));
+
+    const { result } = renderHook(() => useSlideshow());
+
+    let startPromise!: Promise<void>;
+    act(() => {
+      startPromise = result.current.start();
+    });
+
+    await act(async () => {
+      await result.current.stop();
+    });
+
+    resolveEnterFullscreen();
+    await act(async () => {
+      await startPromise;
+    });
+
+    expect(mockWindow.setFullscreen).toHaveBeenLastCalledWith(false);
+    expect(useViewerStore.getState()).toMatchObject({
+      isSlideshowActive: false,
+      isFullscreen: false,
+    });
+  });
+
+  it('keeps shuffle cursor synchronized when the user navigates manually', async () => {
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        shuffleSlideshow: true,
+        loopSlideshow: false,
+      },
+    }));
+    // With Math.random() = 0.99, Fisher-Yates keeps order [0, 1, 2]
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.99);
+
+    try {
+      const { result } = renderHook(() => useSlideshow());
+
+      await act(async () => {
+        await result.current.start();
+      });
+
+      // Manually jump from index 0 to index 1
+      await act(async () => {
+        useViewerStore.getState().setCurrentIndex(1);
+        await Promise.resolve();
+      });
+
+      // Next slide tick should advance from index 1 to index 2 (not repeat index 1)
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(useViewerStore.getState().currentIndex).toBe(2);
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('does not revert fullscreen during rapid start -> stop -> start when first start resolves', async () => {
+    let resolveFirstEnter!: () => void;
+    let enterCallCount = 0;
+    const mockWindow = getCurrentWindow();
+    vi.mocked(mockWindow.setFullscreen).mockImplementation((enter: boolean) => {
+      if (enter) {
+        enterCallCount += 1;
+        if (enterCallCount === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstEnter = resolve;
+          });
+        }
+      }
+      return Promise.resolve();
+    });
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        autoFullscreenOnSlideshow: true,
+      },
+    }));
+
+    const { result } = renderHook(() => useSlideshow());
+
+    let firstStart!: Promise<void>;
+    act(() => {
+      firstStart = result.current.start();
+    });
+
+    await act(async () => {
+      await result.current.stop();
+    });
+
+    await act(async () => {
+      await result.current.start();
+    });
+
+    expect(useViewerStore.getState()).toMatchObject({
+      isSlideshowActive: true,
+      isFullscreen: true,
+    });
+
+    vi.mocked(mockWindow.setFullscreen).mockClear();
+    resolveFirstEnter();
+    await act(async () => {
+      await firstStart;
+    });
+
+    expect(mockWindow.setFullscreen).not.toHaveBeenCalledWith(false);
+    expect(useViewerStore.getState()).toMatchObject({
+      isSlideshowActive: true,
+      isFullscreen: true,
+    });
+  });
 });

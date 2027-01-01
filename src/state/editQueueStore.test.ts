@@ -337,4 +337,155 @@ describe('editQueueStore', () => {
       expect(useEditQueueStore.getState().summary.currentJobId).toBe(null);
     });
   });
+
+  it('replaces jobs array and job items immutably across status transitions', async () => {
+    let resolveJob: (() => void) | undefined;
+    saveScaledCopyMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveJob = resolve;
+        })
+    );
+
+    useEditQueueStore.getState().enqueueJob({
+      kind: 'scaled-copy',
+      sourcePath: 'C:/Images/photo.jpg',
+      outputPath: 'C:/Images/photo-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/photo-scaled.jpg' },
+      width: 640,
+      height: 480,
+      smoothing: 0,
+      sharpening: 0,
+    });
+
+    const queuedJobsSnapshot = useEditQueueStore.getState().jobs;
+    const queuedJobSnapshot = queuedJobsSnapshot[0];
+
+    useEditQueueStore.getState().runQueue();
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs[0]?.status).toBe('running');
+    });
+
+    const runningJobsSnapshot = useEditQueueStore.getState().jobs;
+    expect(runningJobsSnapshot).not.toBe(queuedJobsSnapshot);
+    expect(runningJobsSnapshot[0]).not.toBe(queuedJobSnapshot);
+    expect(queuedJobSnapshot.status).toBe('queued');
+
+    resolveJob?.();
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs[0]?.status).toBe('completed');
+    });
+
+    expect(useEditQueueStore.getState().jobs).not.toBe(runningJobsSnapshot);
+    expect(runningJobsSnapshot[0].status).toBe('running');
+  });
+
+  it('prevents an in-flight pre-reset drain loop from spawning concurrent drains after reset', async () => {
+    let resolveOldJob: (() => void) | undefined;
+    let resolveNewJob1: (() => void) | undefined;
+    let resolveNewJob2: (() => void) | undefined;
+    let activeNewJobs = 0;
+    let maxConcurrentNewJobs = 0;
+
+    saveScaledCopyMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveOldJob = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            activeNewJobs += 1;
+            maxConcurrentNewJobs = Math.max(maxConcurrentNewJobs, activeNewJobs);
+            resolveNewJob1 = () => {
+              activeNewJobs -= 1;
+              resolve();
+            };
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            activeNewJobs += 1;
+            maxConcurrentNewJobs = Math.max(maxConcurrentNewJobs, activeNewJobs);
+            resolveNewJob2 = () => {
+              activeNewJobs -= 1;
+              resolve();
+            };
+          })
+      );
+
+    useEditQueueStore.getState().enqueueJob({
+      kind: 'scaled-copy',
+      sourcePath: 'C:/Images/old.jpg',
+      outputPath: 'C:/Images/old-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/old-scaled.jpg' },
+      width: 640,
+      height: 480,
+      smoothing: 0,
+      sharpening: 0,
+    });
+    useEditQueueStore.getState().runQueue();
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs[0]?.status).toBe('running');
+    });
+
+    useEditQueueStore.getState().reset();
+    useEditQueueStore.getState().enqueueJob({
+      kind: 'scaled-copy',
+      sourcePath: 'C:/Images/new-1.jpg',
+      outputPath: 'C:/Images/new-1-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/new-1-scaled.jpg' },
+      width: 640,
+      height: 480,
+      smoothing: 0,
+      sharpening: 0,
+    });
+    useEditQueueStore.getState().enqueueJob({
+      kind: 'scaled-copy',
+      sourcePath: 'C:/Images/new-2.jpg',
+      outputPath: 'C:/Images/new-2-scaled.jpg',
+      outputGrant: { grantId: 'output-grant', path: 'C:/Images/new-2-scaled.jpg' },
+      width: 640,
+      height: 480,
+      smoothing: 0,
+      sharpening: 0,
+    });
+    useEditQueueStore.getState().runQueue();
+
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs.map((job) => job.status)).toEqual([
+        'running',
+        'queued',
+      ]);
+    });
+
+    // Settling the pre-reset job must not start the second new job concurrently.
+    resolveOldJob?.();
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 0));
+    expect(maxConcurrentNewJobs).toBe(1);
+    expect(useEditQueueStore.getState().jobs.map((job) => job.status)).toEqual([
+      'running',
+      'queued',
+    ]);
+
+    resolveNewJob1?.();
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs.map((job) => job.status)).toEqual([
+        'completed',
+        'running',
+      ]);
+    });
+    expect(maxConcurrentNewJobs).toBe(1);
+
+    resolveNewJob2?.();
+    await waitFor(() => {
+      expect(useEditQueueStore.getState().jobs.map((job) => job.status)).toEqual([
+        'completed',
+        'completed',
+      ]);
+    });
+  });
 });

@@ -372,4 +372,75 @@ describe('imageWorkScheduler', () => {
     }).promise;
     expect(snapshotCalls).toBeGreaterThan(0);
   });
+
+  it('preserves strict priority and FIFO sequence ordering across large queued batches', async () => {
+    const scheduler = createImageWorkScheduler({
+      maxConcurrent: 1,
+      maxInteractiveConcurrent: 1,
+      maxForegroundConcurrent: 1,
+      maxVisibleConcurrent: 1,
+      maxBackgroundConcurrent: 1,
+    });
+    const blocker = createDeferred<void>();
+    const started: string[] = [];
+
+    scheduler.schedule({
+      key: 'blocker',
+      priority: IMAGE_WORK_PRIORITY.currentMetadata,
+      sourcePath: 'C:/images/blocker.jpg',
+      run: async () => {
+        await blocker.promise;
+        return 'blocker';
+      },
+    });
+
+    const promises: Array<Promise<string>> = [];
+    for (let i = 0; i < 60; i += 1) {
+      promises.push(
+        scheduler.schedule({
+          key: `bg-${i}`,
+          priority: IMAGE_WORK_PRIORITY.backgroundPreload,
+          sourcePath: `C:/images/bg-${i}.jpg`,
+          run: async () => {
+            started.push(`bg-${i}`);
+            return `bg-${i}`;
+          },
+        }).promise
+      );
+    }
+    promises.push(
+      scheduler.schedule({
+        key: 'vis-1',
+        priority: IMAGE_WORK_PRIORITY.visibleThumbnail,
+        sourcePath: 'C:/images/vis-1.jpg',
+        run: async () => {
+          started.push('vis-1');
+          return 'vis-1';
+        },
+      }).promise
+    );
+    promises.push(
+      scheduler.schedule({
+        key: 'cur-1',
+        priority: IMAGE_WORK_PRIORITY.currentPreview,
+        sourcePath: 'C:/images/cur-1.jpg',
+        run: async () => {
+          started.push('cur-1');
+          return 'cur-1';
+        },
+      }).promise
+    );
+
+    // Promote bg-5 to foregroundThumbnail; it should run right after cur-1 and before vis-1
+    scheduler.promote('bg-5', IMAGE_WORK_PRIORITY.foregroundThumbnail);
+
+    blocker.resolve();
+    await Promise.all(promises);
+
+    expect(started[0]).toBe('cur-1');
+    expect(started[1]).toBe('bg-5');
+    expect(started[2]).toBe('vis-1');
+    expect(started[3]).toBe('bg-0');
+    expect(started[started.length - 1]).toBe('bg-59');
+  });
 });
