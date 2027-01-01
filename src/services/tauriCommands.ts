@@ -929,6 +929,8 @@ export interface AiJobSnapshot {
   phase: string;
   completed: number;
   total: number;
+  sessionId?: string | null;
+  revision?: number;
   message?: string | null;
   error?: string | null;
   targetPath?: string | null;

@@ -13,8 +13,10 @@ use super::model_manager::{
 use super::semantic_search::ClipTextEncoder;
 use super::similarity::{
     cosine_similarity, get_or_compute_embedding, ClipVisionEncoder, EmbeddingContext,
+    EmbeddingError,
 };
 use super::{AutoTagScore, ImageAutoTags};
+use crate::authority::Operation;
 use std::cmp::Ordering as CmpOrdering;
 use std::path::{Path, PathBuf};
 
@@ -81,6 +83,7 @@ pub fn run_auto_tag_job(
     app_cache_dir: &Path,
     candidate_paths: Vec<PathBuf>,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -167,6 +170,7 @@ pub fn run_auto_tag_job(
         runtime_path: &runtime_path,
         model_path: &vision_model_path,
         intra_op_threads,
+        operation: operation.as_ref(),
     };
 
     let total = candidate_paths.len().max(1);
@@ -197,11 +201,15 @@ pub fn run_auto_tag_job(
                     });
                 }
             }
-            Err(err) if err == "AI_JOB_CANCELLED" => {
+            Err(EmbeddingError::Cancelled) => {
                 handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
                 return;
             }
-            Err(_) => {
+            Err(EmbeddingError::Fatal(err)) => {
+                handle.finish_failed(err);
+                return;
+            }
+            Err(EmbeddingError::PerImage(_)) => {
                 // Skip unreadable/non-raster individual files so one broken image doesn't abort tagging.
             }
         }

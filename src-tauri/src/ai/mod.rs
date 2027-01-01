@@ -127,6 +127,10 @@ pub struct SmartCropSuggestion {
 #[serde(rename_all = "camelCase")]
 pub struct AiJobSnapshot {
     pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
     pub kind: AiJobKind,
     pub status: AiJobStatus,
     pub phase: String,

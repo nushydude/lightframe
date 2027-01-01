@@ -6,7 +6,7 @@ use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{cutout_model_file_path, runtime_file_path};
 use super::similarity::ensure_ort_environment;
 use crate::atomic_file::build_unique_sibling_path;
-use crate::authority::path_key;
+use crate::authority::{path_key, run_captured, Operation};
 use crate::image_resource_policy::{self, OperationClass};
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -391,11 +391,31 @@ impl U2NetpCutoutEngine {
     }
 }
 
+/// Writes the cutout PNG inside a scoped `Authority::Operation` read lease while checking
+/// cooperative cancellation so revoked sessions or cancelled jobs never write to disk.
+pub fn write_cutout_with_authority(
+    source_path: &Path,
+    rgba: &RgbaImage,
+    operation: Option<Operation>,
+    handle: &AiJobHandle,
+) -> Result<PathBuf, String> {
+    if handle.is_cancelled() {
+        return Err("AI_JOB_CANCELLED".to_string());
+    }
+    run_captured(operation, || {
+        if handle.is_cancelled() {
+            return Err("AI_JOB_CANCELLED".to_string());
+        }
+        write_rgba_png_nondestructive(source_path, rgba)
+    })
+}
+
 /// Runs the full CPU Subject Cutout pipeline on the worker thread.
 pub fn run_remove_background_job(
     app_cache_dir: &Path,
     target_path: PathBuf,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -417,13 +437,14 @@ pub fn run_remove_background_job(
         4,
         Some("Reading photo with EXIF orientation…".to_string()),
     );
-    let decoded = match decode_source_image_for_cutout(&target_path) {
-        Ok(image) => image,
-        Err(err) => {
-            handle.finish_failed(err);
-            return;
-        }
-    };
+    let decoded =
+        match run_captured(operation.clone(), || decode_source_image_for_cutout(&target_path)) {
+            Ok(image) => image,
+            Err(err) => {
+                handle.finish_failed(err);
+                return;
+            }
+        };
 
     if handle.is_cancelled() {
         drop(decoded);
@@ -502,8 +523,13 @@ pub fn run_remove_background_job(
         return;
     }
 
-    let saved_path = match write_rgba_png_nondestructive(&target_path, &rgba) {
+    let saved_path = match write_cutout_with_authority(&target_path, &rgba, operation, &handle) {
         Ok(path) => path,
+        Err(err) if err == "AI_JOB_CANCELLED" => {
+            drop(rgba);
+            handle.finish_cancelled(Some("Subject cutout cancelled.".to_string()));
+            return;
+        }
         Err(err) => {
             drop(rgba);
             handle.finish_failed(err);
@@ -649,6 +675,7 @@ mod tests {
                 AiJobKind::RemoveBackground,
                 "Preparing subject cutout",
                 4,
+                Some("sess-1".into()),
                 Some(source.to_string_lossy().into_owned()),
                 None,
                 None,
@@ -657,11 +684,65 @@ mod tests {
         let job_id = handle.job_id().to_string();
         assert!(manager.cancel_job(&job_id));
 
-        run_remove_background_job(&cache_dir, source, "balanced", handle);
+        run_remove_background_job(&cache_dir, source, "balanced", None, handle);
 
         let jobs = manager.list_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, AiJobStatus::Cancelled);
         assert!(!dir.path().join("sample_cutout.png").exists());
+    }
+
+    #[test]
+    fn revoked_authority_session_and_cancellation_block_cutout_disk_write() {
+        use crate::authority::Authority;
+
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("portrait.png");
+        let img = RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]));
+        img.save(&source).unwrap();
+
+        let authority = Authority::default();
+        let snapshot = authority.open("main", &source, false).expect("open session");
+        let image_id = snapshot.selected_image_id.expect("selected image id");
+        let op = Operation {
+            authority: authority.clone(),
+            window: "main".to_string(),
+            session_id: snapshot.session_id.clone(),
+            image_ids: vec![image_id],
+            write: true,
+            sidecars: false,
+            destination: None,
+            editor: None,
+        };
+
+        // Revoke window/session before the disk write phase.
+        authority.revoke_window("main");
+
+        let manager = AiJobManager::default();
+        let handle = manager
+            .try_start_job(
+                AiJobKind::RemoveBackground,
+                "Saving transparent PNG",
+                4,
+                Some(snapshot.session_id),
+                Some(source.to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .expect("job should start");
+
+        let err = write_cutout_with_authority(&source, &img, Some(op), &handle)
+            .expect_err("revoked session must block cutout write");
+        assert_eq!(err, "AUTHORITY_SESSION_EXPIRED");
+        assert!(!dir.path().join("portrait_cutout.png").exists());
+
+        // Also verify cancellation blocks disk write even without authority revocation.
+        let job_id = handle.job_id().to_string();
+        assert!(manager.cancel_job(&job_id));
+        let cancel_err = write_cutout_with_authority(&source, &img, None, &handle)
+            .expect_err("cancelled job must block cutout write");
+        assert_eq!(cancel_err, "AI_JOB_CANCELLED");
+        assert!(!dir.path().join("portrait_cutout.png").exists());
+        handle.finish_cancelled(None);
     }
 }

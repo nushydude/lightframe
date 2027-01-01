@@ -11,9 +11,10 @@ use super::model_manager::{
 };
 use super::similarity::{
     cosine_similarity, ensure_ort_environment, get_or_compute_embedding, l2_normalize,
-    sort_similarity_matches, ClipVisionEncoder, EmbeddingContext,
+    sort_similarity_matches, ClipVisionEncoder, EmbeddingContext, EmbeddingError,
 };
 use super::SimilarityMatch;
+use crate::authority::Operation;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -145,6 +146,7 @@ pub fn run_semantic_search_job(
     query: String,
     candidate_paths: Vec<PathBuf>,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -206,6 +208,7 @@ pub fn run_semantic_search_job(
         runtime_path: &runtime_path,
         model_path: &vision_model_path,
         intra_op_threads,
+        operation: operation.as_ref(),
     };
     let mut vision_encoder: Option<ClipVisionEncoder> = None;
     let mut ranked: Vec<SimilarityMatch> = Vec::with_capacity(candidate_paths.len());
@@ -224,11 +227,15 @@ pub fn run_semantic_search_job(
                     score: cosine_similarity(&text_embedding, &emb),
                 });
             }
-            Err(err) if err == "AI_JOB_CANCELLED" => {
+            Err(EmbeddingError::Cancelled) => {
                 handle.finish_cancelled(Some("AI search cancelled.".to_string()));
                 return;
             }
-            Err(_) => {
+            Err(EmbeddingError::Fatal(err)) => {
+                handle.finish_failed(err);
+                return;
+            }
+            Err(EmbeddingError::PerImage(_)) => {
                 // Skip unreadable/non-raster individual files so one broken image doesn't abort the search.
             }
         }

@@ -12,6 +12,7 @@ use super::similarity::{
     cosine_similarity, load_bounded_thumbnail, ClipVisionEncoder, EmbeddingContext,
 };
 use super::{DuplicateCluster, DuplicateClusterMember};
+use crate::authority::{run_captured, Operation};
 use crate::image_analysis::compute_sharpness_score;
 use crate::thumbnails::resolve_source_metadata;
 use std::cmp::Ordering as CmpOrdering;
@@ -221,8 +222,16 @@ fn index_candidate_for_duplicates(
         return Err(CandidateIndexError::Cancelled);
     }
 
-    let source_meta = resolve_source_metadata(candidate_path, None, None)
-        .map_err(|_| CandidateIndexError::Skip)?;
+    let source_meta = run_captured(ctx.operation.cloned(), || {
+        resolve_source_metadata(candidate_path, None, None)
+    })
+    .map_err(|err| {
+        if err.starts_with("AUTHORITY_") {
+            CandidateIndexError::Fatal(err)
+        } else {
+            CandidateIndexError::Skip
+        }
+    })?;
     let key = EmbeddingKey {
         canonical_path: candidate_path,
         mtime_nanos: source_meta.modified_epoch_nanos,
@@ -248,8 +257,16 @@ fn index_candidate_for_duplicates(
         *encoder = Some(loaded);
     }
 
-    let thumb_image = load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
-        .map_err(|_| CandidateIndexError::Skip)?;
+    let thumb_image = run_captured(ctx.operation.cloned(), || {
+        load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
+    })
+    .map_err(|err| {
+        if err.starts_with("AUTHORITY_") {
+            CandidateIndexError::Fatal(err)
+        } else {
+            CandidateIndexError::Skip
+        }
+    })?;
     let sharpness = compute_sharpness_score(&thumb_image);
 
     let active_encoder = encoder
@@ -283,6 +300,7 @@ pub fn run_find_duplicates_job(
     candidate_paths: Vec<PathBuf>,
     min_similarity: f32,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -300,6 +318,7 @@ pub fn run_find_duplicates_job(
         runtime_path: &runtime_path,
         model_path: &model_path,
         intra_op_threads: recommended_intra_op_threads(performance_mode),
+        operation: operation.as_ref(),
     };
     let total = candidate_paths.len().max(1);
     let mut encoder: Option<ClipVisionEncoder> = None;
@@ -371,11 +390,20 @@ pub fn run_find_duplicates_job(
                 return;
             }
             if indexed[idx].sharpness_score.is_none() {
-                let sharpness =
+                match run_captured(operation.clone(), || {
                     load_bounded_thumbnail(&indexed[idx].path_buf, &thumbnail_cache_dir)
-                        .map(|img| compute_sharpness_score(&img))
-                        .unwrap_or(0.0);
-                indexed[idx].sharpness_score = Some(sharpness);
+                }) {
+                    Ok(img) => {
+                        indexed[idx].sharpness_score = Some(compute_sharpness_score(&img));
+                    }
+                    Err(err) if err.starts_with("AUTHORITY_") => {
+                        handle.finish_failed(err);
+                        return;
+                    }
+                    Err(_) => {
+                        indexed[idx].sharpness_score = Some(0.0);
+                    }
+                }
             }
         }
     }

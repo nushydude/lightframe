@@ -87,7 +87,9 @@ describe('aiStore', () => {
       activeJob: null,
       downloadPromptRequest: null,
       resumeRequestAfterDownload: null,
+      resumeRequestContext: null,
       pendingSearchRequest: null,
+      trackedActiveJobs: [],
       supersededJobIds: [],
       similarityMode: {
         isActive: false,
@@ -1277,5 +1279,380 @@ describe('aiStore', () => {
       kind: 'error',
       message: 'Subject cutout failed: Corrupt image',
     });
+  });
+
+  it('refreshes AI status from backend even when deleteAiModel fails on locked runtime DLL (BL-025)', async () => {
+    vi.mocked(tauriCommands.deleteAiModel).mockRejectedValueOnce(
+      new Error('Access is denied: onnxruntime.dll')
+    );
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValueOnce({
+      ...MOCK_NOT_READY_STATUS,
+      runtimeInstalled: true,
+      runtimeSizeBytes: 28_500_000,
+      totalDiskUsageBytes: 28_500_000,
+    });
+
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      similarityMode: {
+        isActive: true,
+        mode: 'similar',
+        targetPath: 'C:\\Photos\\a.jpg',
+        query: null,
+        results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+    });
+
+    await useAiStore.getState().removeModel();
+
+    expect(tauriCommands.getAiStatus).toHaveBeenCalledTimes(1);
+    expect(useAiStore.getState().status?.ready).toBe(false);
+    expect(useAiStore.getState().status?.modelInstalled).toBe(false);
+    expect(useAiStore.getState().status?.runtimeInstalled).toBe(true);
+    expect(useAiStore.getState().similarityMode.isActive).toBe(false);
+    expect(lastToast()).toMatchObject({
+      kind: 'error',
+      message: 'Could not remove AI model: Access is denied: onnxruntime.dll',
+    });
+  });
+
+  it('ignores session-scoped snapshots for inactive sessions while accepting global downloadModel updates (BL-027)', async () => {
+    useViewerStore.setState({ sessionId: 'session-2', folderPath: 'C:\\Photos\\Two' });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sem-old-session',
+      kind: 'semanticSearch',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 3,
+      total: 3,
+      sessionId: 'session-1',
+      revision: 4,
+      query: 'cat',
+      results: [{ path: 'C:\\Photos\\One\\cat.jpg', score: 0.9 }],
+    });
+
+    expect(useAiStore.getState().jobs).toHaveLength(0);
+    expect(useAiStore.getState().similarityMode.isActive).toBe(false);
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-global',
+      kind: 'downloadModel',
+      status: 'running',
+      phase: 'Downloading',
+      completed: 40,
+      total: 100,
+      sessionId: null,
+      revision: 2,
+    });
+
+    expect(useAiStore.getState().activeJob?.jobId).toBe('dl-global');
+
+    vi.mocked(tauriCommands.getAiJobs).mockResolvedValueOnce([
+      {
+        jobId: 'face-old-session',
+        kind: 'detectFaces',
+        status: 'running',
+        phase: 'Detecting faces',
+        completed: 1,
+        total: 5,
+        sessionId: 'session-1',
+        revision: 1,
+      },
+    ]);
+    await useAiStore.getState().hydrateJobs();
+    expect(useAiStore.getState().jobs.some((job) => job.jobId === 'face-old-session')).toBe(false);
+  });
+
+  it('tracks returned jobId before first event arrives and cancels it on folder switch (BL-027)', async () => {
+    vi.mocked(tauriCommands.removeImageBackground).mockResolvedValueOnce({ jobId: 'cutout-early' });
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValueOnce(true);
+
+    useAiStore.setState({ status: MOCK_READY_STATUS });
+    await useAiStore.getState().requestRemoveBackground('C:\\Photos\\portrait.jpg');
+
+    expect(useAiStore.getState().trackedActiveJobs).toEqual([
+      { jobId: 'cutout-early', kind: 'removeBackground', sessionId: 'session-1' },
+    ]);
+
+    await useAiStore.getState().clearForFolderChange();
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('cutout-early');
+    expect(useAiStore.getState().supersededJobIds).toContain('cutout-early');
+  });
+
+  it('cancels all non-search folder-scoped jobs on folder change while keeping downloadModel running (BL-027)', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValue(true);
+
+    useAiStore.setState({
+      jobs: [
+        {
+          jobId: 'dl-keep',
+          kind: 'downloadModel',
+          status: 'running',
+          phase: 'Downloading',
+          completed: 30,
+          total: 100,
+          sessionId: null,
+        },
+        {
+          jobId: 'ocr-cancel',
+          kind: 'extractText',
+          status: 'running',
+          phase: 'Extracting text',
+          completed: 0,
+          total: 1,
+          sessionId: 'session-1',
+        },
+        {
+          jobId: 'crop-cancel',
+          kind: 'suggestSmartCrops',
+          status: 'queued',
+          phase: 'Queued',
+          completed: 0,
+          total: 1,
+          sessionId: 'session-1',
+        },
+      ],
+      activeJob: {
+        jobId: 'ocr-cancel',
+        kind: 'extractText',
+        status: 'running',
+        phase: 'Extracting text',
+        completed: 0,
+        total: 1,
+        sessionId: 'session-1',
+      },
+    });
+
+    await useAiStore.getState().clearForFolderChange();
+
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('ocr-cancel');
+    expect(tauriCommands.cancelAiJob).toHaveBeenCalledWith('crop-cancel');
+    expect(tauriCommands.cancelAiJob).not.toHaveBeenCalledWith('dl-keep');
+    expect(useAiStore.getState().activeJob?.jobId).toBe('dl-keep');
+  });
+
+  it('does not resume stale resumeRequestAfterDownload after folder/session switch (BL-027)', async () => {
+    vi.mocked(tauriCommands.getAiStatus)
+      .mockResolvedValueOnce(MOCK_NOT_READY_STATUS)
+      .mockResolvedValueOnce(MOCK_READY_STATUS);
+    vi.mocked(tauriCommands.downloadAiModel).mockResolvedValueOnce({ jobId: 'dl-stale-resume' });
+
+    useViewerStore.setState({ sessionId: 'session-1', folderPath: 'C:\\Photos\\FolderA' });
+    await useAiStore.getState().requestFindSimilar('C:\\Photos\\FolderA\\a.jpg');
+    await useAiStore.getState().confirmDownloadAndContinue();
+
+    // Switch folder while download is in progress
+    useViewerStore.setState({ sessionId: 'session-2', folderPath: 'C:\\Photos\\FolderB' });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-stale-resume',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+
+    await vi.waitFor(() => {
+      expect(tauriCommands.getAiStatus).toHaveBeenCalledTimes(2);
+    });
+    expect(tauriCommands.findSimilarImages).not.toHaveBeenCalled();
+  });
+
+  it('hydrates and clears stale active job when cancelAiJob returns false (BL-027)', async () => {
+    vi.mocked(tauriCommands.cancelAiJob).mockResolvedValueOnce(false);
+    vi.mocked(tauriCommands.getAiJobs).mockResolvedValueOnce([]);
+
+    useAiStore.setState({
+      jobs: [
+        {
+          jobId: 'ghost-job',
+          kind: 'autoTag',
+          status: 'running',
+          phase: 'Tagging',
+          completed: 1,
+          total: 5,
+          sessionId: 'session-1',
+        },
+      ],
+      activeJob: {
+        jobId: 'ghost-job',
+        kind: 'autoTag',
+        status: 'running',
+        phase: 'Tagging',
+        completed: 1,
+        total: 5,
+        sessionId: 'session-1',
+      },
+    });
+
+    await useAiStore.getState().cancelJob('ghost-job');
+
+    expect(tauriCommands.getAiJobs).toHaveBeenCalledTimes(1);
+    expect(useAiStore.getState().activeJob).toBeNull();
+  });
+
+  it('prevents slower hydrateJobs response from overwriting newer live ai-job-update snapshots (BL-027)', async () => {
+    let resolveHydrate!: (jobs: tauriCommands.AiJobSnapshot[]) => void;
+    vi.mocked(tauriCommands.getAiJobs).mockReturnValueOnce(
+      new Promise<tauriCommands.AiJobSnapshot[]>((resolve) => {
+        resolveHydrate = resolve;
+      })
+    );
+
+    const hydratePromise = useAiStore.getState().hydrateJobs();
+
+    // Live update arrives with newer revision & terminal state before getAiJobs resolves
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'race-job',
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      sessionId: 'session-1',
+      revision: 5,
+      extractedText: 'Hello',
+    });
+
+    resolveHydrate([
+      {
+        jobId: 'race-job',
+        kind: 'extractText',
+        status: 'running',
+        phase: 'Extracting',
+        completed: 0,
+        total: 1,
+        sessionId: 'session-1',
+        revision: 2,
+      },
+    ]);
+    await hydratePromise;
+
+    expect(useAiStore.getState().activeJob).toBeNull();
+    expect(useAiStore.getState().jobs.find((job) => job.jobId === 'race-job')?.status).toBe(
+      'completed'
+    );
+  });
+
+  it('resets folder state synchronously in clearForFolderChange before cancelAiJob resolves so new session work is not wiped', async () => {
+    let resolveCancel!: (value: boolean) => void;
+    vi.mocked(tauriCommands.cancelAiJob).mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      similarityMode: {
+        isActive: true,
+        mode: 'similar',
+        targetPath: 'C:\\Photos\\One\\a.jpg',
+        query: null,
+        results: [{ path: 'C:\\Photos\\One\\a.jpg', score: 1 }],
+        minScore: DEFAULT_MIN_SIMILARITY_SCORE,
+      },
+      jobs: [
+        {
+          jobId: 'sim-session-1',
+          kind: 'findSimilar',
+          status: 'running',
+          phase: 'Scanning',
+          completed: 1,
+          total: 5,
+          sessionId: 'session-1',
+        },
+      ],
+      activeJob: {
+        jobId: 'sim-session-1',
+        kind: 'findSimilar',
+        status: 'running',
+        phase: 'Scanning',
+        completed: 1,
+        total: 5,
+        sessionId: 'session-1',
+      },
+    });
+
+    // Switch to session-2 and trigger folder change cleanup while cancelAiJob is still pending
+    useViewerStore.setState({ sessionId: 'session-2', folderPath: 'C:\\Photos\\Two' });
+    const clearPromise = useAiStore.getState().clearForFolderChange();
+
+    // Session-1 modes and jobs must already be cleared synchronously
+    expect(useAiStore.getState().similarityMode.isActive).toBe(false);
+    expect(useAiStore.getState().activeJob).toBeNull();
+
+    // Start new session-2 work and open a download prompt before cancelAiJob resolves
+    useAiStore.setState({
+      downloadPromptRequest: { kind: 'semanticSearch', query: 'beach' },
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-session-2',
+      kind: 'extractText',
+      status: 'running',
+      phase: 'Extracting',
+      completed: 0,
+      total: 1,
+      sessionId: 'session-2',
+      revision: 1,
+    });
+
+    resolveCancel(true);
+    await clearPromise;
+
+    expect(useAiStore.getState().activeJob?.jobId).toBe('ocr-session-2');
+    expect(useAiStore.getState().downloadPromptRequest).toEqual({
+      kind: 'semanticSearch',
+      query: 'beach',
+    });
+  });
+
+  it('preserves live running job at front and newest-first order when hydrateJobs resolves with 20 older completed jobs', async () => {
+    let resolveHydrate!: (jobs: tauriCommands.AiJobSnapshot[]) => void;
+    vi.mocked(tauriCommands.getAiJobs).mockReturnValueOnce(
+      new Promise<tauriCommands.AiJobSnapshot[]>((resolve) => {
+        resolveHydrate = resolve;
+      })
+    );
+
+    const hydratePromise = useAiStore.getState().hydrateJobs();
+
+    // Live running job (#21) arrives before getAiJobs resolves
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'live-job-21',
+      kind: 'semanticSearch',
+      status: 'running',
+      phase: 'Searching',
+      completed: 1,
+      total: 10,
+      sessionId: 'session-1',
+      revision: 1,
+    });
+
+    // Backend returns 20 older completed jobs newest-first (job-20 down to job-1)
+    const remoteHistory: tauriCommands.AiJobSnapshot[] = Array.from({ length: 20 }, (_, i) => ({
+      jobId: `completed-${20 - i}`,
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      sessionId: 'session-1',
+      revision: 2,
+    }));
+
+    resolveHydrate(remoteHistory);
+    await hydratePromise;
+
+    const state = useAiStore.getState();
+    expect(state.jobs).toHaveLength(20);
+    expect(state.jobs[0].jobId).toBe('live-job-21');
+    expect(state.activeJob?.jobId).toBe('live-job-21');
+    // Remaining 19 entries preserve newest-first order (completed-20 down to completed-2)
+    expect(state.jobs[1].jobId).toBe('completed-20');
+    expect(state.jobs[19].jobId).toBe('completed-2');
   });
 });

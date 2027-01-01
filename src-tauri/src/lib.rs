@@ -120,6 +120,9 @@ pub fn run() {
                 startup_window::restore_main_window_bounds(&main_window, &settings);
                 let _ = main_window.show();
             }
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                ai::model_manager::cleanup_pending_runtime_deletion(&cache_dir);
+            }
             startup_window::spawn_cli_preview_prewarm(app.handle());
             if app.config().identifier == "com.lightframe.app"
                 && app.config().app.app_directories_override.is_none()
