@@ -623,12 +623,59 @@ async function overwritePendingCrop(
   });
 }
 
+const inFlightCommitPromises = new Map<string, Promise<void>>();
+
+function normalizeRotationDegrees(degrees: number): number {
+  return ((degrees % 360) + 360) % 360;
+}
+
+function cropRectsEqual(
+  first: NormalizedCropRect | null,
+  second: NormalizedCropRect | null
+): boolean {
+  if (first === second) return true;
+  if (!first || !second) return false;
+  return (
+    first.x === second.x &&
+    first.y === second.y &&
+    first.width === second.width &&
+    first.height === second.height
+  );
+}
+
 function getCommittedEditState(
   currentState: ViewerState,
-  targetPath: string
+  targetPath: string,
+  committedSnapshot: PendingImageEditSnapshot
 ): Partial<ViewerState> {
   const nextPendingEdits = { ...currentState.pendingEditsByPath };
-  delete nextPendingEdits[targetPath];
+  const latest = currentState.pendingEditsByPath[targetPath];
+  const remainingSnapshot: PendingImageEditSnapshot = latest
+    ? {
+        rotationDegrees: normalizeRotationDegrees(
+          latest.rotationDegrees - committedSnapshot.rotationDegrees
+        ),
+        cropRect: cropRectsEqual(latest.cropRect, committedSnapshot.cropRect)
+          ? null
+          : cloneCropRect(latest.cropRect),
+        pendingCropPreview: cropRectsEqual(
+          latest.pendingCropPreview,
+          committedSnapshot.pendingCropPreview
+        )
+          ? null
+          : cloneCropRect(latest.pendingCropPreview),
+      }
+    : { rotationDegrees: 0, cropRect: null, pendingCropPreview: null };
+
+  if (hasPendingEdit(remainingSnapshot)) {
+    nextPendingEdits[targetPath] = {
+      ...remainingSnapshot,
+      updatedAt: latest?.updatedAt ?? Date.now(),
+      history: [],
+    };
+  } else {
+    delete nextPendingEdits[targetPath];
+  }
 
   if (currentState.currentImagePath !== targetPath) {
     return { pendingEditsByPath: nextPendingEdits };
@@ -636,10 +683,10 @@ function getCommittedEditState(
 
   return {
     pendingEditsByPath: nextPendingEdits,
-    rotation: 0,
-    cropRect: null,
-    pendingCropPreview: null,
-    isCropMode: false,
+    rotation: remainingSnapshot.rotationDegrees,
+    cropRect: remainingSnapshot.cropRect,
+    pendingCropPreview: remainingSnapshot.pendingCropPreview,
+    isCropMode: remainingSnapshot.cropRect !== null ? currentState.isCropMode : false,
     cacheBuster: Date.now(),
     errorMessage: null,
   };
@@ -1378,19 +1425,37 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       const targetPath = path || state.currentImagePath;
       if (!targetPath) return;
 
+      const lockKey = normalizePathKey(targetPath);
+      const existingCommit = inFlightCommitPromises.get(lockKey);
+      if (existingCommit) {
+        return existingCommit;
+      }
+
       const pendingEdit = getPendingEditForCommit(state, targetPath);
       if (!pendingEdit || !hasPendingEdit(pendingEdit)) return;
+      const committedSnapshot = clonePendingSnapshot(pendingEdit);
 
-      try {
-        const didCommit = await savePendingEdit(targetPath, pendingEdit);
-        if (!didCommit) return;
+      const runCommit = async (): Promise<void> => {
+        try {
+          const didCommit = await savePendingEdit(targetPath, pendingEdit);
+          if (!didCommit) return;
 
-        invalidateImageAsset(targetPath);
-        invalidateThumbnail(targetPath);
-        set((currentState) => getCommittedEditState(currentState, targetPath));
-      } catch (err) {
-        set({ errorMessage: `Failed to save edits: ${err}` });
-      }
+          invalidateImageAsset(targetPath);
+          invalidateThumbnail(targetPath);
+          set((currentState) => getCommittedEditState(currentState, targetPath, committedSnapshot));
+        } catch (err) {
+          set({ errorMessage: `Failed to save edits: ${err}` });
+        }
+      };
+
+      const commitPromise = runCommit().finally(() => {
+        if (inFlightCommitPromises.get(lockKey) === commitPromise) {
+          inFlightCommitPromises.delete(lockKey);
+        }
+      });
+
+      inFlightCommitPromises.set(lockKey, commitPromise);
+      return commitPromise;
     },
 
     undoLastEdit: (path) =>
@@ -1645,6 +1710,7 @@ export const useViewerStore = create<ViewerState>((set, get) => {
           cropRect: editFields.cropRect,
           pendingCropPreview: editFields.pendingCropPreview,
           rotation: editFields.rotation,
+          ...compareZoomResetState(),
         };
       }),
 

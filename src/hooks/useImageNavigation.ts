@@ -187,6 +187,13 @@ function getNow(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+const SESSION_INVALIDATION_PATTERN =
+  /AUTHORITY_(SESSION_EXPIRED|ROOT_CHANGED|PATH_UNAVAILABLE|WINDOW_DENIED)|session_expired|folder session expired|root_changed|does not exist|no such file or directory|cannot find the (file|path)|not found|ENOENT|os error (2|3)\b/i;
+
+function isSessionInvalidationError(error: unknown): boolean {
+  return SESSION_INVALIDATION_PATTERN.test(String(error));
+}
+
 function resolveSnapshotFilePath(snapshot: FolderSessionSnapshot): string | undefined {
   return (
     snapshot.images.find((image) => image.image_id === snapshot.selectedImageId)?.path ??
@@ -928,8 +935,12 @@ export function useImageNavigation() {
       } catch (err) {
         if (isCurrentGeneration(loadGeneration)) {
           console.error('Failed to refresh folder:', err);
-          useViewerStore.getState().reset();
-          setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
+          if (isSessionInvalidationError(err)) {
+            useViewerStore.getState().reset();
+            setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
+          } else {
+            setError(`Failed to refresh folder: ${err}`);
+          }
         }
       } finally {
         if (isCurrentGeneration(loadGeneration)) {

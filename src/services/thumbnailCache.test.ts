@@ -739,4 +739,110 @@ describe('thumbnailCache', () => {
 
     clearThumbnailCacheForTests();
   });
+
+  it('does not double-count cache hits in preloadThumbnails and respects abort/inactive cancellation', async () => {
+    const { clearThumbnailCacheForTests, loadThumbnail, preloadThumbnails } =
+      await loadThumbnailCacheModule();
+    const {
+      getPerformanceTelemetrySnapshot,
+      resetPerformanceTelemetryForTests,
+      setPerformanceTelemetryEnabled,
+    } = await import('./performanceTelemetry');
+
+    clearThumbnailCacheForTests();
+    resetPerformanceTelemetryForTests();
+    setPerformanceTelemetryEnabled(true);
+
+    getThumbnailMock.mockResolvedValueOnce({ file_path: 'C:/cache/hit.jpg', cache_key: 'HIT' });
+    await loadThumbnail('C:/images/hit.jpg');
+
+    const hitsBefore = getPerformanceTelemetrySnapshot().caches.thumbnail.hits;
+    const onLoaded = vi.fn();
+    preloadThumbnails(['C:/images/hit.jpg'], { onLoaded, isActive: () => true });
+    const hitsAfter = getPerformanceTelemetrySnapshot().caches.thumbnail.hits;
+
+    expect(hitsAfter - hitsBefore).toBe(1);
+    expect(onLoaded).not.toHaveBeenCalled();
+
+    // Inactive caller must not schedule new thumbnail work.
+    preloadThumbnails(['C:/images/inactive.jpg'], { isActive: () => false });
+    expect(getThumbnailMock).toHaveBeenCalledTimes(1);
+
+    // Aborted signal must cancel queued preload work before invoking Tauri.
+    const controller = new AbortController();
+    controller.abort();
+    preloadThumbnails(['C:/images/aborted.jpg'], { signal: controller.signal });
+    expect(getThumbnailMock).toHaveBeenCalledTimes(1);
+
+    setPerformanceTelemetryEnabled(false);
+    clearThumbnailCacheForTests();
+  });
+
+  it('keeps shared in-flight thumbnail alive for Caller B when Caller A aborts its signal', async () => {
+    const { clearThumbnailCacheForTests, getCachedThumbnail, loadThumbnail, preloadThumbnails } =
+      await loadThumbnailCacheModule();
+    clearThumbnailCacheForTests();
+
+    const deferred = createDeferred<{ file_path: string; cache_key: string }>();
+    getThumbnailMock.mockImplementationOnce(() => deferred.promise);
+
+    const path = 'C:/images/shared-abort.jpg';
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const cb1 = vi.fn();
+    const cb2 = vi.fn();
+
+    preloadThumbnails([path], { signal: c1.signal, onLoaded: cb1 });
+    preloadThumbnails([path], { signal: c2.signal, onLoaded: cb2 });
+    const directPromise = loadThumbnail(path);
+
+    c1.abort();
+
+    deferred.resolve({ file_path: 'C:/cache/shared.jpg', cache_key: 'SHARED' });
+    await expect(directPromise).resolves.toBe('asset://localhost/C:/cache/shared.jpg?v=SHARED');
+    expect(getCachedThumbnail(path)).toBe('asset://localhost/C:/cache/shared.jpg?v=SHARED');
+    expect(cb1).not.toHaveBeenCalled();
+    expect(cb2).toHaveBeenCalledTimes(1);
+    expect(cb2).toHaveBeenCalledWith(path);
+
+    clearThumbnailCacheForTests();
+  });
+
+  it('schedules a fresh load when a second preload synchronously follows aborting the first', async () => {
+    const { clearThumbnailCacheForTests, getCachedThumbnail, preloadThumbnails } =
+      await loadThumbnailCacheModule();
+    clearThumbnailCacheForTests();
+
+    const firstDeferred = createDeferred<{ file_path: string; cache_key: string }>();
+    const secondDeferred = createDeferred<{ file_path: string; cache_key: string }>();
+    let calls = 0;
+    getThumbnailMock.mockImplementation(() => {
+      calls += 1;
+      return calls === 1 ? firstDeferred.promise : secondDeferred.promise;
+    });
+
+    const path = 'C:/images/sync-reschedule.jpg';
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const cb1 = vi.fn();
+    const cb2 = vi.fn();
+
+    preloadThumbnails([path], { signal: c1.signal, onLoaded: cb1 });
+    c1.abort();
+    preloadThumbnails([path], { signal: c2.signal, onLoaded: cb2 });
+
+    expect(getThumbnailMock).toHaveBeenCalledTimes(2);
+
+    firstDeferred.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    secondDeferred.resolve({ file_path: 'C:/cache/fresh.jpg', cache_key: 'FRESH' });
+
+    await vi.waitFor(() => {
+      expect(getCachedThumbnail(path)).toBe('asset://localhost/C:/cache/fresh.jpg?v=FRESH');
+      expect(cb2).toHaveBeenCalledTimes(1);
+      expect(cb2).toHaveBeenCalledWith(path);
+    });
+    expect(cb1).not.toHaveBeenCalled();
+
+    clearThumbnailCacheForTests();
+  });
 });

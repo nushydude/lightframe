@@ -622,4 +622,25 @@ describe('imageAssetCache', () => {
     clearPreviewRetentionWindow();
     expect(releaseRetainedDecodedImageMock).toHaveBeenCalledWith(handleB);
   });
+
+  it('assigns strictly monotonic cache-busting versions for same-millisecond invalidations', async () => {
+    const { invalidateImageAsset, requestFullAsset } = await loadCacheModule();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+
+    try {
+      const path = 'C:/images/same-ms.jpg';
+      invalidateImageAsset(path);
+      const firstUrl = await requestFullAsset(path);
+
+      invalidateImageAsset(path);
+      const secondUrl = await requestFullAsset(path);
+
+      expect(firstUrl).not.toBe(secondUrl);
+      const firstVersion = Number(new URL(firstUrl).searchParams.get('v'));
+      const secondVersion = Number(new URL(secondUrl).searchParams.get('v'));
+      expect(secondVersion).toBeGreaterThan(firstVersion);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -81,6 +81,13 @@ let previewImageAssetCacheEstimatedBytes = 0;
 let latestProtectedPreviewPaths = new Set<string>();
 let latestRetainedPreviewPaths = new Set<string>();
 let latestPrimaryProtectedPreviewPath: string | null = null;
+let lastMutationVersion = 0;
+
+function nextMutationVersion(): number {
+  const now = Date.now();
+  lastMutationVersion = now > lastMutationVersion ? now : lastMutationVersion + 1;
+  return lastMutationVersion;
+}
 
 function syncImageAssetTelemetry(): void {
   setFullAssetCacheEntryCountTelemetry(fullImageAssetCache.size);
@@ -744,7 +751,7 @@ export async function preloadPreviewAsset(
 
 export function invalidateImageAsset(path: string): void {
   invalidateImageMetadata();
-  const version = Date.now();
+  const version = nextMutationVersion();
   pendingInvalidations.set(path, version);
   latestMutationVersions.set(path, version);
 

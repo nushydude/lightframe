@@ -181,7 +181,7 @@ describe('useAnimationPlayback', () => {
     document.body.removeChild(dialog);
   });
 
-  it('debounces rapid seekFrame updates and clears pausedFrameSrc on idle trim', async () => {
+  it('debounces rapid seekFrame updates and preserves paused frame state on idle trim', async () => {
     vi.useFakeTimers();
     try {
       mockGetAnimationInfo.mockResolvedValue({
@@ -217,10 +217,45 @@ describe('useAnimationPlayback', () => {
       act(() => {
         window.dispatchEvent(new CustomEvent('lightframe:idle-memory-trim'));
       });
-      expect(result.current.pausedFrameSrc).toBeNull();
-      expect(result.current.isPlaying).toBe(true);
+      expect(result.current.isPlaying).toBe(false);
+      expect(result.current.currentFrame).toBe(8);
+      expect(result.current.pausedFrameSrc).toBe(
+        'asset://localhost/cache/animation-frames/frame.png'
+      );
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('does not drop rapid consecutive frame steps within the same render batch', async () => {
+    mockGetAnimationInfo.mockResolvedValue({
+      isAnimated: true,
+      frameCount: 6,
+      durationsMs: new Array(6).fill(100),
+    });
+    mockGetAnimationFrame.mockResolvedValue('data:image/png;base64,FRAME');
+
+    const { result } = renderHook(() => useAnimationPlayback('C:/photos/anim.gif'));
+    await waitFor(() => expect(result.current.isAnimated).toBe(true));
+
+    await act(async () => {
+      result.current.stepNext();
+      result.current.stepNext();
+      result.current.stepNext();
+      await Promise.resolve();
+    });
+
+    expect(result.current.isPlaying).toBe(false);
+    expect(result.current.currentFrame).toBe(3);
+    expect(mockGetAnimationFrame).toHaveBeenLastCalledWith('C:/photos/anim.gif', 3);
+
+    await act(async () => {
+      result.current.stepPrev();
+      result.current.stepPrev();
+      await Promise.resolve();
+    });
+
+    expect(result.current.currentFrame).toBe(1);
+    expect(mockGetAnimationFrame).toHaveBeenLastCalledWith('C:/photos/anim.gif', 1);
   });
 });

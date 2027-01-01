@@ -804,6 +804,42 @@ describe('viewerStore', () => {
     }
   });
 
+  it('serializes concurrent commitPendingEdits calls per path and preserves concurrent rotations', async () => {
+    let resolveSave!: () => void;
+    saveRotatedImageMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    useViewerStore.setState({
+      currentImagePath: 'test.jpg',
+      currentIndex: 0,
+      images: [
+        { path: 'test.jpg', file_name: 'test', extension: 'jpg', size_bytes: 0, modified_at: null },
+      ],
+    });
+    useViewerStore.getState().rotateClockwise();
+
+    const firstCommit = useViewerStore.getState().commitPendingEdits('test.jpg');
+    const secondCommit = useViewerStore.getState().commitPendingEdits('test.jpg');
+
+    expect(saveRotatedImageMock).toHaveBeenCalledTimes(1);
+    expect(saveRotatedImageMock).toHaveBeenCalledWith('test.jpg', 90);
+
+    // User adds another 90-degree rotation while the first 90-degree save is still in flight.
+    useViewerStore.getState().rotateClockwise();
+    expect(useViewerStore.getState().rotation).toBe(180);
+
+    resolveSave();
+    await Promise.all([firstCommit, secondCommit]);
+
+    expect(saveRotatedImageMock).toHaveBeenCalledTimes(1);
+    expect(useViewerStore.getState().rotation).toBe(90);
+    expect(useViewerStore.getState().pendingEditsByPath['test.jpg']?.rotationDegrees).toBe(90);
+  });
+
   it('uses source image metadata dimensions when committing a crop', async () => {
     useViewerStore.setState({
       currentImagePath: 'test.jpg',
@@ -872,6 +908,29 @@ describe('viewerStore', () => {
     const didEnter = useViewerStore.getState().enterCompareMode();
     expect(didEnter).toBe(false);
     expect(useViewerStore.getState().viewMode).toBe('viewer');
+  });
+
+  it('resets zoom and pan when exiting compare mode', () => {
+    useViewerStore.setState({
+      images: [
+        { path: '1.jpg', file_name: '1', extension: 'jpg', size_bytes: 0, modified_at: null },
+        { path: '2.jpg', file_name: '2', extension: 'jpg', size_bytes: 0, modified_at: null },
+      ],
+      currentIndex: 0,
+      currentImagePath: '1.jpg',
+    });
+    useViewerStore.getState().enterCompareMode();
+    useViewerStore.setState({ zoomMode: 'custom', zoomLevel: 2.5, panX: 40, panY: -20 });
+
+    useViewerStore.getState().exitCompareMode();
+
+    expect(useViewerStore.getState()).toMatchObject({
+      viewMode: 'viewer',
+      zoomMode: 'fit',
+      zoomLevel: 1,
+      panX: 0,
+      panY: 0,
+    });
   });
 
   it('navigates compare candidates, promotes focused pane, and exits compare mode', () => {

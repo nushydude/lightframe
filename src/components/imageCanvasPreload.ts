@@ -101,6 +101,10 @@ export function getAdjacentPreloadPlan(
   adjacentPreviousImages: number,
   adjacentNextImages: number
 ): AdjacentPreloadPlan {
+  if (imageCount <= 0 || currentIndex < 0 || currentIndex >= imageCount) {
+    return { keepIndices: [], preloadIndices: [], leadingIndices: new Set<number>() };
+  }
+
   const window = getDirectionalWindow(direction, adjacentPreviousImages, adjacentNextImages);
   const preloadIndices: number[] = [];
   const leadingIndices = new Set<number>();

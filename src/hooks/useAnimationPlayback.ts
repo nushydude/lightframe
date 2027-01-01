@@ -171,13 +171,18 @@ function useAnimationIdleReset(onReset: () => void): void {
   }, [onReset]);
 }
 
+type PlaybackState = {
+  path: string;
+  isPlaying: boolean;
+  currentFrame: number;
+};
+
 function useAnimationActions({
   filePath,
   isAnimated,
   frameCount,
-  isPlaying,
-  currentFrame,
-  setPlayback,
+  playbackRef,
+  commitPlayback,
   loadFrameImmediate,
   loadFrameDebounced,
   resetFrame,
@@ -185,9 +190,8 @@ function useAnimationActions({
   filePath: string | null;
   isAnimated: boolean;
   frameCount: number;
-  isPlaying: boolean;
-  currentFrame: number;
-  setPlayback: (value: { path: string; isPlaying: boolean; currentFrame: number } | null) => void;
+  playbackRef: React.MutableRefObject<PlaybackState | null>;
+  commitPlayback: (value: PlaybackState | null) => void;
   loadFrameImmediate: (targetPath: string, frameIndex: number) => void;
   loadFrameDebounced: (targetPath: string, frameIndex: number) => void;
   resetFrame: () => void;
@@ -196,28 +200,33 @@ function useAnimationActions({
     (frameIndex: number) => {
       if (!filePath || !isAnimated) return;
       const clamped = Math.max(0, Math.min(frameCount - 1, Math.trunc(frameIndex)));
-      setPlayback({ path: filePath, isPlaying: false, currentFrame: clamped });
+      commitPlayback({ path: filePath, isPlaying: false, currentFrame: clamped });
       loadFrameDebounced(filePath, clamped);
     },
-    [filePath, frameCount, isAnimated, loadFrameDebounced, setPlayback]
+    [commitPlayback, filePath, frameCount, isAnimated, loadFrameDebounced]
   );
 
   const stepFrame = useCallback(
     (delta: -1 | 1) => {
       if (!filePath || !isAnimated) return;
-      const targetFrame = (currentFrame + delta + frameCount) % frameCount;
-      setPlayback({ path: filePath, isPlaying: false, currentFrame: targetFrame });
+      const active = playbackRef.current?.path === filePath ? playbackRef.current : null;
+      const baseFrame = active ? active.currentFrame : 0;
+      const targetFrame = (baseFrame + delta + frameCount) % frameCount;
+      commitPlayback({ path: filePath, isPlaying: false, currentFrame: targetFrame });
       loadFrameImmediate(filePath, targetFrame);
     },
-    [currentFrame, filePath, frameCount, isAnimated, loadFrameImmediate, setPlayback]
+    [commitPlayback, filePath, frameCount, isAnimated, loadFrameImmediate, playbackRef]
   );
 
   const togglePlayPause = useCallback(() => {
     if (!filePath || !isAnimated) return;
-    setPlayback({ path: filePath, isPlaying: !isPlaying, currentFrame });
-    if (isPlaying) loadFrameImmediate(filePath, currentFrame);
+    const active = playbackRef.current?.path === filePath ? playbackRef.current : null;
+    const currentlyPlaying = active ? active.isPlaying : true;
+    const currentFrame = active ? active.currentFrame : 0;
+    commitPlayback({ path: filePath, isPlaying: !currentlyPlaying, currentFrame });
+    if (currentlyPlaying) loadFrameImmediate(filePath, currentFrame);
     else resetFrame();
-  }, [currentFrame, filePath, isAnimated, isPlaying, loadFrameImmediate, resetFrame, setPlayback]);
+  }, [commitPlayback, filePath, isAnimated, loadFrameImmediate, playbackRef, resetFrame]);
 
   const stepNext = useCallback(() => stepFrame(1), [stepFrame]);
   const stepPrev = useCallback(() => stepFrame(-1), [stepFrame]);
@@ -227,11 +236,16 @@ function useAnimationActions({
 
 export function useAnimationPlayback(filePath: string | null): AnimationPlaybackState {
   const info = useAnimationMetadata(filePath);
-  const [playback, setPlayback] = useState<{
-    path: string;
-    isPlaying: boolean;
-    currentFrame: number;
-  } | null>(null);
+  const [playback, setPlayback] = useState<PlaybackState | null>(null);
+  const playbackRef = useRef<PlaybackState | null>(null);
+  const filePathRef = useRef(filePath);
+  filePathRef.current = filePath;
+
+  const commitPlayback = useCallback((next: PlaybackState | null) => {
+    playbackRef.current = next;
+    setPlayback(next);
+  }, []);
+
   const { pausedFrameSrc, isLoadingFrame, loadFrameImmediate, loadFrameDebounced, resetFrame } =
     useFrameLoader(filePath);
 
@@ -240,9 +254,16 @@ export function useAnimationPlayback(filePath: string | null): AnimationPlayback
   }, [filePath, resetFrame]);
 
   const handleIdleReset = useCallback(() => {
-    setPlayback(null);
+    const active =
+      playbackRef.current && playbackRef.current.path === filePathRef.current
+        ? playbackRef.current
+        : null;
+    if (active && !active.isPlaying) {
+      return;
+    }
+    commitPlayback(null);
     resetFrame();
-  }, [resetFrame]);
+  }, [commitPlayback, resetFrame]);
   useAnimationIdleReset(handleIdleReset);
 
   const isAnimated = Boolean(info?.isAnimated && info.frameCount > 1);
@@ -255,9 +276,8 @@ export function useAnimationPlayback(filePath: string | null): AnimationPlayback
     filePath,
     isAnimated,
     frameCount,
-    isPlaying,
-    currentFrame,
-    setPlayback,
+    playbackRef,
+    commitPlayback,
     loadFrameImmediate,
     loadFrameDebounced,
     resetFrame,

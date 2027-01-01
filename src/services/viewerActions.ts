@@ -5,6 +5,7 @@ import {
   type ResourceGrant,
 } from './folderSession';
 import { invalidateImageAsset } from './imageAssetCache';
+import { invalidateThumbnail } from './thumbnailCache';
 import {
   copyImageToClipboard,
   getFileName,
@@ -543,6 +544,7 @@ export async function undoLastDeletedImage(): Promise<boolean> {
     }
 
     invalidateImageAsset(restored.restoredPath);
+    invalidateThumbnail(restored.restoredPath);
     const store = useViewerStore.getState();
     store.setSession(restored.snapshot);
 

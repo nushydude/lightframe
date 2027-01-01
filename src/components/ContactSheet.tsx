@@ -1535,12 +1535,10 @@ export function ContactSheet({
   };
 
   const handleBulkTransfer = async (destination: QuickDestination, mode: 'copy' | 'move') => {
+    const activeImagePath =
+      currentIndex >= 0 && currentIndex < images.length ? images[currentIndex]?.path : undefined;
     const targetPaths =
-      selectedPaths.length > 0
-        ? selectedPaths
-        : currentIndex >= 0
-          ? [images[currentIndex].path]
-          : [];
+      selectedPaths.length > 0 ? selectedPaths : activeImagePath ? [activeImagePath] : [];
     await handleTransferPaths(targetPaths, destination, mode);
   };
 

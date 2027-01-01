@@ -218,7 +218,7 @@ describe('curationStore', () => {
     });
   });
 
-  it('updates a large curation index in place for a single confirmed mutation', async () => {
+  it('updates a large curation index without mutating previous proxy snapshots', async () => {
     const metadata = Object.fromEntries(
       Array.from({ length: 10_000 }, (_, index) => {
         const path = `C:/library/${index}.jpg`;
@@ -229,12 +229,15 @@ describe('curationStore', () => {
     writeImageCurationMock.mockResolvedValue(undefined);
 
     await useCurationStore.getState().loadCuration(Object.keys(metadata));
-    const index = useCurationStore.getState().curationIndex;
+    const previousView = useCurationStore.getState().curationByPath;
+    const previousIndex = useCurationStore.getState().curationIndex;
     await useCurationStore.getState().setRating('C:/library/5000.jpg', 5);
 
-    expect(useCurationStore.getState().curationIndex).toBe(index);
-    expect(index.entries.size).toBe(10_000);
-    expect(index.entries.get('C:/library/5000.jpg')?.rating).toBe(5);
+    const nextState = useCurationStore.getState();
+    expect(nextState.curationIndex).not.toBe(previousIndex);
+    expect(previousView['C:/library/5000.jpg']?.rating).toBe(1);
+    expect(nextState.curationIndex.entries.size).toBe(10_000);
+    expect(nextState.curationByPath['C:/library/5000.jpg']?.rating).toBe(5);
   });
 
   it('allows favorite to be removed from an already high-rated image', async () => {
@@ -446,6 +449,190 @@ describe('curationStore', () => {
       loadStatus: 'error',
       loadError: 'metadata unavailable',
       mutationStatus: 'idle',
+    });
+  });
+
+  it('does not overwrite concurrent user mutations when loadCuration resolves later', async () => {
+    let resolveLoad!: (
+      value: Record<string, { path: string; favorite: boolean; rating: number; updated_at: number }>
+    ) => void;
+    readCurationMetadataForPathsMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveLoad = resolve;
+      })
+    );
+    writeImageCurationMock.mockResolvedValue(undefined);
+
+    const loadPromise = useCurationStore
+      .getState()
+      .loadCuration(['C:/images/one.jpg', 'C:/images/two.jpg'], { replace: true });
+
+    await useCurationStore.getState().setRating('C:/images/one.jpg', 5);
+
+    resolveLoad({
+      'C:/images/one.jpg': {
+        path: 'C:/images/one.jpg',
+        favorite: false,
+        rating: 1,
+        updated_at: 1,
+      },
+      'C:/images/two.jpg': {
+        path: 'C:/images/two.jpg',
+        favorite: true,
+        rating: 4,
+        updated_at: 1,
+      },
+    });
+    await loadPromise;
+
+    const state = useCurationStore.getState();
+    expect(state.curationByPath['C:/images/one.jpg']).toMatchObject({
+      favorite: true,
+      rating: 5,
+    });
+    expect(state.favoritePaths.has('C:/images/one.jpg')).toBe(true);
+    expect(state.curationByPath['C:/images/two.jpg']).toMatchObject({
+      favorite: true,
+      rating: 4,
+    });
+  });
+
+  it('surfaces an earlier queued mutation failure even when a second mutation is queued behind it', async () => {
+    let rejectFirst!: (error: Error) => void;
+    writeImageCurationMock
+      .mockReturnValueOnce(
+        new Promise<void>((_resolve, reject) => {
+          rejectFirst = reject;
+        })
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const first = useCurationStore.getState().toggleFavorite('C:/images/first.jpg');
+    const second = useCurationStore.getState().toggleFavorite('C:/images/second.jpg');
+
+    rejectFirst(new Error('permission denied'));
+
+    await expect(first).rejects.toThrow('permission denied');
+    await expect(second).resolves.toBeUndefined();
+
+    expect(useCurationStore.getState()).toMatchObject({
+      mutationStatus: 'error',
+      mutationError: 'permission denied',
+      failedOperation: {
+        intent: { kind: 'toggleFavorite', filePath: 'C:/images/first.jpg' },
+      },
+    });
+    expect(useCurationStore.getState().curationByPath['C:/images/second.jpg']).toMatchObject({
+      favorite: true,
+    });
+  });
+
+  it('does not overwrite a mutation started before loadCuration that commits while loadCuration is in flight', async () => {
+    const mutationWrite = createDeferredVoid();
+    let resolveLoad!: (
+      value: Record<string, { path: string; favorite: boolean; rating: number; updated_at: number }>
+    ) => void;
+    writeImageCurationMock.mockReturnValueOnce(mutationWrite.promise);
+    readCurationMetadataForPathsMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveLoad = resolve;
+      })
+    );
+
+    // M1 starts BEFORE loadCuration
+    const mutationPromise = useCurationStore.getState().setRating('C:/images/one.jpg', 5);
+    const loadPromise = useCurationStore
+      .getState()
+      .loadCuration(['C:/images/one.jpg'], { replace: true });
+
+    // M1 commits while loadCuration is still in flight
+    mutationWrite.resolve();
+    await mutationPromise;
+
+    // Stale disk read resolves afterwards
+    resolveLoad({
+      'C:/images/one.jpg': {
+        path: 'C:/images/one.jpg',
+        favorite: false,
+        rating: 1,
+        updated_at: 1,
+      },
+    });
+    await loadPromise;
+
+    expect(useCurationStore.getState().curationByPath['C:/images/one.jpg']).toMatchObject({
+      favorite: true,
+      rating: 5,
+    });
+  });
+
+  it('preserves disk 5-star rating when a queued or failing mutation overlaps initial loadCuration', async () => {
+    const slowMutation = createDeferredVoid();
+    let resolveLoad!: (
+      value: Record<string, { path: string; favorite: boolean; rating: number; updated_at: number }>
+    ) => void;
+
+    writeImageCurationMock
+      .mockReturnValueOnce(slowMutation.promise) // M0 on unrelated image
+      .mockResolvedValueOnce(undefined) // M1 toggleFavorite on one.jpg
+      .mockRejectedValueOnce(new Error('disk error')); // M2 failing mutation on two.jpg
+
+    readCurationMetadataForPathsMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveLoad = resolve;
+      })
+    );
+
+    const loadPromise = useCurationStore
+      .getState()
+      .loadCuration(['C:/images/one.jpg', 'C:/images/two.jpg'], { replace: true });
+
+    // Enqueue M0 (blocks queue), M1 (toggleFavorite on one.jpg), and M2 (will fail on two.jpg)
+    const m0 = useCurationStore.getState().toggleFavorite('C:/images/other.jpg');
+    const m1 = useCurationStore.getState().toggleFavorite('C:/images/one.jpg');
+    const m2 = useCurationStore.getState().toggleFavorite('C:/images/two.jpg');
+
+    // Initial loadCuration resolves with 5-star ratings from disk BEFORE M1 or M2 run
+    resolveLoad({
+      'C:/images/one.jpg': {
+        path: 'C:/images/one.jpg',
+        favorite: true,
+        rating: 5,
+        updated_at: 1,
+      },
+      'C:/images/two.jpg': {
+        path: 'C:/images/two.jpg',
+        favorite: true,
+        rating: 5,
+        updated_at: 1,
+      },
+    });
+    await loadPromise;
+
+    // Neither one.jpg nor two.jpg should have been wiped to null by uncommitted mutations
+    expect(useCurationStore.getState().curationByPath['C:/images/one.jpg']).toMatchObject({
+      favorite: true,
+      rating: 5,
+    });
+    expect(useCurationStore.getState().curationByPath['C:/images/two.jpg']).toMatchObject({
+      favorite: true,
+      rating: 5,
+    });
+
+    slowMutation.resolve();
+    await m0;
+    await m1;
+    await expect(m2).rejects.toThrow('disk error');
+
+    // M1 toggled favorite to false while PRESERVING the 5-star rating from disk (not 0!)
+    expect(writeImageCurationMock).toHaveBeenNthCalledWith(2, 'C:/images/one.jpg', false, 5);
+    expect(useCurationStore.getState().curationByPath['C:/images/one.jpg']).toMatchObject({
+      favorite: false,
+      rating: 5,
+    });
+    expect(useCurationStore.getState().curationByPath['C:/images/two.jpg']).toMatchObject({
+      favorite: true,
+      rating: 5,
     });
   });
 });

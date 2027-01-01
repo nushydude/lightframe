@@ -488,4 +488,106 @@ describe('useKeyboardShortcuts', () => {
     expect(useViewerStore.getState().isCropMode).toBe(true);
     expect(useViewerStore.getState().cropRect).toEqual(customCropRect);
   });
+
+  it('suppresses viewer shortcuts when an active modal dialog is present', () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    document.body.appendChild(dialog);
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    const deleteEvent = new KeyboardEvent('keydown', {
+      key: 'Delete',
+      bubbles: true,
+      cancelable: true,
+    });
+    const favoriteEvent = new KeyboardEvent('keydown', {
+      key: 'f',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(deleteEvent);
+      window.dispatchEvent(favoriteEvent);
+    });
+
+    expect(handlers.deleteCurrentImage).not.toHaveBeenCalled();
+    expect(handlers.toggleFavoriteCurrent).not.toHaveBeenCalled();
+    expect(deleteEvent.defaultPrevented).toBe(false);
+  });
+
+  it('ignores shortcuts when typing inside a contentEditable element', () => {
+    const editable = document.createElement('div');
+    editable.setAttribute('contenteditable', 'true');
+    const nestedSpan = document.createElement('span');
+    editable.appendChild(nestedSpan);
+    document.body.appendChild(editable);
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    const directEvent = new KeyboardEvent('keydown', {
+      key: 'Delete',
+      bubbles: true,
+      cancelable: true,
+    });
+    const nestedEvent = new KeyboardEvent('keydown', {
+      key: 'f',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      editable.dispatchEvent(directEvent);
+      nestedSpan.dispatchEvent(nestedEvent);
+    });
+
+    expect(handlers.deleteCurrentImage).not.toHaveBeenCalled();
+    expect(handlers.toggleFavoriteCurrent).not.toHaveBeenCalled();
+  });
+
+  it('blocks Delete, F, and Escape for role="dialog" without aria-modal while allowing Settings Escape and Ctrl+,', async () => {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(getCurrentWindow).mockReturnValue({
+      setFullscreen: vi.fn(),
+      setTitle: vi.fn(),
+      close: closeSpy,
+    } as never);
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    document.body.appendChild(dialog);
+
+    renderHook(() => useKeyboardShortcuts(handlers));
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(handlers.deleteCurrentImage).not.toHaveBeenCalled();
+    expect(handlers.toggleFavoriteCurrent).not.toHaveBeenCalled();
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // When showSettings is true with role="dialog", Escape and Ctrl+, still close Settings.
+    act(() => {
+      useViewerStore.getState().setShowSettings(true);
+    });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(useViewerStore.getState().showSettings).toBe(false);
+
+    act(() => {
+      useViewerStore.getState().setShowSettings(true);
+    });
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true })
+      );
+    });
+    expect(useViewerStore.getState().showSettings).toBe(false);
+  });
 });
