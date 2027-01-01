@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 
 pub const FOLDER_WATCHER_EVENT: &str = "folder-watcher-changed";
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_DEBOUNCE_LATENCY: Duration = Duration::from_secs(1);
 const MAX_BURST_DRAIN_DURATION: Duration = Duration::from_secs(2);
 const RAW_EVENT_FULL_REFRESH_THRESHOLD: usize = 128;
 const CHANGE_FULL_REFRESH_THRESHOLD: usize = 64;
@@ -36,7 +37,7 @@ pub struct FolderWatcherChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageFile>,
     #[serde(skip_serializing)]
-    split_rename_side: Option<SplitRenameSide>,
+    split_rename: Option<SplitRenameMeta>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -52,6 +53,13 @@ pub enum FolderWatcherChangeKind {
 enum SplitRenameSide {
     From,
     To,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitRenameMeta {
+    side: SplitRenameSide,
+    tracker: Option<usize>,
+    sequence: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -225,18 +233,24 @@ fn create_watcher_session(
     })
 }
 
+fn mark_overflow_and_wake(sender: &SyncSender<WatcherMessage>, overflow: &AtomicBool) {
+    // Store with SeqCst before sending the wakeup token so the worker cannot
+    // observe overflow == false and then block in recv() after an empty channel.
+    overflow.store(true, Ordering::SeqCst);
+    let _ = sender.try_send(WatcherMessage::Overflow);
+}
+
 fn enqueue_event(
     sender: &SyncSender<WatcherMessage>,
     overflow: &AtomicBool,
     result: notify::Result<Event>,
 ) {
     if result.as_ref().is_ok_and(|event| event.paths.len() > RAW_EVENT_FULL_REFRESH_THRESHOLD) {
-        overflow.store(true, Ordering::Release);
-        let _ = sender.try_send(WatcherMessage::Overflow);
+        mark_overflow_and_wake(sender, overflow);
         return;
     }
     if matches!(sender.try_send(WatcherMessage::Event(result)), Err(TrySendError::Full(_))) {
-        overflow.store(true, Ordering::Release);
+        mark_overflow_and_wake(sender, overflow);
     }
 }
 
@@ -260,12 +274,32 @@ fn run_watcher_loop(
     receiver: Receiver<WatcherMessage>,
     overflow: &AtomicBool,
     shutdown: &AtomicBool,
+    publish: impl FnMut(Vec<notify::Result<Event>>, bool),
+) {
+    run_watcher_loop_with_timing(
+        receiver,
+        overflow,
+        shutdown,
+        DEBOUNCE_INTERVAL,
+        MAX_DEBOUNCE_LATENCY,
+        MAX_BURST_DRAIN_DURATION,
+        publish,
+    );
+}
+
+fn run_watcher_loop_with_timing(
+    receiver: Receiver<WatcherMessage>,
+    overflow: &AtomicBool,
+    shutdown: &AtomicBool,
+    debounce_interval: Duration,
+    max_debounce_latency: Duration,
+    max_burst_drain_duration: Duration,
     mut publish: impl FnMut(Vec<notify::Result<Event>>, bool),
 ) {
     while !shutdown.load(Ordering::Acquire) {
         let mut results = Vec::new();
         let mut disconnected = false;
-        let mut burst_overflow = overflow.load(Ordering::Acquire);
+        let mut burst_overflow = overflow.load(Ordering::SeqCst);
 
         if !burst_overflow {
             // Block without periodic wakeups while idle; shutdown drops the sole
@@ -273,7 +307,7 @@ fn run_watcher_loop(
             match receiver.recv() {
                 Ok(WatcherMessage::Event(result)) => {
                     results.push(result);
-                    if overflow.load(Ordering::Acquire) {
+                    if overflow.load(Ordering::SeqCst) {
                         burst_overflow = true;
                     }
                 }
@@ -284,14 +318,21 @@ fn run_watcher_loop(
             }
         }
 
+        let batch_deadline = Instant::now() + max_debounce_latency;
         while !burst_overflow
             && results.len() < RAW_EVENT_FULL_REFRESH_THRESHOLD
             && !shutdown.load(Ordering::Acquire)
         {
-            match receiver.recv_timeout(DEBOUNCE_INTERVAL) {
+            let Some(remaining) = batch_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(debounce_interval.min(remaining)) {
                 Ok(WatcherMessage::Event(result)) => {
                     results.push(result);
-                    if overflow.load(Ordering::Acquire) {
+                    if overflow.load(Ordering::SeqCst) {
                         burst_overflow = true;
                     }
                 }
@@ -302,7 +343,12 @@ fn run_watcher_loop(
                     disconnected = true;
                     break;
                 }
-                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if overflow.load(Ordering::SeqCst) {
+                        burst_overflow = true;
+                    }
+                    break;
+                }
             }
         }
         if !disconnected
@@ -311,7 +357,7 @@ fn run_watcher_loop(
         {
             results.clear();
             burst_overflow = true;
-            let drain_deadline = Instant::now() + MAX_BURST_DRAIN_DURATION;
+            let drain_deadline = Instant::now() + max_burst_drain_duration;
             while !shutdown.load(Ordering::Acquire) {
                 let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
                     break;
@@ -319,7 +365,7 @@ fn run_watcher_loop(
                 if remaining.is_zero() {
                     break;
                 }
-                match receiver.recv_timeout(DEBOUNCE_INTERVAL.min(remaining)) {
+                match receiver.recv_timeout(debounce_interval.min(remaining)) {
                     Ok(WatcherMessage::Event(_) | WatcherMessage::Overflow) => {}
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => {
@@ -332,7 +378,7 @@ fn run_watcher_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let force_refresh = overflow.swap(false, Ordering::AcqRel) || burst_overflow;
+        let force_refresh = overflow.swap(false, Ordering::SeqCst) || burst_overflow;
         if results.is_empty() && !force_refresh {
             if disconnected {
                 break;
@@ -381,13 +427,13 @@ fn watcher_payload(
     let mut requires_full_refresh = false;
     let mut changes = Vec::new();
 
-    for result in raw_results {
+    for (event_index, result) in raw_results.into_iter().enumerate() {
         match result {
             Ok(mut event) => {
                 let previous_count = event.paths.len();
                 event.paths.retain(|path| safe_watcher_path(folder_path, path));
                 requires_full_refresh |= previous_count != event.paths.len();
-                let classification = classify_notify_event(&event);
+                let classification = classify_notify_event_with_sequence(&event, Some(event_index));
                 changes.extend(classification.changes);
                 requires_full_refresh |= classification.requires_full_refresh;
             }
@@ -432,7 +478,15 @@ fn safe_watcher_path(root: &Path, path: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn classify_notify_event(event: &Event) -> EventClassification {
+    classify_notify_event_with_sequence(event, None)
+}
+
+fn classify_notify_event_with_sequence(
+    event: &Event,
+    sequence: Option<usize>,
+) -> EventClassification {
     match &event.kind {
         EventKind::Create(_) => classify_added_paths(&event.paths),
         EventKind::Remove(_) => classify_removed_paths(&event.paths),
@@ -440,16 +494,18 @@ fn classify_notify_event(event: &Event) -> EventClassification {
             classify_modified_paths(&event.paths)
         }
         EventKind::Modify(ModifyKind::Name(rename_mode)) => {
-            classify_rename_paths(&event.paths, *rename_mode)
+            classify_rename_paths(&event.paths, *rename_mode, event.attrs.tracker(), sequence)
         }
         EventKind::Modify(ModifyKind::Any) => {
-            let changes = event
+            let changes: Vec<_> = event
                 .paths
                 .iter()
                 .filter_map(|path| {
-                    if path.is_file() {
+                    if !is_supported_image_path(path) {
+                        None
+                    } else if path.is_file() {
                         modified_change(path)
-                    } else if is_supported_image_path(path) {
+                    } else if !path.is_dir() {
                         removed_change(path)
                     } else {
                         None
@@ -457,7 +513,8 @@ fn classify_notify_event(event: &Event) -> EventClassification {
                 })
                 .collect();
 
-            EventClassification { changes, requires_full_refresh: true }
+            let requires_full_refresh = !changes.is_empty();
+            EventClassification { changes, requires_full_refresh }
         }
         EventKind::Any => EventClassification {
             changes: Vec::new(),
@@ -490,24 +547,34 @@ fn classify_modified_paths(paths: &[PathBuf]) -> EventClassification {
     }
 }
 
-fn classify_rename_paths(paths: &[PathBuf], rename_mode: RenameMode) -> EventClassification {
+fn classify_rename_paths(
+    paths: &[PathBuf],
+    rename_mode: RenameMode,
+    tracker: Option<usize>,
+    sequence: Option<usize>,
+) -> EventClassification {
     if paths.len() >= 2 {
         return classify_rename_pair(&paths[0], &paths[1]);
     }
 
     match (rename_mode, paths.first()) {
         (RenameMode::From, Some(path)) => {
-            classify_removed_rename_from_paths(std::slice::from_ref(path))
+            classify_removed_rename_from_paths(std::slice::from_ref(path), tracker, sequence)
         }
-        (RenameMode::To, Some(path)) => classify_added_rename_to_paths(std::slice::from_ref(path)),
-        (_, Some(path)) if path.is_file() => EventClassification {
-            changes: added_change(path).into_iter().collect(),
-            requires_full_refresh: true,
-        },
-        (_, Some(path)) if is_supported_image_path(path) => EventClassification {
-            changes: removed_change(path).into_iter().collect(),
-            requires_full_refresh: true,
-        },
+        (RenameMode::To, Some(path)) => {
+            classify_added_rename_to_paths(std::slice::from_ref(path), tracker, sequence)
+        }
+        (_, Some(path)) if is_supported_image_path(path) => {
+            let changes: Vec<_> = if path.is_file() {
+                added_change(path).into_iter().collect()
+            } else if !path.is_dir() {
+                removed_change(path).into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let requires_full_refresh = !changes.is_empty();
+            EventClassification { changes, requires_full_refresh }
+        }
         _ => EventClassification::default(),
     }
 }
@@ -522,7 +589,7 @@ fn classify_rename_pair(old_path: &Path, new_path: &Path) -> EventClassification
             path: path_string(new_path),
             old_path: Some(path_string(old_path)),
             image: Some(image),
-            split_rename_side: None,
+            split_rename: None,
         }),
         (true, None) => removed_change(old_path),
         (false, Some(image)) => Some(FolderWatcherChange {
@@ -530,7 +597,7 @@ fn classify_rename_pair(old_path: &Path, new_path: &Path) -> EventClassification
             path: path_string(new_path),
             old_path: None,
             image: Some(image),
-            split_rename_side: None,
+            split_rename: None,
         }),
         (false, None) => None,
     };
@@ -539,29 +606,29 @@ fn classify_rename_pair(old_path: &Path, new_path: &Path) -> EventClassification
 }
 
 fn added_change(path: &Path) -> Option<FolderWatcherChange> {
-    added_change_with_rename_side(path, None)
+    added_change_with_rename_meta(path, None)
 }
 
-fn added_change_with_rename_side(
+fn added_change_with_rename_meta(
     path: &Path,
-    split_rename_side: Option<SplitRenameSide>,
+    split_rename: Option<SplitRenameMeta>,
 ) -> Option<FolderWatcherChange> {
     image_file_from_path(path).map(|image| FolderWatcherChange {
         kind: FolderWatcherChangeKind::Added,
         path: path_string(path),
         old_path: None,
         image: Some(image),
-        split_rename_side,
+        split_rename,
     })
 }
 
 fn removed_change(path: &Path) -> Option<FolderWatcherChange> {
-    removed_change_with_rename_side(path, None)
+    removed_change_with_rename_meta(path, None)
 }
 
-fn removed_change_with_rename_side(
+fn removed_change_with_rename_meta(
     path: &Path,
-    split_rename_side: Option<SplitRenameSide>,
+    split_rename: Option<SplitRenameMeta>,
 ) -> Option<FolderWatcherChange> {
     if !is_supported_image_path(path) {
         return None;
@@ -572,7 +639,7 @@ fn removed_change_with_rename_side(
         path: path_string(path),
         old_path: None,
         image: None,
-        split_rename_side,
+        split_rename,
     })
 }
 
@@ -582,25 +649,35 @@ fn modified_change(path: &Path) -> Option<FolderWatcherChange> {
         path: path_string(path),
         old_path: None,
         image: Some(image),
-        split_rename_side: None,
+        split_rename: None,
     })
 }
 
-fn classify_added_rename_to_paths(paths: &[PathBuf]) -> EventClassification {
+fn classify_added_rename_to_paths(
+    paths: &[PathBuf],
+    tracker: Option<usize>,
+    sequence: Option<usize>,
+) -> EventClassification {
+    let meta = Some(SplitRenameMeta { side: SplitRenameSide::To, tracker, sequence });
     EventClassification {
         changes: paths
             .iter()
-            .filter_map(|path| added_change_with_rename_side(path, Some(SplitRenameSide::To)))
+            .filter_map(|path| added_change_with_rename_meta(path, meta))
             .collect(),
         requires_full_refresh: false,
     }
 }
 
-fn classify_removed_rename_from_paths(paths: &[PathBuf]) -> EventClassification {
+fn classify_removed_rename_from_paths(
+    paths: &[PathBuf],
+    tracker: Option<usize>,
+    sequence: Option<usize>,
+) -> EventClassification {
+    let meta = Some(SplitRenameMeta { side: SplitRenameSide::From, tracker, sequence });
     EventClassification {
         changes: paths
             .iter()
-            .filter_map(|path| removed_change_with_rename_side(path, Some(SplitRenameSide::From)))
+            .filter_map(|path| removed_change_with_rename_meta(path, meta))
             .collect(),
         requires_full_refresh: false,
     }
@@ -612,50 +689,123 @@ struct SplitRenamePairing {
     requires_full_refresh: bool,
 }
 
+fn are_untracked_rename_halves_adjacent(from: SplitRenameMeta, to: SplitRenameMeta) -> bool {
+    match (from.sequence, to.sequence) {
+        (Some(from_seq), Some(to_seq)) => to_seq == from_seq.saturating_add(1),
+        _ => true,
+    }
+}
+
+fn same_parent_dir(old_path: &Path, new_path: &Path) -> bool {
+    match (old_path.parent(), new_path.parent()) {
+        (Some(old_parent), Some(new_parent)) => {
+            normalize_path_for_key(old_parent) == normalize_path_for_key(new_parent)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn pair_split_rename_changes(changes: Vec<FolderWatcherChange>) -> SplitRenamePairing {
     let mut paired = Vec::new();
-    let mut pending_from: Option<FolderWatcherChange> = None;
+    let mut pending_untracked_from: Option<(SplitRenameMeta, FolderWatcherChange)> = None;
+    let mut pending_tracked_from = HashMap::<usize, (usize, FolderWatcherChange)>::new();
     let mut requires_full_refresh = false;
 
-    for change in changes {
-        match change.split_rename_side {
-            Some(SplitRenameSide::From) => {
-                if let Some(previous_from) = pending_from.take() {
-                    paired.push(clear_split_rename_side(previous_from));
-                    paired.push(clear_split_rename_side(change));
-                    requires_full_refresh = true;
+    for (arrival_index, change) in changes.into_iter().enumerate() {
+        match change.split_rename {
+            Some(meta) if meta.side == SplitRenameSide::From => {
+                if let Some(tracker) = meta.tracker {
+                    if let Some((_, previous_from)) =
+                        pending_tracked_from.insert(tracker, (arrival_index, change))
+                    {
+                        paired.push(clear_split_rename_meta(previous_from));
+                        requires_full_refresh = true;
+                    }
+                } else if let Some((previous_meta, previous_from)) = pending_untracked_from.take() {
+                    if are_untracked_rename_halves_adjacent(previous_meta, meta) {
+                        paired.push(clear_split_rename_meta(previous_from));
+                        paired.push(clear_split_rename_meta(change));
+                        requires_full_refresh = true;
+                    } else {
+                        // Separate raw events intervened; previous From was a standalone removal.
+                        paired.push(clear_split_rename_meta(previous_from));
+                        pending_untracked_from = Some((meta, change));
+                    }
                 } else {
-                    pending_from = Some(change);
+                    pending_untracked_from = Some((meta, change));
                 }
             }
-            Some(SplitRenameSide::To) => {
-                if let Some(from_change) = pending_from.take() {
-                    paired.push(FolderWatcherChange {
-                        kind: FolderWatcherChangeKind::Renamed,
-                        path: change.path,
-                        old_path: Some(from_change.path),
-                        image: change.image,
-                        split_rename_side: None,
-                    });
+            Some(meta) if meta.side == SplitRenameSide::To => {
+                let matched_from = if let Some(tracker) = meta.tracker {
+                    pending_tracked_from.remove(&tracker).map(|(_, from)| from)
+                } else if let Some((from_meta, from_change)) = pending_untracked_from.take() {
+                    if are_untracked_rename_halves_adjacent(from_meta, meta) {
+                        Some(from_change)
+                    } else {
+                        paired.push(clear_split_rename_meta(from_change));
+                        None
+                    }
                 } else {
-                    paired.push(clear_split_rename_side(change));
+                    None
+                };
+
+                if let Some(from_change) = matched_from {
+                    let old_path = Path::new(&from_change.path);
+                    let new_path = Path::new(&change.path);
+                    if normalize_path_for_key(old_path) == normalize_path_for_key(new_path) {
+                        paired.push(FolderWatcherChange {
+                            kind: FolderWatcherChangeKind::Modified,
+                            path: change.path,
+                            old_path: None,
+                            image: change.image,
+                            split_rename: None,
+                        });
+                    } else if same_parent_dir(old_path, new_path) && !old_path.exists() {
+                        paired.push(FolderWatcherChange {
+                            kind: FolderWatcherChangeKind::Renamed,
+                            path: change.path,
+                            old_path: Some(from_change.path),
+                            image: change.image,
+                            split_rename: None,
+                        });
+                    } else {
+                        if old_path.exists() {
+                            requires_full_refresh = true;
+                        }
+                        paired.push(clear_split_rename_meta(from_change));
+                        paired.push(clear_split_rename_meta(change));
+                    }
+                } else {
+                    paired.push(clear_split_rename_meta(change));
                 }
             }
-            None => {
+            _ => {
+                if let Some((_, from_change)) = pending_untracked_from.take() {
+                    paired.push(clear_split_rename_meta(from_change));
+                }
                 paired.push(change);
             }
         }
     }
 
-    if let Some(from_change) = pending_from {
-        paired.push(clear_split_rename_side(from_change));
+    if let Some((_, from_change)) = pending_untracked_from {
+        paired.push(clear_split_rename_meta(from_change));
+    }
+
+    if !pending_tracked_from.is_empty() {
+        let mut remaining: Vec<_> = pending_tracked_from.into_values().collect();
+        remaining.sort_by_key(|(arrival_index, _)| *arrival_index);
+        for (_, from_change) in remaining {
+            paired.push(clear_split_rename_meta(from_change));
+        }
     }
 
     SplitRenamePairing { changes: paired, requires_full_refresh }
 }
 
-fn clear_split_rename_side(mut change: FolderWatcherChange) -> FolderWatcherChange {
-    change.split_rename_side = None;
+fn clear_split_rename_meta(mut change: FolderWatcherChange) -> FolderWatcherChange {
+    change.split_rename = None;
     change
 }
 
@@ -985,5 +1135,236 @@ mod tests {
 
         release_tx.send(()).unwrap();
         exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn overflow_wakeup_cannot_be_missed_when_channel_drains_between_full_and_mark() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (published_tx, published_rx) = mpsc::channel();
+        let worker_overflow = overflow.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker = thread::spawn(move || {
+            run_watcher_loop_with_timing(
+                receiver,
+                &worker_overflow,
+                &worker_shutdown,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+                Duration::from_millis(40),
+                |results, force| {
+                    published_tx.send((results.len(), force)).unwrap();
+                },
+            );
+        });
+
+        // Push one event, wait for the worker to drain and go idle in recv().
+        let dir = tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, b"img").unwrap();
+        enqueue_event(
+            &sender,
+            &overflow,
+            Ok(event(EventKind::Create(CreateKind::File), vec![photo])),
+        );
+        let (count, force) = published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(count, 1);
+        assert!(!force);
+
+        // Give the worker a brief moment to settle in blocking receiver.recv().
+        thread::sleep(Duration::from_millis(30));
+
+        // Simulate the producer's Full-branch recovery executing after the channel
+        // already drained: mark_overflow_and_wake must wake recv() immediately.
+        mark_overflow_and_wake(&sender, &overflow);
+        let (_, force) = published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(force);
+
+        shutdown.store(true, Ordering::Release);
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn continuous_writes_hit_max_debounce_ceiling_instead_of_starving_refresh() {
+        let (sender, receiver) = mpsc::sync_channel(RAW_EVENT_FULL_REFRESH_THRESHOLD);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (published_tx, published_rx) = mpsc::channel();
+        let worker_overflow = overflow.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker = thread::spawn(move || {
+            run_watcher_loop_with_timing(
+                receiver,
+                &worker_overflow,
+                &worker_shutdown,
+                Duration::from_millis(120),
+                Duration::from_millis(220),
+                Duration::from_millis(100),
+                |results, force| {
+                    published_tx.send((results.len(), force, Instant::now())).unwrap();
+                },
+            );
+        });
+
+        let dir = tempdir().unwrap();
+        let photo = dir.path().join("stream.jpg");
+        std::fs::write(&photo, b"img").unwrap();
+        let started = Instant::now();
+        // Send events every 40ms (faster than the 120ms debounce interval) for 480ms.
+        // Without a max-debounce ceiling, no batch would publish until all sends stop.
+        for _ in 0..12 {
+            enqueue_event(
+                &sender,
+                &overflow,
+                Ok(event(
+                    EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                    vec![photo.clone()],
+                )),
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        let (count, force, first_published_at) =
+            published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(count > 0 && count < 12, "expected mid-stream flush, got {count} events");
+        assert!(!force);
+        assert!(
+            first_published_at.saturating_duration_since(started) < Duration::from_millis(450),
+            "batch starved past max debounce ceiling"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn ignores_non_image_modify_any_and_atomic_sidecar_renames_without_full_refresh() {
+        let dir = tempdir().unwrap();
+        let xmp = dir.path().join("photo.xmp");
+        let caption = dir.path().join("photo.caption");
+        let txt = dir.path().join("notes.txt");
+        let tmp = dir.path().join("photo.xmp.lightframe-tmp-123");
+        std::fs::write(&xmp, b"<x:xmpmeta/>").unwrap();
+        std::fs::write(&caption, b"sunset").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+        std::fs::write(&tmp, b"tmp").unwrap();
+
+        let raw = vec![
+            Ok(event(EventKind::Modify(ModifyKind::Any), vec![xmp.clone()])),
+            Ok(event(EventKind::Modify(ModifyKind::Any), vec![caption])),
+            Ok(event(EventKind::Modify(ModifyKind::Any), vec![txt])),
+            Ok(event(EventKind::Modify(ModifyKind::Any), vec![tmp])),
+            Ok(event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), vec![xmp])),
+        ];
+
+        assert!(watcher_payload(dir.path(), raw, false).is_none());
+
+        // A supported image Modify(Any) still produces a refreshable payload.
+        let jpg = dir.path().join("photo.jpg");
+        std::fs::write(&jpg, b"jpeg").unwrap();
+        let image_payload = watcher_payload(
+            dir.path(),
+            vec![Ok(event(EventKind::Modify(ModifyKind::Any), vec![jpg]))],
+            false,
+        )
+        .unwrap();
+        assert!(image_payload.requires_full_refresh);
+        assert_eq!(image_payload.changes.len(), 1);
+        assert_eq!(image_payload.changes[0].kind, FolderWatcherChangeKind::Modified);
+    }
+
+    #[test]
+    fn does_not_falsely_pair_unrelated_split_rename_events() {
+        let dir = tempdir().unwrap();
+        let moved_out = dir.path().join("moved-out.jpg");
+        let bak_target = dir.path().join("moved-out.jpg.bak");
+        let tmp_source = dir.path().join("download.tmp");
+        let new_file = dir.path().join("unrelated-new.jpg");
+        let other = dir.path().join("other.jpg");
+        std::fs::write(&new_file, b"new-image").unwrap();
+        std::fs::write(&other, b"other-image").unwrap();
+
+        // Case 1: Intervening non-image rename events separate From(moved-out.jpg)
+        // from To(unrelated-new.jpg) in the raw event stream.
+        let raw_with_non_image_gap = vec![
+            Ok(event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                vec![moved_out.clone()],
+            )),
+            Ok(event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), vec![bak_target])),
+            Ok(event(EventKind::Modify(ModifyKind::Name(RenameMode::From)), vec![tmp_source])),
+            Ok(event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), vec![new_file.clone()])),
+        ];
+        let payload = watcher_payload(dir.path(), raw_with_non_image_gap, false).unwrap();
+        assert!(!payload.requires_full_refresh);
+        assert_eq!(payload.changes.len(), 2);
+        assert!(payload.changes.iter().any(|c| {
+            c.kind == FolderWatcherChangeKind::Removed && c.path == path_string(&moved_out)
+        }));
+        assert!(payload.changes.iter().any(|c| {
+            c.kind == FolderWatcherChangeKind::Added && c.path == path_string(&new_file)
+        }));
+
+        // Case 2: Intervening non-rename image event breaks untrackered pairing.
+        let raw_with_intervening_modify = vec![
+            Ok(event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                vec![moved_out.clone()],
+            )),
+            Ok(event(
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                vec![other.clone()],
+            )),
+            Ok(event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), vec![new_file.clone()])),
+        ];
+        let payload = watcher_payload(dir.path(), raw_with_intervening_modify, false).unwrap();
+        assert!(!payload.requires_full_refresh);
+        assert!(payload.changes.iter().all(|c| c.kind != FolderWatcherChangeKind::Renamed));
+
+        // Case 3: Mismatched OS rename trackers never pair even when adjacent.
+        let mut from_tracked =
+            event(EventKind::Modify(ModifyKind::Name(RenameMode::From)), vec![moved_out.clone()]);
+        from_tracked.attrs.set_tracker(101);
+        let mut to_other_tracker =
+            event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), vec![new_file.clone()]);
+        to_other_tracker.attrs.set_tracker(202);
+        let payload =
+            watcher_payload(dir.path(), vec![Ok(from_tracked), Ok(to_other_tracker)], false)
+                .unwrap();
+        assert!(!payload.requires_full_refresh);
+        assert_eq!(payload.changes.len(), 2);
+        assert!(payload.changes.iter().any(|c| {
+            c.kind == FolderWatcherChangeKind::Removed && c.path == path_string(&moved_out)
+        }));
+        assert!(payload.changes.iter().any(|c| {
+            c.kind == FolderWatcherChangeKind::Added && c.path == path_string(&new_file)
+        }));
+
+        // Case 4: Matching OS rename trackers pair cleanly even across intervening events.
+        let mut from_match =
+            event(EventKind::Modify(ModifyKind::Name(RenameMode::From)), vec![moved_out.clone()]);
+        from_match.attrs.set_tracker(303);
+        let mut to_match =
+            event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), vec![new_file.clone()]);
+        to_match.attrs.set_tracker(303);
+        let payload = watcher_payload(
+            dir.path(),
+            vec![
+                Ok(from_match),
+                Ok(event(EventKind::Modify(ModifyKind::Data(DataChange::Content)), vec![other])),
+                Ok(to_match),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(!payload.requires_full_refresh);
+        assert!(payload.changes.iter().any(|c| {
+            c.kind == FolderWatcherChangeKind::Renamed
+                && c.old_path.as_deref() == Some(path_string(&moved_out).as_str())
+                && c.path == path_string(&new_file)
+        }));
     }
 }

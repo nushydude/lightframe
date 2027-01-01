@@ -234,17 +234,38 @@ pub struct NativeImageRegion {
 }
 
 fn region_buffer_layout(region: NativeImageRegion) -> Result<(u32, usize), NativeError> {
+    region_buffer_layout_with_bpp(region, 4)
+}
+
+#[cfg(windows)]
+fn region_rgb_buffer_layout(region: NativeImageRegion) -> Result<(u32, usize), NativeError> {
+    region_buffer_layout_with_bpp(region, 3)
+}
+
+fn region_buffer_layout_with_bpp(
+    region: NativeImageRegion,
+    bytes_per_pixel: u32,
+) -> Result<(u32, usize), NativeError> {
     let operation = OperationClass::Tile;
     let checked = || -> Result<(u32, usize), image_resource_policy::ResourcePolicyError> {
         use image_resource_policy::ResourcePolicyError;
         region.x.checked_add(region.width).ok_or(ResourcePolicyError::AllocationOverflow)?;
         region.y.checked_add(region.height).ok_or(ResourcePolicyError::AllocationOverflow)?;
-        let stride = region.width.checked_mul(4).ok_or(ResourcePolicyError::AllocationOverflow)?;
+        let stride = region
+            .width
+            .checked_mul(bytes_per_pixel)
+            .ok_or(ResourcePolicyError::AllocationOverflow)?;
         let bytes =
             stride.checked_mul(region.height).ok_or(ResourcePolicyError::AllocationOverflow)?;
-        let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+        let limits = image_resource_policy::PolicyLimits::for_active_operation(operation);
         image_resource_policy::validate_output_dimensions(region.width, region.height, &limits)?;
-        image_resource_policy::validate_working_memory(region.width, region.height, 4, 3, &limits)?;
+        image_resource_policy::validate_working_memory(
+            region.width,
+            region.height,
+            u64::from(bytes_per_pixel),
+            3,
+            &limits,
+        )?;
         Ok((
             stride,
             usize::try_from(bytes)
@@ -344,10 +365,9 @@ pub fn metadata_from_path(path: &Path) -> Result<NativeImageMetadata, NativeErro
     reject_raf_container(path)?;
     let _source = image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
         .map_err(|error| policy_error(OperationClass::MetadataOnly, error))?;
-    image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
-        .map_err(|error| policy_error(OperationClass::MetadataOnly, error))?;
     let metadata = platform::metadata_from_path(path)?;
-    let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::MetadataOnly);
+    let limits =
+        image_resource_policy::PolicyLimits::for_active_operation(OperationClass::MetadataOnly);
     image_resource_policy::validate_dimensions(metadata.width, metadata.height, &limits)
         .map_err(|error| policy_error(OperationClass::MetadataOnly, error))?;
     Ok(metadata)
@@ -355,17 +375,19 @@ pub fn metadata_from_path(path: &Path) -> Result<NativeImageMetadata, NativeErro
 
 pub fn generate_thumbnail_jpeg(path: &Path, max_dimension: u32) -> Result<Vec<u8>, NativeError> {
     reject_raf_container(path)?;
+    image_resource_policy::validate_requested_dimension(max_dimension, OperationClass::Thumbnail)
+        .map_err(|error| policy_error(OperationClass::Thumbnail, error))?;
     let _source = image_resource_policy::ImageSource::open(path, OperationClass::Thumbnail)
         .map_err(|error| policy_error(OperationClass::Thumbnail, error))?;
-    validate_native_scaled_request(path, max_dimension, OperationClass::Thumbnail)?;
     platform::generate_thumbnail_jpeg(path, max_dimension)
 }
 
 pub fn generate_preview_jpeg(path: &Path, max_dimension: u32) -> Result<Vec<u8>, NativeError> {
     reject_raf_container(path)?;
+    image_resource_policy::validate_requested_dimension(max_dimension, OperationClass::Preview)
+        .map_err(|error| policy_error(OperationClass::Preview, error))?;
     let _source = image_resource_policy::ImageSource::open(path, OperationClass::Preview)
         .map_err(|error| policy_error(OperationClass::Preview, error))?;
-    validate_native_scaled_request(path, max_dimension, OperationClass::Preview)?;
     platform::generate_preview_jpeg(path, max_dimension)
 }
 
@@ -377,9 +399,7 @@ pub fn generate_region_jpeg(
     region_buffer_layout(region)?;
     let _source = image_resource_policy::ImageSource::open(path, OperationClass::Tile)
         .map_err(|error| policy_error(OperationClass::Tile, error))?;
-    image_resource_policy::validate_file_size(path, OperationClass::Tile)
-        .map_err(|error| policy_error(OperationClass::Tile, error))?;
-    let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile);
+    let limits = image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile);
     image_resource_policy::validate_output_dimensions(region.width, region.height, &limits)
         .map_err(|error| policy_error(OperationClass::Tile, error))?;
     image_resource_policy::validate_working_memory(region.width, region.height, 4, 2, &limits)
@@ -403,18 +423,6 @@ fn policy_error(
 ) -> NativeError {
     image_resource_policy::record_rejection(operation);
     NativeError::Policy(error)
-}
-
-fn validate_native_scaled_request(
-    path: &Path,
-    max_dimension: u32,
-    operation: OperationClass,
-) -> Result<(), NativeError> {
-    image_resource_policy::validate_requested_dimension(max_dimension, operation)
-        .map_err(|error| policy_error(operation, error))?;
-    image_resource_policy::validate_file_size(path, operation)
-        .map_err(|error| policy_error(operation, error))?;
-    Ok(())
 }
 
 pub fn native_decoder_health_for_extensions(extensions: &[&str]) -> NativeDecoderHealth {
@@ -468,20 +476,20 @@ mod platform {
     use image::metadata::Orientation;
     use image::{DynamicImage, RgbImage};
     use std::io::Cursor;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
         GUID_ContainerFormatHeif, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-        GUID_ContainerFormatTiff, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
-        IWICBitmapDecoder, IWICBitmapDecoderInfo, IWICBitmapFrameDecode, IWICBitmapSource,
-        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-        WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal,
-        WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
-        WICBitmapTransformRotate180, WICBitmapTransformRotate270, WICBitmapTransformRotate90,
-        WICDecodeMetadataCacheOnDemand, WICDecoder, WICRect,
+        GUID_ContainerFormatTiff, GUID_ContainerFormatWebp, GUID_WICPixelFormat24bppRGB,
+        GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapDecoderInfo,
+        IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
+        WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate180,
+        WICBitmapTransformRotate270, WICBitmapTransformRotate90, WICDecodeMetadataCacheOnDemand,
+        WICDecoder, WICRect,
     };
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
     use windows::Win32::System::Variant::{
@@ -613,22 +621,29 @@ mod platform {
         COINIT_MULTITHREADED,
     };
 
-    struct ComApartment {
-        should_uninitialize: bool,
-    }
+    struct ThreadComApartment;
 
-    impl Drop for ComApartment {
+    impl Drop for ThreadComApartment {
         fn drop(&mut self) {
-            if self.should_uninitialize {
-                unsafe {
-                    CoUninitialize();
-                }
+            unsafe {
+                CoUninitialize();
             }
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static THREAD_COM_INIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static WIC_SCALER_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        static THREAD_COM_APARTMENT: std::cell::RefCell<Option<ThreadComApartment>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     pub fn metadata_from_path(path: &Path) -> Result<NativeImageMetadata, NativeError> {
-        let _com = initialize_com()?;
+        ensure_com_initialized()?;
         let factory = create_factory()?;
         let decoder = create_decoder(&factory, path)?;
         let frame = unsafe { decoder.GetFrame(0) }.map_err(windows_error)?;
@@ -717,7 +732,7 @@ mod platform {
             return Err("max_dimension must be greater than zero".to_string().into());
         }
 
-        let _com = initialize_com()?;
+        ensure_com_initialized()?;
         let factory = create_factory()?;
         let decoder = create_decoder(&factory, path)?;
         let operation = match source_kind {
@@ -773,7 +788,7 @@ mod platform {
                 }
                 let orientation = frame_orientation(frame);
                 let (source_width, source_height) = bitmap_source_size(frame)?;
-                let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+                let limits = image_resource_policy::PolicyLimits::for_active_operation(operation);
                 image_resource_policy::validate_dimensions(source_width, source_height, &limits)
                     .map_err(|error| policy_error(operation, error))?;
                 image_resource_policy::validate_working_memory(
@@ -793,11 +808,12 @@ mod platform {
         path: &Path,
         region: NativeImageRegion,
     ) -> Result<Vec<u8>, NativeError> {
-        let _com = initialize_com()?;
+        ensure_com_initialized()?;
         let factory = create_factory()?;
         let decoder = create_decoder(&factory, path)?;
         let frame = unsafe { decoder.GetFrame(0) }.map_err(windows_error)?;
-        let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile);
+        let limits =
+            image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile);
         let (raw_width, raw_height) = bitmap_source_size(&frame)?;
         image_resource_policy::validate_dimensions(raw_width, raw_height, &limits)
             .map_err(|error| policy_error(OperationClass::Tile, error))?;
@@ -807,15 +823,15 @@ mod platform {
         let display_region = clipped_region_for_size(display_width, display_height, region)?;
         let raw_region =
             super::raw_region_for_orientation(display_region, raw_width, raw_height, orientation)?;
-        let bgra = if orientation == Orientation::NoTransforms {
-            source_region_to_bgra(&factory, &frame, raw_region)?
+        let rgb = if orientation == Orientation::NoTransforms {
+            source_region_to_rgb(&factory, &frame, raw_region)?
         } else {
             let clipper = unsafe { factory.CreateBitmapClipper() }.map_err(windows_error)?;
             let rect = wic_rect_for_region(raw_region)?;
             unsafe { clipper.Initialize(&frame, &rect) }.map_err(windows_error)?;
             let clipped_source = clipper.cast::<IWICBitmapSource>().map_err(windows_error)?;
             let oriented_source = orient_bitmap_source(&factory, &clipped_source, orientation)?;
-            source_region_to_bgra(
+            source_region_to_rgb(
                 &factory,
                 &oriented_source,
                 NativeImageRegion {
@@ -826,7 +842,7 @@ mod platform {
                 },
             )?
         };
-        encode_bgra_as_jpeg(bgra)
+        encode_rgb_as_jpeg(rgb)
     }
 
     pub fn native_decoder_health_for_extensions(extensions: &[&str]) -> NativeDecoderHealth {
@@ -845,17 +861,27 @@ mod platform {
         }
     }
 
-    fn initialize_com() -> Result<ComApartment, NativeError> {
-        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if result == S_OK || result == S_FALSE {
-            return Ok(ComApartment { should_uninitialize: true });
-        }
-
-        if result == RPC_E_CHANGED_MODE {
-            return Ok(ComApartment { should_uninitialize: false });
-        }
-
-        Err(windows_hresult_error(result))
+    fn ensure_com_initialized() -> Result<(), NativeError> {
+        THREAD_COM_APARTMENT.with(|slot| {
+            if slot.borrow().is_some() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            THREAD_COM_INIT_COUNT.with(|count| count.set(count.get() + 1));
+            let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if result == S_OK || result == S_FALSE {
+                *slot.borrow_mut() = Some(ThreadComApartment);
+                Ok(())
+            } else if result == RPC_E_CHANGED_MODE {
+                // Thread is already initialized as STA (e.g., UI/WebView2 thread). WIC works in
+                // STA, so return Ok without caching an apartment in TLS: if STA is later torn
+                // down on this thread, a subsequent call will cleanly initialize MTA instead of
+                // failing with CO_E_NOTINITIALIZED.
+                Ok(())
+            } else {
+                Err(windows_hresult_error(result))
+            }
+        })
     }
 
     fn create_factory() -> Result<IWICImagingFactory, NativeError> {
@@ -867,7 +893,8 @@ mod platform {
         factory: &IWICImagingFactory,
         path: &Path,
     ) -> Result<windows::Win32::Graphics::Imaging::IWICBitmapDecoder, NativeError> {
-        let path_wide = path_to_wide(path);
+        let path_wide =
+            crate::atomic_file::encode_windows_api_path(path).map_err(NativeError::Codec)?;
         unsafe {
             factory.CreateDecoderFromFilename(
                 PCWSTR::from_raw(path_wide.as_ptr()),
@@ -883,7 +910,7 @@ mod platform {
         let normalized_extensions: Vec<String> =
             extensions.iter().map(|extension| normalize_extension_label(extension)).collect();
 
-        let _com = initialize_com()?;
+        ensure_com_initialized()?;
         let factory = create_factory()?;
         let enumerator = unsafe { factory.CreateComponentEnumerator(WICDecoder.0 as u32, 0) }
             .map_err(windows_error)?;
@@ -986,10 +1013,6 @@ mod platform {
         Some(String::from_utf16_lossy(&buffer[..length]))
     }
 
-    fn path_to_wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-    }
-
     fn bitmap_source_size(source: &IWICBitmapSource) -> Result<(u32, u32), NativeError> {
         let mut width = 0;
         let mut height = 0;
@@ -1010,7 +1033,7 @@ mod platform {
         max_dimension: u32,
         operation: OperationClass,
     ) -> Result<(u32, u32), NativeError> {
-        let limits = image_resource_policy::PolicyLimits::for_operation(operation);
+        let limits = image_resource_policy::PolicyLimits::for_active_operation(operation);
         image_resource_policy::validate_dimensions(width, height, &limits)
             .map_err(|error| policy_error(operation, error))?;
         image_resource_policy::validate_working_memory(width, height, 4, 3, &limits)
@@ -1026,9 +1049,16 @@ mod platform {
     fn scaled_source(
         factory: &IWICImagingFactory,
         source: &IWICBitmapSource,
+        source_width: u32,
+        source_height: u32,
         target_width: u32,
         target_height: u32,
     ) -> Result<IWICBitmapSource, NativeError> {
+        if source_width == target_width && source_height == target_height {
+            return Ok(source.clone());
+        }
+        #[cfg(test)]
+        WIC_SCALER_INVOCATIONS.with(|count| count.set(count.get() + 1));
         let scaler = unsafe { factory.CreateBitmapScaler() }.map_err(windows_error)?;
         unsafe {
             scaler.Initialize(source, target_width, target_height, WICBitmapInterpolationModeFant)
@@ -1169,25 +1199,43 @@ mod platform {
         let (width, height) = bitmap_source_size(source)?;
         let (target_width, target_height) =
             validate_scaled_source_policy(width, height, max_dimension, operation)?;
-        let scaled = scaled_source(factory, source, target_width, target_height)?;
+        let scaled = scaled_source(factory, source, width, height, target_width, target_height)?;
         let oriented = orient_bitmap_source(factory, &scaled, orientation)?;
-        let bgra = source_to_bgra(factory, &oriented)?;
-        encode_bgra_as_jpeg(bgra)
+        let rgb = source_to_rgb(factory, &oriented, operation)?;
+        encode_rgb_as_jpeg(rgb)
     }
 
-    struct BgraPixels {
+    struct RgbPixels {
         width: u32,
         height: u32,
         pixels: Vec<u8>,
     }
 
-    fn source_to_bgra(
+    fn create_rgb_or_bgra_converter(
         factory: &IWICImagingFactory,
         source: &IWICBitmapSource,
-    ) -> Result<BgraPixels, NativeError> {
-        let converter = unsafe { factory.CreateFormatConverter() }.map_err(windows_error)?;
+    ) -> Result<(windows::Win32::Graphics::Imaging::IWICFormatConverter, bool), NativeError> {
+        let rgb_converter = unsafe { factory.CreateFormatConverter() }.map_err(windows_error)?;
+        if unsafe {
+            rgb_converter.Initialize(
+                source,
+                &GUID_WICPixelFormat24bppRGB,
+                WICBitmapDitherTypeNone,
+                None::<&windows::Win32::Graphics::Imaging::IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .is_ok()
+        {
+            return Ok((rgb_converter, true));
+        }
+
+        // Instantiate a fresh IWICFormatConverter for the 32bppBGRA fallback rather than
+        // calling Initialize twice on a converter instance whose first Initialize failed.
+        let bgra_converter = unsafe { factory.CreateFormatConverter() }.map_err(windows_error)?;
         unsafe {
-            converter.Initialize(
+            bgra_converter.Initialize(
                 source,
                 &GUID_WICPixelFormat32bppBGRA,
                 WICBitmapDitherTypeNone,
@@ -1197,10 +1245,19 @@ mod platform {
             )
         }
         .map_err(windows_error)?;
+        Ok((bgra_converter, false))
+    }
 
+    fn source_to_rgb(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        operation: OperationClass,
+    ) -> Result<RgbPixels, NativeError> {
+        let (converter, direct_rgb) = create_rgb_or_bgra_converter(factory, source)?;
+        let bpp: u32 = if direct_rgb { 3 } else { 4 };
         let (width, height) = bitmap_source_size(&converter)?;
         let stride = width
-            .checked_mul(4)
+            .checked_mul(bpp)
             .ok_or_else(|| "Windows native image stride overflowed".to_string())?;
         let buffer_size = stride
             .checked_mul(height)
@@ -1208,11 +1265,11 @@ mod platform {
         let allocation = image_resource_policy::validate_allocation_for_operation(
             width,
             height,
-            4,
+            u64::from(bpp),
             2,
-            OperationClass::Preview,
+            operation,
         )
-        .map_err(|error| policy_error(OperationClass::Preview, error))?;
+        .map_err(|error| policy_error(operation, error))?;
         let buffer_size = usize::try_from(buffer_size).map_err(|_| {
             "Windows native image buffer is too large for this platform".to_string()
         })?;
@@ -1226,7 +1283,11 @@ mod platform {
         unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels) }
             .map_err(windows_error)?;
 
-        Ok(BgraPixels { width, height, pixels })
+        if !direct_rgb {
+            bgra_to_rgb_in_place(&mut pixels);
+        }
+
+        Ok(RgbPixels { width, height, pixels })
     }
 
     fn wic_rect_for_region(region: NativeImageRegion) -> Result<WICRect, NativeError> {
@@ -1242,31 +1303,27 @@ mod platform {
         })
     }
 
-    fn source_region_to_bgra(
+    fn source_region_to_rgb(
         factory: &IWICImagingFactory,
         source: &IWICBitmapSource,
         region: NativeImageRegion,
-    ) -> Result<BgraPixels, NativeError> {
-        let converter = unsafe { factory.CreateFormatConverter() }.map_err(windows_error)?;
-        unsafe {
-            converter.Initialize(
-                source,
-                &GUID_WICPixelFormat32bppBGRA,
-                WICBitmapDitherTypeNone,
-                None::<&windows::Win32::Graphics::Imaging::IWICPalette>,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-        }
-        .map_err(windows_error)?;
-
+    ) -> Result<RgbPixels, NativeError> {
+        let (converter, direct_rgb) = create_rgb_or_bgra_converter(factory, source)?;
         let rect = wic_rect_for_region(region)?;
-        let (stride, buffer_size) = super::region_buffer_layout(region)?;
+        let (stride, buffer_size) = if direct_rgb {
+            super::region_rgb_buffer_layout(region)?
+        } else {
+            super::region_buffer_layout(region)?
+        };
         let mut pixels = vec![0_u8; buffer_size];
 
         unsafe { converter.CopyPixels(&rect, stride, &mut pixels) }.map_err(windows_error)?;
 
-        Ok(BgraPixels { width: region.width, height: region.height, pixels })
+        if !direct_rgb {
+            bgra_to_rgb_in_place(&mut pixels);
+        }
+
+        Ok(RgbPixels { width: region.width, height: region.height, pixels })
     }
 
     fn clipped_region_for_size(
@@ -1292,9 +1349,8 @@ mod platform {
         })
     }
 
-    fn encode_bgra_as_jpeg(bgra: BgraPixels) -> Result<Vec<u8>, NativeError> {
-        let rgb = bgra_to_rgb(&bgra.pixels)?;
-        let image = RgbImage::from_raw(bgra.width, bgra.height, rgb)
+    fn encode_rgb_as_jpeg(rgb: RgbPixels) -> Result<Vec<u8>, NativeError> {
+        let image = RgbImage::from_raw(rgb.width, rgb.height, rgb.pixels)
             .ok_or_else(|| "Windows native image buffer had invalid dimensions".to_string())?;
 
         let mut buffer = Cursor::new(Vec::new());
@@ -1304,19 +1360,20 @@ mod platform {
         Ok(buffer.into_inner())
     }
 
-    fn bgra_to_rgb(bgra: &[u8]) -> Result<Vec<u8>, NativeError> {
-        let capacity = bgra
-            .len()
-            .checked_div(4)
-            .and_then(|pixels| pixels.checked_mul(3))
-            .ok_or_else(|| "Windows native RGB buffer size overflowed".to_string())?;
-        let mut rgb = Vec::with_capacity(capacity);
-        for pixel in bgra.as_chunks::<4>().0 {
-            rgb.push(pixel[2]);
-            rgb.push(pixel[1]);
-            rgb.push(pixel[0]);
+    /// Compact 32bpp BGRA pixels into 24bpp RGB in-place without allocating a second buffer.
+    fn bgra_to_rgb_in_place(buffer: &mut Vec<u8>) {
+        let pixel_count = buffer.len() / 4;
+        for index in 0..pixel_count {
+            let src = index * 4;
+            let dst = index * 3;
+            let b = buffer[src];
+            let g = buffer[src + 1];
+            let r = buffer[src + 2];
+            buffer[dst] = r;
+            buffer[dst + 1] = g;
+            buffer[dst + 2] = b;
         }
-        Ok(rgb)
+        buffer.truncate(pixel_count * 3);
     }
 
     fn container_format_label(format: windows::core::GUID) -> Option<&'static str> {
@@ -1350,13 +1407,14 @@ mod platform {
     #[cfg(test)]
     mod embedded_tests {
         use super::*;
+        use image::GenericImageView;
 
         #[test]
         fn embedded_wic_source_succeeds_without_full_frame_admission() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("embedded.png");
             image::RgbImage::new(32, 24).save(&path).unwrap();
-            let _com = initialize_com().unwrap();
+            ensure_com_initialized().unwrap();
             let factory = create_factory().unwrap();
             let decoder = create_decoder(&factory, &path).unwrap();
             let bounded = unsafe { decoder.GetFrame(0) }.unwrap();
@@ -1423,17 +1481,109 @@ mod platform {
         }
 
         #[test]
-        fn bgra_to_rgb_converts_complete_pixels_and_ignores_trailing_bytes() {
-            assert!(bgra_to_rgb(&[]).unwrap().is_empty());
-            assert!(bgra_to_rgb(&[1, 2, 3]).unwrap().is_empty());
-            assert_eq!(
-                bgra_to_rgb(&[10, 20, 30, 255, 40, 50, 60, 128]).unwrap(),
-                vec![30, 20, 10, 60, 50, 40]
-            );
-            assert_eq!(
-                bgra_to_rgb(&[10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90]).unwrap(),
-                vec![30, 20, 10, 60, 50, 40]
-            );
+        fn bgra_to_rgb_in_place_converts_complete_pixels_and_ignores_trailing_bytes() {
+            let mut empty = Vec::new();
+            bgra_to_rgb_in_place(&mut empty);
+            assert!(empty.is_empty());
+
+            let mut partial = vec![1, 2, 3];
+            bgra_to_rgb_in_place(&mut partial);
+            assert!(partial.is_empty());
+
+            let mut exact = vec![10, 20, 30, 255, 40, 50, 60, 128];
+            bgra_to_rgb_in_place(&mut exact);
+            assert_eq!(exact, vec![30, 20, 10, 60, 50, 40]);
+
+            let mut trailing = vec![10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90];
+            bgra_to_rgb_in_place(&mut trailing);
+            assert_eq!(trailing, vec![30, 20, 10, 60, 50, 40]);
+        }
+
+        #[test]
+        fn thread_local_com_guard_initializes_once_per_thread() {
+            let init_count = std::thread::spawn(|| {
+                ensure_com_initialized().unwrap();
+                ensure_com_initialized().unwrap();
+                ensure_com_initialized().unwrap();
+                THREAD_COM_INIT_COUNT.with(|count| count.get())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(init_count, 1);
+        }
+
+        #[test]
+        fn sta_teardown_recovers_to_mta_on_subsequent_call() {
+            use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+            let init_count = std::thread::spawn(|| {
+                let sta = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                assert!(sta == S_OK || sta == S_FALSE, "unexpected STA init result: {sta:?}");
+
+                // While STA is active, ensure_com_initialized() observes RPC_E_CHANGED_MODE,
+                // returns Ok, and intentionally does not cache an apartment in TLS.
+                ensure_com_initialized().unwrap();
+                let _factory_in_sta = create_factory().unwrap();
+
+                // Tear down the temporary STA apartment.
+                unsafe {
+                    CoUninitialize();
+                }
+
+                // Subsequent call must initialize MTA cleanly instead of hitting
+                // CO_E_NOTINITIALIZED.
+                ensure_com_initialized().unwrap();
+                let _factory_in_mta = create_factory().unwrap();
+                // And a further call reuses the cached MTA apartment.
+                ensure_com_initialized().unwrap();
+                THREAD_COM_INIT_COUNT.with(|count| count.get())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(init_count, 2);
+        }
+
+        #[test]
+        fn wic_scaler_is_skipped_when_dimensions_already_match() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("no-scale.png");
+            image::RgbImage::from_pixel(64, 48, image::Rgb([100, 150, 200])).save(&path).unwrap();
+
+            let before = WIC_SCALER_INVOCATIONS.with(|count| count.get());
+            let same_size = generate_preview_jpeg(&path, 128).unwrap();
+            assert_eq!(WIC_SCALER_INVOCATIONS.with(|count| count.get()), before);
+            assert_eq!(image::load_from_memory(&same_size).unwrap().dimensions(), (64, 48));
+
+            let downscaled = generate_thumbnail_jpeg(&path, 32).unwrap();
+            assert_eq!(WIC_SCALER_INVOCATIONS.with(|count| count.get()), before + 1);
+            assert_eq!(image::load_from_memory(&downscaled).unwrap().dimensions(), (32, 24));
+        }
+
+        #[test]
+        fn windows_native_codecs_open_extended_length_paths() {
+            use std::os::windows::ffi::OsStrExt;
+            let dir = tempfile::tempdir().unwrap();
+            let mut nested = dir.path().to_path_buf();
+            for index in 0..6 {
+                nested.push(format!("segment-{index}-abcdefghijklmnopqrstuvwxyz0123456789"));
+            }
+            std::fs::create_dir_all(&nested).unwrap();
+            let path = nested.join("extended-length-native.png");
+            assert!(path.as_os_str().encode_wide().count() > 260);
+            image::RgbImage::from_pixel(80, 60, image::Rgb([40, 120, 200])).save(&path).unwrap();
+
+            let meta = super::metadata_from_path(&path).unwrap();
+            assert_eq!((meta.width, meta.height), (80, 60));
+
+            let thumb = super::generate_thumbnail_jpeg(&path, 40).unwrap();
+            assert_eq!(image::load_from_memory(&thumb).unwrap().dimensions(), (40, 30));
+
+            let tile = super::generate_region_jpeg(
+                &path,
+                NativeImageRegion { x: 10, y: 10, width: 35, height: 24 },
+            )
+            .unwrap();
+            assert_eq!(image::load_from_memory(&tile).unwrap().dimensions(), (35, 24));
         }
     }
 }

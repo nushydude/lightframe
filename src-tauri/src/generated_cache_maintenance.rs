@@ -9,17 +9,51 @@ type Cleanup = fn(&Path) -> Option<RetainedCache>;
 
 pub(crate) const MAX_CACHE_ENTRIES: usize = 2_000;
 pub(crate) const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const RESCHEDULE_COOLDOWN: Duration = Duration::from_secs(1);
 
 static CACHE_MAINTENANCE: OnceLock<Mutex<CacheMaintenanceRegistry>> = OnceLock::new();
 static SWEEP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct CacheMaintenanceRegistry {
-    scheduled: HashSet<PathBuf>,
+    scheduled: HashMap<PathBuf, u64>,
     reconciled: HashSet<PathBuf>,
     estimated: HashMap<PathBuf, (usize, u64)>,
     write_revisions: HashMap<PathBuf, u64>,
     retry_after: HashMap<PathBuf, Instant>,
+}
+
+struct ScheduledSweepGuard {
+    root: PathBuf,
+    sweep: u64,
+    armed: bool,
+}
+
+impl ScheduledSweepGuard {
+    fn new(root: PathBuf, sweep: u64) -> Self {
+        Self { root, sweep, armed: true }
+    }
+
+    fn finish(mut self, registry: &mut CacheMaintenanceRegistry) {
+        self.armed = false;
+        if registry.scheduled.get(&self.root) == Some(&self.sweep) {
+            registry.scheduled.remove(&self.root);
+        }
+    }
+}
+
+impl Drop for ScheduledSweepGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut registry =
+            cache_maintenance_registry().lock().unwrap_or_else(|error| error.into_inner());
+        if registry.scheduled.get(&self.root) == Some(&self.sweep) {
+            registry.scheduled.remove(&self.root);
+            registry.reconciled.remove(&self.root);
+        }
+    }
 }
 
 impl CacheMaintenanceRegistry {
@@ -108,57 +142,65 @@ fn schedule_cache_reconciliation_with(
     cleanup: Cleanup,
     enqueue: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> bool,
 ) {
+    schedule_cache_reconciliation_with_cooldown(cache_root, cleanup, RESCHEDULE_COOLDOWN, enqueue);
+}
+
+fn schedule_cache_reconciliation_with_cooldown(
+    cache_root: &Path,
+    cleanup: Cleanup,
+    cooldown: Duration,
+    enqueue: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> bool,
+) {
     let root = cache_root.to_path_buf();
-    {
-        let mut registry = cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
-        if registry.reconciled.contains(&root)
-            || registry.scheduled.contains(&root)
-            || registry.retry_after.get(&root).is_some_and(|deadline| *deadline > Instant::now())
-        {
-            return;
-        }
-        registry.scheduled.insert(root.clone());
-    }
-    let scheduled_root = root.clone();
     // The registry owns logical root deduplication. A completed closure can release
     // that root before the executor physically retires its keyed job, so each
     // admitted sweep needs a unique physical identity in the executor as well.
     let sweep = SWEEP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut registry = cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if registry.reconciled.contains(&root)
+            || registry.scheduled.contains_key(&root)
+            || registry.retry_after.get(&root).is_some_and(|deadline| *deadline > Instant::now())
+        {
+            return;
+        }
+        registry.scheduled.insert(root.clone(), sweep);
+    }
+    let scheduled_root = root.clone();
+    let guard = ScheduledSweepGuard::new(root.clone(), sweep);
     let accepted = enqueue(
         format!("cache:{}:{sweep}", root.display()),
         Box::new(move || {
-            // A bounded second pass handles writes racing the first scan without
-            // queuing the same executor key from within its still-running job.
-            for attempt in 0..2 {
-                let revision = cache_maintenance_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .write_revisions
-                    .get(&root)
-                    .copied()
-                    .unwrap_or(0);
-                let retained = cleanup(&root);
-                let mut registry =
-                    cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
-                if registry.accept_reconciliation(&root, revision, retained) {
-                    registry.scheduled.remove(&root);
-                    return;
-                }
-                registry.reconciled.remove(&root);
-                if attempt == 1 || retained.is_none() {
-                    registry.scheduled.remove(&root);
-                    registry
-                        .retry_after
-                        .insert(root.clone(), Instant::now() + Duration::from_secs(1));
-                    return;
-                }
+            let guard = guard;
+            let revision = cache_maintenance_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_revisions
+                .get(&root)
+                .copied()
+                .unwrap_or(0);
+            let retained = cleanup(&root);
+            let mut registry =
+                cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
+            if registry.accept_reconciliation(&root, revision, retained) {
+                guard.finish(&mut registry);
+                return;
             }
+            registry.reconciled.remove(&root);
+            if !cooldown.is_zero() {
+                registry.retry_after.insert(root.clone(), Instant::now() + cooldown);
+            }
+            guard.finish(&mut registry);
         }),
     );
     if !accepted {
         let mut registry = cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
-        registry.scheduled.remove(&scheduled_root);
-        registry.retry_after.insert(scheduled_root, Instant::now() + Duration::from_secs(1));
+        if registry.scheduled.get(&scheduled_root) == Some(&sweep) {
+            registry.scheduled.remove(&scheduled_root);
+        }
+        if !cooldown.is_zero() {
+            registry.retry_after.insert(scheduled_root, Instant::now() + cooldown);
+        }
     }
 }
 
@@ -204,7 +246,7 @@ mod tests {
         {
             let registry = cache_maintenance_registry().lock().unwrap();
             assert!(registry.reconciled.contains(root.path()));
-            assert!(!registry.scheduled.contains(root.path()));
+            assert!(!registry.scheduled.contains_key(root.path()));
         }
 
         // A clear/write can make the same root eligible during that interval.
@@ -219,11 +261,11 @@ mod tests {
         // Background class capacity keeps the second sweep queued while the old
         // job remains present; it must not coalesce against the finishing job.
         assert_eq!(executor.stats().queue_depth, 1);
-        assert!(cache_maintenance_registry().lock().unwrap().scheduled.contains(root.path()));
+        assert!(cache_maintenance_registry().lock().unwrap().scheduled.contains_key(root.path()));
         retire_first.send(()).unwrap();
         wait_second.recv_timeout(timeout).unwrap();
         let registry = cache_maintenance_registry().lock().unwrap();
-        assert!(!registry.scheduled.contains(root.path()));
+        assert!(!registry.scheduled.contains_key(root.path()));
         assert!(registry.reconciled.contains(root.path()));
         assert_eq!(registry.estimated[root.path()], (0, 0));
         executor.shutdown();
@@ -262,5 +304,136 @@ mod tests {
     fn reconciliation_only_reschedules_when_writes_land_during_scan() {
         assert!(!should_reschedule_after_reconciliation(7, 7));
         assert!(should_reschedule_after_reconciliation(7, 8));
+    }
+
+    #[test]
+    fn panicking_maintenance_sweep_releases_scheduled_guard_and_allows_subsequent_sweep() {
+        fn panicking_cleanup(_: &Path) -> Option<RetainedCache> {
+            panic!("simulated maintenance sweep panic");
+        }
+        fn healthy_cleanup(_: &Path) -> Option<RetainedCache> {
+            Some((12, 4_096))
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let executor = crate::media_executor::MediaExecutor::new(2);
+        let (panic_done_tx, panic_done_rx) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+
+        schedule_cache_reconciliation_with(root.path(), panicking_cleanup, |key, work| {
+            executor.schedule_maintenance(key, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                assert!(result.is_err());
+                panic_done_tx.send(()).unwrap();
+            })
+        });
+        panic_done_rx.recv_timeout(timeout).unwrap();
+
+        {
+            let registry = cache_maintenance_registry().lock().unwrap();
+            assert!(!registry.scheduled.contains_key(root.path()));
+            assert!(!registry.reconciled.contains(root.path()));
+        }
+
+        let (recovery_done_tx, recovery_done_rx) = std::sync::mpsc::channel();
+        schedule_cache_reconciliation_with(root.path(), healthy_cleanup, |key, work| {
+            executor.schedule_maintenance(key, move || {
+                work();
+                recovery_done_tx.send(()).unwrap();
+            })
+        });
+        recovery_done_rx.recv_timeout(timeout).unwrap();
+
+        let registry = cache_maintenance_registry().lock().unwrap();
+        assert!(!registry.scheduled.contains_key(root.path()));
+        assert!(registry.reconciled.contains(root.path()));
+        assert_eq!(registry.estimated[root.path()], (12, 4_096));
+        executor.shutdown();
+    }
+
+    #[test]
+    fn dropped_queued_sweep_releases_scheduled_guard() {
+        fn healthy_cleanup(_: &Path) -> Option<RetainedCache> {
+            Some((3, 512))
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        schedule_cache_reconciliation_with(root.path(), healthy_cleanup, |_key, work| {
+            // Simulate an executor accepting and then dropping the task on shutdown.
+            drop(work);
+            true
+        });
+
+        let registry = cache_maintenance_registry().lock().unwrap();
+        assert!(!registry.scheduled.contains_key(root.path()));
+        assert!(!registry.reconciled.contains(root.path()));
+    }
+
+    #[test]
+    fn write_burst_during_scan_avoids_double_scan_thrashing_and_reconciles_after_cooldown() {
+        static SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        fn racing_once_cleanup(root: &Path) -> Option<RetainedCache> {
+            let count = SCAN_COUNT.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                // Simulate concurrent cache writes arriving while the first sweep is scanning.
+                let mut registry =
+                    cache_maintenance_registry().lock().unwrap_or_else(|e| e.into_inner());
+                let revision = registry.write_revisions.entry(root.to_path_buf()).or_default();
+                *revision = revision.saturating_add(1);
+            }
+            Some((5, 1_024))
+        }
+
+        SCAN_COUNT.store(0, Ordering::SeqCst);
+        let root = tempfile::tempdir().unwrap();
+        let cooldown = Duration::from_millis(40);
+
+        schedule_cache_reconciliation_with_cooldown(
+            root.path(),
+            racing_once_cleanup,
+            cooldown,
+            |_key, work| {
+                work();
+                true
+            },
+        );
+        // Must execute only a single scan per sweep (no immediate double-scan loop).
+        assert_eq!(SCAN_COUNT.load(Ordering::SeqCst), 1);
+        {
+            let registry = cache_maintenance_registry().lock().unwrap();
+            assert!(!registry.scheduled.contains_key(root.path()));
+            assert!(!registry.reconciled.contains(root.path()));
+        }
+
+        // Additional writes within the cooldown window are coalesced without thrashing.
+        for _ in 0..5 {
+            schedule_cache_reconciliation_with_cooldown(
+                root.path(),
+                racing_once_cleanup,
+                cooldown,
+                |_key, work| {
+                    work();
+                    true
+                },
+            );
+        }
+        assert_eq!(SCAN_COUNT.load(Ordering::SeqCst), 1);
+
+        // Once the cooldown elapses, the next write runs cleanup and reconciles without starvation.
+        std::thread::sleep(cooldown + Duration::from_millis(20));
+        schedule_cache_reconciliation_with_cooldown(
+            root.path(),
+            racing_once_cleanup,
+            cooldown,
+            |_key, work| {
+                work();
+                true
+            },
+        );
+        assert_eq!(SCAN_COUNT.load(Ordering::SeqCst), 2);
+        let registry = cache_maintenance_registry().lock().unwrap();
+        assert!(registry.reconciled.contains(root.path()));
+        assert_eq!(registry.estimated[root.path()], (5, 1_024));
     }
 }

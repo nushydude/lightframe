@@ -156,6 +156,10 @@ pub fn checkpoint() -> Result<(), String> {
     })
 }
 
+pub(crate) fn current_cancel_flag() -> Option<Arc<AtomicBool>> {
+    CANCEL.with(|slot| slot.borrow().clone())
+}
+
 impl Default for MediaExecutor {
     fn default() -> Self {
         Self::new(MAX_WORKERS)

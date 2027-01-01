@@ -880,11 +880,38 @@ pub(crate) fn embedded_preview(
     }
     crate::media_executor::checkpoint()?;
     let source = ImageSource::open(path, operation).map_err(|error| error.to_string())?;
+    embedded_preview_from_source(path, &source, operation)
+}
+
+pub(crate) fn embedded_preview_from_source(
+    path: &Path,
+    source: &ImageSource,
+    operation: OperationClass,
+) -> Result<(Vec<u8>, Option<image::metadata::Orientation>), String> {
+    if !is_bounded_raw(path) {
+        return Err(
+            "Bounded RAW preview supports RAF, NEF, CR2, CR3, ARW, DNG, ORF, and RW2 only".into()
+        );
+    }
+    crate::media_executor::checkpoint()?;
     // Bypass BufReader so its read-ahead cannot read bytes outside the admitted ranges.
     let mut reader = source.reader().map_err(|error| error.to_string())?.into_inner();
+    // Always run fast cancellation checks at every checkpoint, while throttling OS stat()
+    // source-identity checks to avoid hundreds of redundant metadata syscalls per RAW file.
+    // The final `source.validate_unchanged()` below always verifies the full snapshot before
+    // returning extracted bytes.
+    let mut checkpoint_calls: u32 = 0;
+    let mut last_validated = std::time::Instant::now();
     let checkpoint = || {
         crate::media_executor::checkpoint()?;
-        source.validate_unchanged().map_err(|error| error.to_string())
+        checkpoint_calls = checkpoint_calls.wrapping_add(1);
+        if checkpoint_calls.is_multiple_of(64)
+            || last_validated.elapsed() >= std::time::Duration::from_millis(50)
+        {
+            source.validate_unchanged().map_err(|error| error.to_string())?;
+            last_validated = std::time::Instant::now();
+        }
+        Ok(())
     };
     let result = (if is_raf(path) {
         read_preview(&mut reader, source.encoded_len(), operation, checkpoint)
@@ -1731,5 +1758,30 @@ pub(crate) mod tests {
         assert!(fixture_bytes.starts_with(&[0xff, 0xd8]));
         assert!(fixture_bytes.ends_with(&[0xff, 0xd9]));
         assert!(fixture_orientation.is_some());
+    }
+
+    #[test]
+    fn embedded_preview_throttles_validate_unchanged_and_reuses_source() {
+        let nef = pinned_nef();
+        let opens_before = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+        let stats_before = image_resource_policy::SOURCE_VALIDATE_UNCHANGED_CALLS.with(|c| c.get());
+        let (bytes, _) = embedded_preview(&nef, OperationClass::Preview).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xd8]));
+        let opens_after = image_resource_policy::SOURCE_OPENS.with(|c| c.get()) - opens_before;
+        let stats_after =
+            image_resource_policy::SOURCE_VALIDATE_UNCHANGED_CALLS.with(|c| c.get()) - stats_before;
+        assert_eq!(opens_after, 1);
+        assert!(
+            stats_after <= 4,
+            "expected throttled validate_unchanged calls on NEF, got {stats_after}"
+        );
+
+        // Reusing an already-opened ImageSource opens the file 0 additional times.
+        let source = ImageSource::open(&nef, OperationClass::Preview).unwrap();
+        let opens_before_reuse = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+        let (reused_bytes, _) =
+            embedded_preview_from_source(&nef, &source, OperationClass::Preview).unwrap();
+        assert_eq!(reused_bytes, bytes);
+        assert_eq!(image_resource_policy::SOURCE_OPENS.with(|c| c.get()), opens_before_reuse);
     }
 }

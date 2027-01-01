@@ -49,6 +49,7 @@ fn read_bounded_text(path: &Path, max_bytes: u64) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| format!("XMP sidecar is not valid UTF-8: {error}"))
 }
 
+#[cfg(test)]
 fn read_bounded_prefix(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|error| format!("Failed to open image: {error}"))?;
     let mut bytes = Vec::new();
@@ -116,6 +117,7 @@ struct BoundedTiffSource<R = fs::File> {
     limit: u64,
 }
 
+#[cfg(test)]
 impl BoundedTiffSource {
     fn open(path: &Path) -> Result<Self, TiffCompactError> {
         let file = fs::File::open(path).map_err(TiffCompactError::Io)?;
@@ -126,6 +128,27 @@ impl BoundedTiffSource {
         )
         .map_err(|_| TiffCompactError::Budget)?;
         Ok(Self { file, file_len, bytes_read: 0, limit: MAX_EMBEDDED_METADATA_READ_BYTES })
+    }
+}
+
+impl BoundedTiffSource<std::io::BufReader<image_resource_policy::BoundedSourceReader>> {
+    fn from_image_source(
+        source: &image_resource_policy::ImageSource,
+    ) -> Result<Self, TiffCompactError> {
+        let reader = source.reader().map_err(|error| match error {
+            image_resource_policy::ResourcePolicyError::InputBytesExceedLimit { .. }
+            | image_resource_policy::ResourcePolicyError::MetadataBytesExceedLimit { .. }
+            | image_resource_policy::ResourcePolicyError::WorkingBytesExceedLimit { .. } => {
+                TiffCompactError::Budget
+            }
+            other => TiffCompactError::Io(std::io::Error::other(other)),
+        })?;
+        Ok(Self {
+            file: reader,
+            file_len: source.encoded_len(),
+            bytes_read: 0,
+            limit: MAX_EMBEDDED_METADATA_READ_BYTES,
+        })
     }
 }
 
@@ -161,8 +184,8 @@ impl<R: Read + Seek> BoundedTiffSource<R> {
     }
 }
 
-struct TiffCompactor {
-    source: BoundedTiffSource,
+struct TiffCompactor<R = fs::File> {
+    source: BoundedTiffSource<R>,
     endian: TiffEndian,
     is_rw2: bool,
     rw2_jpg_from_raw: Option<(u64, u64)>,
@@ -172,10 +195,23 @@ struct TiffCompactor {
     ifd_count: usize,
 }
 
-impl TiffCompactor {
+#[cfg(test)]
+impl TiffCompactor<fs::File> {
     fn new(path: &Path) -> Result<Self, TiffCompactError> {
-        let mut source = BoundedTiffSource::open(path)?;
-        let header = source.read_at(0, 8)?;
+        let source = BoundedTiffSource::open(path)?;
+        Self::from_source(source, None)
+    }
+}
+
+impl<R: Read + Seek> TiffCompactor<R> {
+    fn from_source(
+        mut source: BoundedTiffSource<R>,
+        preloaded_header: Option<&[u8]>,
+    ) -> Result<Self, TiffCompactError> {
+        let header = match preloaded_header {
+            Some(bytes) if bytes.len() >= 8 => bytes[..8].to_vec(),
+            _ => source.read_at(0, 8)?,
+        };
         let endian = match &header[..2] {
             b"II" => TiffEndian::Little,
             b"MM" => TiffEndian::Big,
@@ -234,11 +270,14 @@ impl TiffCompactor {
             return Err(TiffCompactError::Budget);
         }
         let entries_bytes = count.checked_mul(12).ok_or(TiffCompactError::Budget)?;
-        let block_length = 2usize
-            .checked_add(entries_bytes)
-            .and_then(|length| length.checked_add(4))
-            .ok_or(TiffCompactError::Budget)?;
-        let original_block = self.source.read_at(u64::from(original_offset), block_length)?;
+        let rest_length = entries_bytes.checked_add(4).ok_or(TiffCompactError::Budget)?;
+        let block_length = 2usize.checked_add(rest_length).ok_or(TiffCompactError::Budget)?;
+        let rest_offset =
+            u64::from(original_offset).checked_add(2).ok_or(TiffCompactError::Offset)?;
+        let rest = self.source.read_at(rest_offset, rest_length)?;
+        let mut original_block = Vec::with_capacity(block_length);
+        original_block.extend_from_slice(&count_bytes);
+        original_block.extend_from_slice(&rest);
         let compact_offset =
             u32::try_from(self.output.len()).map_err(|_| TiffCompactError::Budget)?;
         if self.output.len().checked_add(block_length).ok_or(TiffCompactError::Budget)?
@@ -483,8 +522,11 @@ fn compact_tiff(path: &Path) -> Result<Vec<u8>, String> {
     })
 }
 
-fn compact_tiff_payloads(path: &Path) -> Result<Vec<Vec<u8>>, String> {
-    let mut compactor = TiffCompactor::new(path).map_err(|error| {
+fn compact_tiff_payloads_from_source<R: Read + Seek>(
+    source: BoundedTiffSource<R>,
+    header: &[u8],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut compactor = TiffCompactor::from_source(source, Some(header)).map_err(|error| {
         if matches!(error, TiffCompactError::Budget) {
             image_resource_policy::record_rejection(OperationClass::MetadataOnly);
         }
@@ -520,8 +562,8 @@ fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn append_bounded(
-    source: &mut BoundedTiffSource,
+fn append_bounded<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
     output: &mut Vec<u8>,
     offset: u64,
     length: u64,
@@ -536,8 +578,8 @@ fn append_bounded(
     Ok(())
 }
 
-fn scan_jpeg_exif_in_range(
-    source: &mut BoundedTiffSource,
+fn scan_jpeg_exif_in_range<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
     start: u64,
     end: u64,
 ) -> Result<Option<Vec<u8>>, TiffCompactError> {
@@ -606,14 +648,16 @@ fn scan_jpeg_exif_in_range(
     Ok(None)
 }
 
-fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_jpeg_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
     let end = source.file_len();
-    scan_jpeg_exif_in_range(&mut source, 0, end)
+    scan_jpeg_exif_in_range(source, 0, end)
 }
 
-fn scan_raf_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_raf_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
     if source.file_len() < 0x5c || source.read_at(0, 16)?.as_slice() != b"FUJIFILMCCD-RAW " {
         return Ok(None);
     }
@@ -625,7 +669,7 @@ fn scan_raf_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
     }
     source.check_range(jpeg_offset, jpeg_length)?;
     let jpeg_end = jpeg_offset.checked_add(jpeg_length).ok_or(TiffCompactError::Offset)?;
-    scan_jpeg_exif_in_range(&mut source, jpeg_offset, jpeg_end)
+    scan_jpeg_exif_in_range(source, jpeg_offset, jpeg_end)
 }
 
 fn wrap_cr3_child_ifd(mut bytes: Vec<u8>, pointer_tag: u16) -> Option<Vec<u8>> {
@@ -675,8 +719,9 @@ fn wrap_cr3_child_ifd(mut bytes: Vec<u8>, pointer_tag: u16) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_cr3_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Vec<Vec<u8>>, TiffCompactError> {
     let file_len = source.file_len();
     let mut position = 0_u64;
     let mut ftyp_ok = false;
@@ -684,7 +729,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
     let mut payloads = Vec::new();
     let mut preview_jpeg: Option<(u64, u64)> = None;
 
-    while let Some((box_info, next)) = read_iso_box_header(&mut source, position, file_len)? {
+    while let Some((box_info, next)) = read_iso_box_header(source, position, file_len)? {
         box_count += 1;
         if box_count > MAX_ISO_BOXES {
             return Err(TiffCompactError::Budget);
@@ -711,9 +756,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
                 .checked_add(box_info.body_length)
                 .ok_or(TiffCompactError::Offset)?;
             let mut moov_pos = box_info.body_offset;
-            while let Some((child, child_next)) =
-                read_iso_box_header(&mut source, moov_pos, moov_end)?
-            {
+            while let Some((child, child_next)) = read_iso_box_header(source, moov_pos, moov_end)? {
                 box_count += 1;
                 if box_count > MAX_ISO_BOXES {
                     return Err(TiffCompactError::Budget);
@@ -729,7 +772,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
                             .ok_or(TiffCompactError::Offset)?;
                         let mut meta_pos = meta_start;
                         while let Some((meta_box, meta_next)) =
-                            read_iso_box_header(&mut source, meta_pos, meta_end)?
+                            read_iso_box_header(source, meta_pos, meta_end)?
                         {
                             box_count += 1;
                             if box_count > MAX_ISO_BOXES {
@@ -738,7 +781,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
                             if matches!(&meta_box.kind, b"CMT1" | b"CMT2" | b"CMT4") {
                                 let mut raw = Vec::new();
                                 append_bounded(
-                                    &mut source,
+                                    source,
                                     &mut raw,
                                     meta_box.body_offset,
                                     meta_box.body_length,
@@ -785,9 +828,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
                         }
                     }
                 }
-                if let Ok(Some((prvw_box, _))) =
-                    read_iso_box_header(&mut source, prvw_pos, prvw_end)
-                {
+                if let Ok(Some((prvw_box, _))) = read_iso_box_header(source, prvw_pos, prvw_end) {
                     if &prvw_box.kind == b"PRVW" && prvw_box.body_length > 16 {
                         let jpeg_start =
                             prvw_box.body_offset.checked_add(16).ok_or(TiffCompactError::Offset)?;
@@ -805,7 +846,7 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
 
     if payloads.is_empty() {
         if let Some((jpeg_start, jpeg_end)) = preview_jpeg {
-            if let Some(exif) = scan_jpeg_exif_in_range(&mut source, jpeg_start, jpeg_end)? {
+            if let Some(exif) = scan_jpeg_exif_in_range(source, jpeg_start, jpeg_end)? {
                 payloads.push(exif);
             }
         }
@@ -813,8 +854,9 @@ fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
     Ok(payloads)
 }
 
-fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_png_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
     if source.read_at(0, 8)?.as_slice() != b"\x89PNG\r\n\x1a\n" {
         return Ok(None);
     }
@@ -832,7 +874,7 @@ fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         source.check_range(data_offset, length.checked_add(4).ok_or(TiffCompactError::Offset)?)?;
         if chunk_type == b"eXIf" {
             let mut exif = Vec::new();
-            append_bounded(&mut source, &mut exif, data_offset, length)?;
+            append_bounded(source, &mut exif, data_offset, length)?;
             return Ok(Some(exif));
         }
         if matches!(chunk_type, b"tEXt" | b"zTXt" | b"iTXt") && legacy_exif.is_none() && length > 0
@@ -846,7 +888,7 @@ fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
                     let remaining_chunk = length - prefix_len as u64;
                     if remaining_chunk > 0 {
                         append_bounded(
-                            &mut source,
+                            source,
                             &mut data,
                             data_offset + prefix_len as u64,
                             remaining_chunk,
@@ -869,8 +911,9 @@ fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
     Ok(legacy_exif)
 }
 
-fn scan_webp_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_webp_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
     let header = source.read_at(0, 12)?;
     if &header[..4] != b"RIFF" || &header[8..12] != b"WEBP" {
         return Ok(None);
@@ -892,7 +935,7 @@ fn scan_webp_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         }
         if &chunk_header[..4] == b"EXIF" {
             let mut exif = Vec::new();
-            append_bounded(&mut source, &mut exif, data_offset, length)?;
+            append_bounded(source, &mut exif, data_offset, length)?;
             if exif.starts_with(b"Exif\0\0") {
                 exif.drain(..6);
             }
@@ -910,8 +953,8 @@ struct IsoBox {
     kind: [u8; 4],
 }
 
-fn read_iso_box_header(
-    source: &mut BoundedTiffSource,
+fn read_iso_box_header<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
     offset: u64,
     limit: u64,
 ) -> Result<Option<(IsoBox, u64)>, TiffCompactError> {
@@ -1087,12 +1130,13 @@ fn parse_heif_iloc(bytes: &[u8], wanted_id: u32) -> Result<Option<IsoLocation>, 
     Ok(None)
 }
 
-fn scan_heif_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
+fn scan_heif_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
     let file_len = source.file_len();
     let mut position = 0_u64;
     let mut ftyp_ok = false;
-    while let Some((box_info, next)) = read_iso_box_header(&mut source, position, file_len)? {
+    while let Some((box_info, next)) = read_iso_box_header(source, position, file_len)? {
         if &box_info.kind == b"ftyp" {
             let length =
                 usize::try_from(box_info.body_length).map_err(|_| TiffCompactError::Budget)?;
@@ -1127,7 +1171,7 @@ fn scan_heif_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
             let mut idat = None;
             let mut iloc_bytes = None;
             while let Some((child_info, child_next)) =
-                read_iso_box_header(&mut source, child, children_end)?
+                read_iso_box_header(source, child, children_end)?
             {
                 let length = usize::try_from(child_info.body_length)
                     .map_err(|_| TiffCompactError::Budget)?;
@@ -1168,7 +1212,7 @@ fn scan_heif_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
                     return Err(TiffCompactError::Offset);
                 }
                 let offset = base.checked_add(relative).ok_or(TiffCompactError::Offset)?;
-                append_bounded(&mut source, &mut exif, offset, extent.length)?;
+                append_bounded(source, &mut exif, offset, extent.length)?;
             }
             if exif.len() < 4 {
                 return Err(TiffCompactError::Invalid("HEIF ExifDataBlock too small"));
@@ -1186,18 +1230,40 @@ fn scan_heif_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
     Ok(None)
 }
 
+#[cfg(test)]
 fn extract_container_exif(path: &Path) -> Result<Vec<u8>, String> {
-    let header = read_bounded_prefix(path, 16)?;
+    let source = image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
+        .map_err(policy_error)?;
+    let mut tiff_source = BoundedTiffSource::from_image_source(&source).map_err(|error| {
+        if matches!(error, TiffCompactError::Budget) {
+            image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+        }
+        format!("Bounded embedded metadata read failed: {error}")
+    })?;
+    let header_len = usize::try_from(tiff_source.file_len().min(16)).unwrap_or(16);
+    let header = tiff_source.read_at(0, header_len).map_err(|error| {
+        if matches!(error, TiffCompactError::Budget) {
+            image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+        }
+        format!("Bounded embedded metadata read failed: {error}")
+    })?;
+    extract_container_exif_from_source(&mut tiff_source, &header)
+}
+
+fn extract_container_exif_from_source<R: Read + Seek>(
+    source: &mut BoundedTiffSource<R>,
+    header: &[u8],
+) -> Result<Vec<u8>, String> {
     let result = if header.starts_with(b"\xff\xd8") {
-        scan_jpeg_exif(path)
+        scan_jpeg_exif_from_source(source)
     } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
-        scan_png_exif(path)
+        scan_png_exif_from_source(source)
     } else if header.starts_with(b"RIFF") && header.len() >= 12 && &header[8..12] == b"WEBP" {
-        scan_webp_exif(path)
+        scan_webp_exif_from_source(source)
     } else if header.starts_with(b"FUJIFILMCCD-RAW ") {
-        scan_raf_exif(path)
+        scan_raf_exif_from_source(source)
     } else {
-        scan_heif_exif(path)
+        scan_heif_exif_from_source(source)
     };
     result
         .map_err(|error| {
@@ -1867,14 +1933,11 @@ fn decode_exif_user_comment(bytes: &[u8], little_endian: bool) -> Option<String>
 }
 
 pub(crate) fn read_jpeg_exif_user_comment(path: &Path, max_bytes: usize) -> Option<String> {
-    let _source_lease =
-        image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
-            .map_err(policy_error)
-            .ok()?;
-    image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
+    let source = image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
         .map_err(policy_error)
         .ok()?;
-    let bytes = match scan_jpeg_exif(path) {
+    let mut tiff_source = BoundedTiffSource::from_image_source(&source).ok()?;
+    let bytes = match scan_jpeg_exif_from_source(&mut tiff_source) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return None,
         Err(error) => {
@@ -1934,17 +1997,33 @@ fn is_cr3_header(header: &[u8]) -> bool {
     box_len >= 16 && header[16..box_len].as_chunks::<4>().0.iter().any(|brand| brand == b"crx ")
 }
 
+#[cfg(test)]
 fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
-    let _source_lease =
-        image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
-            .map_err(policy_error)?;
-    image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
+    let source = image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
         .map_err(policy_error)?;
-    let header = read_bounded_prefix(path, 64)?;
+    read_embedded_exif_metadata_from_source(&source)
+}
+
+fn read_embedded_exif_metadata_from_source(
+    source: &image_resource_policy::ImageSource,
+) -> Result<ExifData, String> {
+    let mut tiff_source = BoundedTiffSource::from_image_source(source).map_err(|error| {
+        if matches!(error, TiffCompactError::Budget) {
+            image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+        }
+        format!("Bounded embedded metadata read failed: {error}")
+    })?;
+    let header_len = usize::try_from(tiff_source.file_len().min(64)).unwrap_or(64);
+    let header = tiff_source.read_at(0, header_len).map_err(|error| {
+        if matches!(error, TiffCompactError::Budget) {
+            image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+        }
+        format!("Bounded embedded metadata read failed: {error}")
+    })?;
     let payloads = if is_tiff_based_header(&header) {
-        compact_tiff_payloads(path)?
+        compact_tiff_payloads_from_source(tiff_source, &header)?
     } else if is_cr3_header(&header) {
-        let cr3_payloads = scan_cr3_exif(path).map_err(|error| {
+        let cr3_payloads = scan_cr3_exif_from_source(&mut tiff_source).map_err(|error| {
             if matches!(error, TiffCompactError::Budget) {
                 image_resource_policy::record_rejection(OperationClass::MetadataOnly);
             }
@@ -1955,7 +2034,7 @@ fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
         }
         cr3_payloads
     } else {
-        vec![extract_container_exif(path)?]
+        vec![extract_container_exif_from_source(&mut tiff_source, &header)?]
     };
     let exifreader = exif::Reader::new();
     let mut data = empty_exif_data();
@@ -2056,9 +2135,9 @@ fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
 
 pub fn get_exif_metadata_blocking(file_path: String) -> Result<ExifData, String> {
     let path = Path::new(&file_path);
-    image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
+    let source = image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
         .map_err(policy_error)?;
-    let embedded = read_embedded_exif_metadata(path);
+    let embedded = read_embedded_exif_metadata_from_source(&source);
     let sidecar = read_xmp_sidecar_metadata(path);
 
     match (embedded, sidecar) {
@@ -3464,5 +3543,47 @@ pub(crate) mod tests {
 
         let meta = read_embedded_exif_metadata(&path).unwrap();
         assert_eq!(meta.make.as_deref(), Some("Canon"));
+    }
+
+    #[test]
+    fn get_exif_metadata_blocking_opens_source_once_across_containers() {
+        let dir = tempdir().unwrap();
+
+        // JPEG with EXIF
+        let jpg_path = dir.path().join("single-open.jpg");
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        let tiff = minimal_tiff();
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        fs::write(&jpg_path, &jpeg).unwrap();
+
+        // TIFF/RAW
+        let tiff_path = dir.path().join("single-open.dng");
+        fs::write(&tiff_path, &tiff).unwrap();
+
+        // RAF with embedded JPEG EXIF
+        let raf_path = dir.path().join("single-open.raf");
+        let mut raf = vec![0u8; 0x5c];
+        raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[0x54..0x58].copy_from_slice(&(0x5cu32).to_be_bytes());
+        raf[0x58..0x5c].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&jpeg);
+        fs::write(&raf_path, &raf).unwrap();
+
+        for path in [&jpg_path, &tiff_path, &raf_path] {
+            let opens_before = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+            let meta = get_exif_metadata_blocking(path.to_string_lossy().to_string()).unwrap();
+            let opens_after = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+            assert_eq!(meta.make.as_deref(), Some("Canon"));
+            assert_eq!(
+                opens_after - opens_before,
+                1,
+                "expected single ImageSource::open for {}",
+                path.display()
+            );
+        }
     }
 }
