@@ -142,7 +142,7 @@ export function useSlideshow() {
   const shuffleDirectionRef = useRef(slideshowDirection);
   const isShuffleOrderReadyRef = useRef(false);
   const currentIndexRef = useRef(currentIndex);
-  const previousImagePathsRef = useRef(images.map((image) => image.path));
+  const previousImagePathsRef = useRef<string[] | null>(null);
   const inhibitionQueueRef = useRef(Promise.resolve());
   const desiredInhibitionRef = useRef(false);
   const inhibitionHeldRef = useRef(false);
@@ -307,7 +307,7 @@ export function useSlideshow() {
       return;
     }
 
-    const previousImagePaths = previousImagePathsRef.current;
+    const previousImagePaths = previousImagePathsRef.current ?? [];
     const nextImagePaths = images.map((image) => image.path);
     const nextPathSet = new Set(nextImagePaths);
     const nextPathIndexByPath = new Map(nextImagePaths.map((path, index) => [path, index]));
@@ -354,7 +354,7 @@ export function useSlideshow() {
   useEffect(() => {
     if (!isSlideshowActive || !shuffleSlideshow || images.length < 2) {
       isShuffleOrderReadyRef.current = false;
-      previousImagePathsRef.current = images.map((image) => image.path);
+      previousImagePathsRef.current = null;
       return;
     }
 

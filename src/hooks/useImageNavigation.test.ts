@@ -2646,4 +2646,61 @@ describe('useImageNavigation', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('sorts folder images before initial setSession so the first selected image is already sorted', async () => {
+    const unsortedImages = [
+      {
+        image_id: 'id-c',
+        path: 'c:/sorted-test/c.jpg',
+        file_name: 'c.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        image_id: 'id-a',
+        path: 'c:/sorted-test/a.jpg',
+        file_name: 'a.jpg',
+        extension: 'jpg',
+        size_bytes: 200,
+        modified_at: '2000',
+      },
+      {
+        image_id: 'id-b',
+        path: 'c:/sorted-test/b.jpg',
+        file_name: 'b.jpg',
+        extension: 'jpg',
+        size_bytes: 300,
+        modified_at: '3000',
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        sortOrder: 'name',
+        sortDirection: 'ascending',
+      },
+    });
+    vi.mocked(readFolderIndex).mockResolvedValue([]);
+    vi.mocked(refreshFolderIndex).mockResolvedValue(unsortedImages);
+
+    const setSessionSpy = vi.spyOn(useViewerStore.getState(), 'setSession');
+    try {
+      const { result } = renderHook(() => useImageNavigation());
+      await act(async () => {
+        await result.current.openFolder('c:/sorted-test');
+      });
+
+      expect(setSessionSpy).toHaveBeenCalledTimes(1);
+      const passedSnapshot = setSessionSpy.mock.calls[0]?.[0];
+      expect(passedSnapshot?.images.map((image) => image.file_name)).toEqual([
+        'a.jpg',
+        'b.jpg',
+        'c.jpg',
+      ]);
+      expect(useViewerStore.getState().currentImagePath).toBe('c:/sorted-test/a.jpg');
+    } finally {
+      setSessionSpy.mockRestore();
+    }
+  });
 });

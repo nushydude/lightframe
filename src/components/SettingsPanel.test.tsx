@@ -352,4 +352,123 @@ describe('SettingsPanel', () => {
 
     getCodecHealthSpy.mockRestore();
   });
+
+  it('sets aria-modal, closes on Escape, and restores focus on unmount', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Open Settings';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const setShowSettings = vi.fn();
+    useViewerStore.setState({ showSettings: true, setShowSettings });
+
+    const { unmount } = render(<SettingsPanel />);
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(setShowSettings).toHaveBeenCalledWith(false);
+
+    unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('reads fresh quickDestinations after grantDestination resolves so concurrent updates are preserved', async () => {
+    let resolveGrant!: (value: { grantId: string; path: string }) => void;
+    vi.mocked(grantDestination).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGrant = resolve;
+        })
+    );
+    const updateSettings = vi
+      .spyOn(useSettingsStore.getState(), 'updateSettings')
+      .mockResolvedValue(true);
+
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
+
+    // Simulate a concurrent quickDestination addition while the native picker is open
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        quickDestinations: [{ id: 'existing-1', label: 'Existing', path: 'D:/Existing' }],
+      },
+    }));
+
+    resolveGrant({ grantId: 'dest-2', path: 'D:/Picks' });
+
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({
+        quickDestinations: [
+          { id: 'existing-1', label: 'Existing', path: 'D:/Existing' },
+          expect.objectContaining({ path: 'D:/Picks', label: 'Picks' }),
+        ],
+      })
+    );
+    updateSettings.mockRestore();
+  });
+
+  it('ignores CodecHealthSettings async resolution after unmount', async () => {
+    let resolveHealth!: (value: tauriCommands.CodecHealthReport) => void;
+    const getCodecHealthSpy = vi.spyOn(tauriCommands, 'getCodecHealth').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveHealth = resolve;
+        })
+    );
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const { unmount } = render(<SettingsPanel />);
+      unmount();
+
+      resolveHealth({
+        platform: 'windows',
+        entries: [],
+        generatedCache: {
+          buckets: [],
+          totalFileCount: 0,
+          totalSizeBytes: 0,
+          rawNativeFailureCount: 0,
+        },
+        runtimeStats: {
+          nativePreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+          rustPreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+          placeholderPreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+          nativeTileTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+          rustTileTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+          thumbnailCacheHits: 0,
+          previewCacheHits: 0,
+          tileCacheHits: 0,
+          nativeThumbnailGenerations: 0,
+          nativePreviewGenerations: 0,
+          rustThumbnailGenerations: 0,
+          rustPreviewGenerations: 0,
+          jpegReducedThumbnailDecodes: 0,
+          jpegReducedPreviewDecodes: 0,
+          jpegFullDecodes: 0,
+          jpegFallbackDecodes: 0,
+          jpegReducedMaxOutputWidth: 0,
+          jpegReducedMaxOutputHeight: 0,
+          jpegFullMaxOutputWidth: 0,
+          jpegFullMaxOutputHeight: 0,
+          placeholderThumbnailGenerations: 0,
+          placeholderPreviewGenerations: 0,
+          tileGenerations: 0,
+          resourcePolicyRejections: 0,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+      getCodecHealthSpy.mockRestore();
+    }
+  });
 });

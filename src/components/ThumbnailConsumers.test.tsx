@@ -386,4 +386,112 @@ describe('thumbnail consumers', () => {
       )
     ).toBe(true);
   });
+
+  it('does not steal focus on image navigation or scroll when focus is outside the strip', () => {
+    const images = Array.from({ length: 20 }, (_, index) => ({
+      path: `C:/images/${index}.jpg`,
+      file_name: `${index}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: String(index),
+    }));
+    useViewerStore.setState({ currentIndex: 0, currentImagePath: images[0].path, images });
+
+    const { container } = render(<ThumbnailStrip />);
+    expect(document.activeElement).toBe(document.body);
+
+    act(() => {
+      useViewerStore.setState({ currentIndex: 3, currentImagePath: images[3].path });
+    });
+    expect(document.activeElement).toBe(document.body);
+
+    const stripContainer = container.querySelector('.thumbnail-strip-container') as HTMLDivElement;
+    stripContainer.scrollLeft = 400;
+    fireEvent.scroll(stripContainer);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('cancels and ignores stale rAF metric updates across folder switches', () => {
+    const folderA = Array.from({ length: 100 }, (_, index) => ({
+      path: `C:/folder-a/${index}.jpg`,
+      file_name: `${index}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    const folderB = Array.from({ length: 100 }, (_, index) => ({
+      path: `C:/folder-b/${index}.jpg`,
+      file_name: `${index}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+
+    let pendingCallback: FrameRequestCallback | null = null;
+    window.requestAnimationFrame = vi.fn((callback: FrameRequestCallback) => {
+      pendingCallback = callback;
+      return 42;
+    }) as typeof window.requestAnimationFrame;
+
+    useViewerStore.setState({
+      currentIndex: 0,
+      currentImagePath: folderA[0].path,
+      images: folderA,
+    });
+    const { container } = render(<ThumbnailStrip />);
+    const stripContainer = container.querySelector('.thumbnail-strip-container') as HTMLDivElement;
+
+    stripContainer.scrollLeft = 60 * 78;
+    fireEvent.scroll(stripContainer);
+    expect(pendingCallback).not.toBeNull();
+
+    // Switch folders before the rAF fires
+    act(() => {
+      useViewerStore.setState({
+        currentIndex: 0,
+        currentImagePath: folderB[0].path,
+        images: folderB,
+      });
+    });
+    expect(window.cancelAnimationFrame).toHaveBeenCalledWith(42);
+
+    preloadThumbnailsMock.mockClear();
+    // Even if a stale rAF callback somehow fires anyway, it must be ignored
+    act(() => {
+      pendingCallback?.(0);
+    });
+    expect(preloadThumbnailsMock).not.toHaveBeenCalled();
+  });
+
+  it('does not leave pending keyboard focus armed after a boundary ArrowLeft press at index 0', () => {
+    const images = Array.from({ length: 5 }, (_, index) => ({
+      path: `C:/images/${index}.jpg`,
+      file_name: `${index}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: String(index),
+    }));
+    useViewerStore.setState({ currentIndex: 0, currentImagePath: images[0].path, images });
+
+    render(
+      <div>
+        <button type="button">External Control</button>
+        <ThumbnailStrip />
+      </div>
+    );
+
+    const firstThumbnail = screen.getByRole('option', { name: '0.jpg' });
+    firstThumbnail.focus();
+    fireEvent.keyDown(firstThumbnail, { key: 'ArrowLeft' });
+
+    const externalButton = screen.getByRole('button', { name: 'External Control' });
+    externalButton.focus();
+    expect(document.activeElement).toBe(externalButton);
+
+    act(() => {
+      useViewerStore.setState({ currentIndex: 1, currentImagePath: images[1].path });
+    });
+
+    expect(document.activeElement).toBe(externalButton);
+  });
 });

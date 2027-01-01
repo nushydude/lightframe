@@ -237,4 +237,79 @@ describe('CommandPalette', () => {
       expect(commands[1].run).toHaveBeenCalledTimes(1);
     });
   });
+
+  it('catches rejected command promises without unhandled rejection and still closes', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failingCommand: ViewerCommand = {
+      id: 'failing-action',
+      label: 'Failing Action',
+      isEnabled: () => true,
+      run: vi.fn().mockRejectedValue(new Error('command exploded')),
+    };
+
+    try {
+      const { onClose } = renderPalette([failingCommand]);
+      fireEvent.click(screen.getByRole('button', { name: /Failing Action/i }));
+
+      await waitFor(() => {
+        expect(failingCommand.run).toHaveBeenCalledTimes(1);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+      expect(consoleErrorSpy).toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('closes on Escape even when focus is outside the search input and restores focus on close', () => {
+    const categorizedCommands: ViewerCommand[] = [
+      {
+        id: 'open-file',
+        label: 'Open File',
+        category: 'File',
+        isEnabled: () => true,
+        run: vi.fn(),
+      },
+      {
+        id: 'zoom-in',
+        label: 'Zoom In',
+        category: 'View',
+        isEnabled: () => true,
+        run: vi.fn(),
+      },
+    ];
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <div>
+        <button type="button">Launcher</button>
+        <CommandPalette commands={categorizedCommands} isOpen={false} onClose={onClose} />
+      </div>
+    );
+
+    const launcher = screen.getByRole('button', { name: 'Launcher' });
+    launcher.focus();
+
+    rerender(
+      <div>
+        <button type="button">Launcher</button>
+        <CommandPalette commands={categorizedCommands} isOpen onClose={onClose} />
+      </div>
+    );
+
+    const viewTab = screen.getByRole('tab', { name: 'View' });
+    viewTab.focus();
+    expect(document.activeElement).toBe(viewTab);
+
+    fireEvent.keyDown(viewTab, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <div>
+        <button type="button">Launcher</button>
+        <CommandPalette commands={categorizedCommands} isOpen={false} onClose={onClose} />
+      </div>
+    );
+    expect(document.activeElement).toBe(launcher);
+  });
 });

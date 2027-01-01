@@ -7,6 +7,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { grantOutput, type ResourceGrant } from '../services/folderSession';
@@ -60,6 +61,7 @@ import { MenuLabel, SlideshowOptions } from './ViewerChromeMenus';
 import { LongPressIndicator } from './LongPressIndicator';
 import { ViewerContextMenu } from './ViewerContextMenu';
 import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import {
   extractFileNameFromPath,
   shouldUseTouchMenuPresentation,
@@ -224,6 +226,452 @@ function RatingControls({
   );
 }
 
+function ZoomControls() {
+  const zoomMode = useViewerStore((state) => state.zoomMode);
+  const zoomLevel = useViewerStore((state) => state.zoomLevel);
+  const zoomIn = useViewerStore((state) => state.zoomIn);
+  const zoomOut = useViewerStore((state) => state.zoomOut);
+  const resetZoom = useViewerStore((state) => state.resetZoom);
+
+  const zoomPointerActivationRef = useRef<ZoomControlActionId | null>(null);
+  const zoomPointerDownActionRef = useRef<ZoomControlActionId | null>(null);
+
+  const handleZoomPointerDown = useCallback(
+    (actionId: ZoomControlActionId) => (event: ReactPointerEvent<HTMLButtonElement>) => {
+      zoomPointerActivationRef.current = null;
+      event.stopPropagation();
+      if (event.button === 0) {
+        zoomPointerDownActionRef.current = actionId;
+      } else {
+        zoomPointerDownActionRef.current = null;
+      }
+    },
+    []
+  );
+
+  const clearZoomPointerDown = useCallback(() => {
+    zoomPointerDownActionRef.current = null;
+  }, []);
+
+  const activateZoomControl = useCallback((actionId: ZoomControlActionId, action: () => void) => {
+    if (zoomPointerActivationRef.current === actionId) {
+      return;
+    }
+
+    zoomPointerActivationRef.current = actionId;
+    action();
+
+    window.setTimeout(() => {
+      if (zoomPointerActivationRef.current === actionId) {
+        zoomPointerActivationRef.current = null;
+      }
+    }, ZOOM_CONTROL_DUPLICATE_GUARD_MS);
+  }, []);
+
+  const activateZoomControlOnPointerUp = useCallback(
+    (actionId: ZoomControlActionId, action: () => void) =>
+      (event: ReactPointerEvent<HTMLButtonElement>) => {
+        if (
+          !event.pointerType ||
+          event.button !== 0 ||
+          zoomPointerDownActionRef.current !== actionId
+        ) {
+          zoomPointerDownActionRef.current = null;
+          return;
+        }
+
+        zoomPointerDownActionRef.current = null;
+        event.preventDefault();
+        event.stopPropagation();
+        activateZoomControl(actionId, action);
+      },
+    [activateZoomControl]
+  );
+
+  const activateZoomControlOnMouseUp = useCallback(
+    (actionId: ZoomControlActionId, action: () => void) =>
+      (event: ReactMouseEvent<HTMLButtonElement>) => {
+        if (event.button !== 0 || zoomPointerDownActionRef.current !== actionId) {
+          zoomPointerDownActionRef.current = null;
+          return;
+        }
+
+        zoomPointerDownActionRef.current = null;
+        event.preventDefault();
+        event.stopPropagation();
+        activateZoomControl(actionId, action);
+      },
+    [activateZoomControl]
+  );
+
+  const activateZoomControlOnClick = useCallback(
+    (actionId: ZoomControlActionId, action: () => void) =>
+      (event: ReactMouseEvent<HTMLButtonElement>) => {
+        if (zoomPointerActivationRef.current === actionId) {
+          zoomPointerActivationRef.current = null;
+          return;
+        }
+
+        event.stopPropagation();
+        action();
+      },
+    []
+  );
+
+  const zoomDisplay =
+    zoomMode === 'fit'
+      ? 'Fit'
+      : zoomMode === 'fill'
+        ? 'Fill'
+        : zoomMode === 'actual'
+          ? '100%'
+          : `${Math.round(zoomLevel * 100)}%`;
+
+  return (
+    <>
+      <button
+        className="control-btn has-tooltip"
+        onPointerDown={handleZoomPointerDown('zoom-out')}
+        onPointerUp={activateZoomControlOnPointerUp('zoom-out', zoomOut)}
+        onPointerCancel={clearZoomPointerDown}
+        onPointerLeave={clearZoomPointerDown}
+        onMouseUp={activateZoomControlOnMouseUp('zoom-out', zoomOut)}
+        onClick={activateZoomControlOnClick('zoom-out', zoomOut)}
+        data-tooltip="Zoom out (-)"
+        title="Zoom out (-)"
+        aria-label="Zoom out"
+        id="btn-zoom-out"
+        type="button"
+      >
+        <ToolbarIcon name="zoomOut" />
+      </button>
+
+      <button
+        className="zoom-display zoom-display--button has-tooltip"
+        onPointerDown={handleZoomPointerDown('zoom-reset')}
+        onPointerUp={activateZoomControlOnPointerUp('zoom-reset', resetZoom)}
+        onPointerCancel={clearZoomPointerDown}
+        onPointerLeave={clearZoomPointerDown}
+        onMouseUp={activateZoomControlOnMouseUp('zoom-reset', resetZoom)}
+        onClick={activateZoomControlOnClick('zoom-reset', resetZoom)}
+        data-tooltip="Recenter and fit"
+        title="Recenter and fit"
+        aria-label="Reset zoom to fit"
+        type="button"
+      >
+        {zoomDisplay}
+      </button>
+
+      <button
+        className="control-btn has-tooltip"
+        onPointerDown={handleZoomPointerDown('zoom-in')}
+        onPointerUp={activateZoomControlOnPointerUp('zoom-in', zoomIn)}
+        onPointerCancel={clearZoomPointerDown}
+        onPointerLeave={clearZoomPointerDown}
+        onMouseUp={activateZoomControlOnMouseUp('zoom-in', zoomIn)}
+        onClick={activateZoomControlOnClick('zoom-in', zoomIn)}
+        data-tooltip="Zoom in (+)"
+        title="Zoom in (+)"
+        aria-label="Zoom in"
+        id="btn-zoom-in"
+        type="button"
+      >
+        <ToolbarIcon name="zoomIn" />
+      </button>
+    </>
+  );
+}
+
+function ZoomModeButtons() {
+  const zoomMode = useViewerStore((state) => state.zoomMode);
+  const resetZoom = useViewerStore((state) => state.resetZoom);
+  const setZoomMode = useViewerStore((state) => state.setZoomMode);
+
+  return (
+    <>
+      <button
+        className={`control-btn has-tooltip ${zoomMode === 'fit' ? 'active' : ''}`}
+        onClick={resetZoom}
+        data-tooltip="Recenter and fit (0)"
+        title="Recenter and fit (0)"
+        aria-label="Recenter and fit"
+        id="btn-zoom-fit"
+      >
+        <ToolbarIcon name="fit" />
+      </button>
+
+      <button
+        className={`control-btn control-btn--text has-tooltip ${zoomMode === 'actual' ? 'active' : ''}`}
+        onClick={() => setZoomMode('actual')}
+        data-tooltip="Actual size (1)"
+        title="Actual size (1)"
+        aria-label="Actual size"
+        id="btn-zoom-actual"
+      >
+        1:1
+      </button>
+    </>
+  );
+}
+
+function CompareZoomLockButton() {
+  const isCompareZoomLocked = useViewerStore((state) => state.isCompareZoomLocked);
+  const setCompareZoomLocked = useViewerStore((state) => state.setCompareZoomLocked);
+
+  return (
+    <button
+      className={`control-btn control-btn--text has-tooltip ${isCompareZoomLocked ? 'active' : ''}`}
+      onClick={() => setCompareZoomLocked(!isCompareZoomLocked)}
+      data-tooltip={
+        isCompareZoomLocked
+          ? 'Unlock compare zoom while switching images'
+          : 'Lock compare zoom while switching images'
+      }
+      title={
+        isCompareZoomLocked
+          ? 'Unlock compare zoom while switching images'
+          : 'Lock compare zoom while switching images'
+      }
+      aria-label={isCompareZoomLocked ? 'Unlock compare zoom' : 'Lock compare zoom'}
+      id="btn-compare-zoom-lock"
+      type="button"
+    >
+      <ToolbarIcon name="pin" />
+      <span className="sr-only">
+        {isCompareZoomLocked ? 'Unlock compare zoom' : 'Lock compare zoom'}
+      </span>
+    </button>
+  );
+}
+
+function QualityMenuTrigger({
+  menuRef,
+  isOpen,
+  onToggleOpen,
+  currentImagePath,
+  onQueueOpened,
+}: {
+  menuRef: RefObject<HTMLDetailsElement | null>;
+  isOpen: boolean;
+  onToggleOpen: (open: boolean) => void;
+  currentImagePath: string;
+  onQueueOpened: () => void;
+}) {
+  const imageSmoothing = useViewerStore((state) => state.imageSmoothing);
+  const imageSharpening = useViewerStore((state) => state.imageSharpening);
+
+  return (
+    <details
+      ref={menuRef}
+      className="quality-menu"
+      onToggle={(event) => onToggleOpen(event.currentTarget.open)}
+    >
+      <summary
+        className={`control-btn control-btn--text has-tooltip ${imageSmoothing > 0 || imageSharpening > 0 ? 'active' : ''}`}
+        onClick={(event) => {
+          const details = event.currentTarget.parentElement as HTMLDetailsElement | null;
+          onToggleOpen(!details?.open);
+        }}
+        data-tooltip="Scaled export quality"
+        title="Scaled export quality"
+        aria-label="Scaled export quality"
+        id="btn-quality-panel"
+      >
+        HQ
+      </summary>
+      {isOpen && (
+        <LazySurface
+          label="Scaled export"
+          loader={loadQualityExportMenu}
+          props={{
+            currentImagePath,
+            onQueueOpened,
+          }}
+        />
+      )}
+    </details>
+  );
+}
+
+function EditQueueMenuTrigger({
+  menuRef,
+  isOpen,
+  onToggleOpen,
+}: {
+  menuRef: RefObject<HTMLDetailsElement | null>;
+  isOpen: boolean;
+  onToggleOpen: (open: boolean) => void;
+}) {
+  const editQueueActiveCount = useEditQueueStore((state) => state.summary.activeCount);
+  const editQueueFailedCount = useEditQueueStore((state) => state.summary.failedCount);
+  const editQueueIsRunning = useEditQueueStore((state) => state.isRunning);
+
+  return (
+    <details
+      className="edit-queue-menu"
+      ref={menuRef}
+      open={isOpen}
+      onToggle={(event) => onToggleOpen(event.currentTarget.open)}
+    >
+      <summary
+        className={`control-btn control-btn--text has-tooltip ${
+          editQueueIsRunning || editQueueActiveCount > 0 || editQueueFailedCount > 0 ? 'active' : ''
+        }`}
+        data-tooltip="Editing queue"
+        title="Editing queue"
+        aria-label="Editing queue"
+        id="btn-edit-queue"
+      >
+        Queue
+        {editQueueActiveCount > 0
+          ? ` ${editQueueActiveCount}`
+          : editQueueFailedCount > 0
+            ? ` !${editQueueFailedCount}`
+            : ''}
+      </summary>
+      {isOpen && <LazySurface label="Editing queue" loader={loadEditQueuePanel} props={{}} />}
+    </details>
+  );
+}
+
+function CropActionsMenu({
+  menuRef,
+  currentImagePath,
+  onQueueCroppedCopy,
+  onSaveCroppedCopy,
+  onOverwriteCrop,
+}: {
+  menuRef: RefObject<HTMLDetailsElement | null>;
+  currentImagePath: string;
+  onQueueCroppedCopy: () => Promise<void>;
+  onSaveCroppedCopy: () => Promise<void>;
+  onOverwriteCrop: () => Promise<void>;
+}) {
+  const isCropMode = useViewerStore((state) => state.isCropMode);
+  const cropRect = useViewerStore((state) => state.cropRect);
+  const pendingCropPreview = useViewerStore((state) => state.pendingCropPreview);
+  const cropAspectRatio = useViewerStore((state) => state.cropAspectRatio);
+  const setCropAspectRatio = useViewerStore((state) => state.setCropAspectRatio);
+  const resetCrop = useViewerStore((state) => state.resetCrop);
+  const applyCropPreview = useViewerStore((state) => state.applyCropPreview);
+  const clearCropPreview = useViewerStore((state) => state.clearCropPreview);
+
+  if (!isCropMode && !pendingCropPreview) {
+    return null;
+  }
+
+  const canPreviewCrop = isCropMode && cropRect !== null;
+
+  return (
+    <>
+      <div className="control-divider" />
+      <details className="crop-actions-menu" ref={menuRef}>
+        <summary
+          className={`control-btn control-btn--text has-tooltip ${isCropMode ? 'active' : ''}`}
+          data-tooltip="Crop actions"
+          title="Crop actions"
+          aria-label="Crop actions"
+          id="btn-crop-actions"
+        >
+          Crop
+        </summary>
+        <div className="crop-actions-panel">
+          <label className="crop-actions-field">
+            <span>Aspect</span>
+            <select
+              className="crop-aspect-select"
+              aria-label="Crop aspect ratio"
+              value={cropAspectRatio}
+              onChange={(event) =>
+                setCropAspectRatio(event.target.value as 'free' | '1:1' | '4:3' | '3:2' | '16:9')
+              }
+              disabled={!isCropMode}
+            >
+              <option value="free">Free</option>
+              <option value="1:1">1:1</option>
+              <option value="4:3">4:3</option>
+              <option value="3:2">3:2</option>
+              <option value="16:9">16:9</option>
+            </select>
+          </label>
+          {isCropMode && (
+            <SmartCropControls currentImagePath={currentImagePath} isCropMode={isCropMode} />
+          )}
+          <div className="crop-actions-grid">
+            <button
+              className="setting-button-secondary"
+              onClick={resetCrop}
+              aria-label="Reset crop"
+              id="btn-crop-reset"
+              type="button"
+            >
+              Reset
+            </button>
+            {isCropMode ? (
+              <button
+                className="setting-button-primary"
+                onClick={applyCropPreview}
+                aria-label="Preview crop"
+                id="btn-crop-preview"
+                disabled={!canPreviewCrop}
+                type="button"
+              >
+                Preview
+              </button>
+            ) : (
+              <button
+                className="setting-button-secondary"
+                onClick={clearCropPreview}
+                aria-label="Clear crop preview"
+                id="btn-crop-clear-preview"
+                type="button"
+              >
+                Clear
+              </button>
+            )}
+            {isCropMode && (
+              <button
+                className="setting-button-secondary"
+                onClick={() => void onQueueCroppedCopy()}
+                aria-label="Queue cropped copy"
+                id="btn-crop-queue-copy"
+                disabled={!cropRect}
+                type="button"
+              >
+                Queue
+              </button>
+            )}
+            {isCropMode && (
+              <button
+                className="setting-button-primary"
+                onClick={() => void onSaveCroppedCopy()}
+                aria-label="Save cropped copy"
+                id="btn-crop-save-copy"
+                disabled={!cropRect}
+                type="button"
+              >
+                Save
+              </button>
+            )}
+            {isCropMode && (
+              <button
+                className="setting-button-secondary crop-actions-danger"
+                onClick={() => void onOverwriteCrop()}
+                aria-label="Overwrite original with crop"
+                id="btn-crop-overwrite"
+                disabled={!cropRect}
+                type="button"
+              >
+                Overwrite
+              </button>
+            )}
+          </div>
+        </div>
+      </details>
+    </>
+  );
+}
+
 /** Top bar and navigation overlay controls */
 // fallow-ignore-next-line complexity -- viewer chrome orchestration boundary
 export function ViewerChrome({
@@ -247,36 +695,22 @@ export function ViewerChrome({
   const isFullscreen = useViewerStore((state) => state.isFullscreen);
   const isSlideshowActive = useViewerStore((state) => state.isSlideshowActive);
   const isSlideshowPaused = useViewerStore((state) => state.isSlideshowPaused);
-  const zoomMode = useViewerStore((state) => state.zoomMode);
-  const zoomLevel = useViewerStore((state) => state.zoomLevel);
   const isFolderScanning = useViewerStore((state) => state.isFolderScanning);
   const curationFilter = useViewerStore((state) => state.curationFilter);
   const markedPaths = useViewerStore((state) => state.markedPaths);
   const setFullscreen = useViewerStore((state) => state.setFullscreen);
   const setShowSettings = useViewerStore((state) => state.setShowSettings);
-  const setZoomMode = useViewerStore((state) => state.setZoomMode);
-  const resetZoom = useViewerStore((state) => state.resetZoom);
   const setCurationFilter = useViewerStore((state) => state.setCurationFilter);
-  const zoomIn = useViewerStore((state) => state.zoomIn);
-  const zoomOut = useViewerStore((state) => state.zoomOut);
-  const imageSmoothing = useViewerStore((state) => state.imageSmoothing);
-  const imageSharpening = useViewerStore((state) => state.imageSharpening);
   const rotation = useViewerStore((state) => state.rotation);
   const isCropMode = useViewerStore((state) => state.isCropMode);
-  const cropRect = useViewerStore((state) => state.cropRect);
   const pendingCropPreview = useViewerStore((state) => state.pendingCropPreview);
   const pendingEditsByPath = useViewerStore((state) => state.pendingEditsByPath);
-  const cropAspectRatio = useViewerStore((state) => state.cropAspectRatio);
   const viewMode = useViewerStore((state) => state.viewMode);
   const setViewMode = useViewerStore((state) => state.setViewMode);
   const enterCompareMode = useViewerStore((state) => state.enterCompareMode);
   const exitCompareMode = useViewerStore((state) => state.exitCompareMode);
   const enterCropMode = useViewerStore((state) => state.enterCropMode);
   const exitCropMode = useViewerStore((state) => state.exitCropMode);
-  const isCompareZoomLocked = useViewerStore((state) => state.isCompareZoomLocked);
-  const setCropAspectRatio = useViewerStore((state) => state.setCropAspectRatio);
-  const resetCrop = useViewerStore((state) => state.resetCrop);
-  const applyCropPreview = useViewerStore((state) => state.applyCropPreview);
   const clearCropPreview = useViewerStore((state) => state.clearCropPreview);
   const clearPendingEdits = useViewerStore((state) => state.clearPendingEdits);
   const commitPendingEdits = useViewerStore((state) => state.commitPendingEdits);
@@ -284,15 +718,11 @@ export function ViewerChrome({
   const markAllVisibleImages = useViewerStore((state) => state.markAllVisibleImages);
   const setCurrentIndex = useViewerStore((state) => state.setCurrentIndex);
   const setMarkedPaths = useViewerStore((state) => state.setMarkedPaths);
-  const setCompareZoomLocked = useViewerStore((state) => state.setCompareZoomLocked);
   const removeImagesByPaths = useViewerStore((state) => state.removeImagesByPaths);
   const curationByPath = useCurationStore((state) => state.curationByPath);
   const toggleFavorite = useCurationStore((state) => state.toggleFavorite);
   const setRating = useCurationStore((state) => state.setRating);
   const enqueueEditJob = useEditQueueStore((state) => state.enqueueJob);
-  const editQueueActiveCount = useEditQueueStore((state) => state.summary.activeCount);
-  const editQueueFailedCount = useEditQueueStore((state) => state.summary.failedCount);
-  const editQueueIsRunning = useEditQueueStore((state) => state.isRunning);
   const quickDestinations = useSettingsStore((state) => state.settings.quickDestinations);
   const recentFolders = useSettingsStore((state) => state.settings.recentFolders);
   const savedViewPresets = useSettingsStore((state) => state.settings.savedViewPresets);
@@ -360,8 +790,20 @@ export function ViewerChrome({
   const cropActionsMenuRef = useRef<HTMLDetailsElement | null>(null);
   const compactBottomMenuRef = useRef<HTMLDetailsElement | null>(null);
   const slideshowOptionsMenuRef = useRef<HTMLDetailsElement | null>(null);
+  const projectorPromptRef = useRef<HTMLDivElement | null>(null);
   const shouldUseCompactBottomControls = useMediaQuery(COMPACT_BOTTOM_CONTROLS_QUERY);
   const shouldMoveRotateControls = useMediaQuery(COMPACT_ROTATE_CONTROLS_QUERY);
+
+  const dismissProjectorGridPrompt = useCallback(() => {
+    setShowProjectorGridPrompt(false);
+    setSkipProjectorGridPrompt(false);
+  }, []);
+
+  useModalFocusTrap({
+    isOpen: showProjectorGridPrompt,
+    containerRef: projectorPromptRef,
+    onClose: dismissProjectorGridPrompt,
+  });
 
   useEffect(() => {
     const handler = () => setShowExif((value) => !value);
@@ -712,7 +1154,6 @@ export function ViewerChrome({
   const canSaveRotation = canSaveRotationForPath(currentImagePath);
   const canEnterCompareMode = images.length > 1;
   const cropDisabledByRotation = rotation !== 0 || viewMode === 'compare';
-  const canPreviewCrop = isCropMode && cropRect !== null;
   const canStartSlideshow = images.length > 1;
   const currentPendingEdit = currentImagePath ? pendingEditsByPath[currentImagePath] : undefined;
   const hasPendingEdits = Boolean(currentPendingEdit);
@@ -964,7 +1405,8 @@ export function ViewerChrome({
   };
 
   const prepareCroppedCopy = async (): Promise<PreparedCroppedCopy | null> => {
-    const effectiveCropRect = cropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
+    const liveCropRect = useViewerStore.getState().cropRect;
+    const effectiveCropRect = liveCropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
     if (!currentImagePath || !effectiveCropRect) {
       return null;
     }
@@ -1054,7 +1496,8 @@ export function ViewerChrome({
   };
 
   const handleOverwriteCrop = async () => {
-    const effectiveCropRect = cropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
+    const liveCropRect = useViewerStore.getState().cropRect;
+    const effectiveCropRect = liveCropRect ?? currentPendingEdit?.cropRect ?? pendingCropPreview;
     if (!currentImagePath || !effectiveCropRect) {
       return;
     }
@@ -1153,73 +1596,6 @@ export function ViewerChrome({
       await commitPendingEdits(currentImagePath);
     }
   };
-
-  const getZoomDisplay = () => {
-    if (zoomMode === 'fit') return 'Fit';
-    if (zoomMode === 'fill') return 'Fill';
-    if (zoomMode === 'actual') return '100%';
-    return `${Math.round(zoomLevel * 100)}%`;
-  };
-
-  const zoomPointerActivationRef = useRef<ZoomControlActionId | null>(null);
-
-  const stopZoomControlPointerDown = useCallback((event: ReactPointerEvent<HTMLButtonElement>) => {
-    zoomPointerActivationRef.current = null;
-    event.stopPropagation();
-  }, []);
-
-  const activateZoomControl = useCallback((actionId: ZoomControlActionId, action: () => void) => {
-    if (zoomPointerActivationRef.current === actionId) {
-      return;
-    }
-
-    zoomPointerActivationRef.current = actionId;
-    action();
-
-    window.setTimeout(() => {
-      if (zoomPointerActivationRef.current === actionId) {
-        zoomPointerActivationRef.current = null;
-      }
-    }, ZOOM_CONTROL_DUPLICATE_GUARD_MS);
-  }, []);
-
-  const activateZoomControlOnPointerUp = useCallback(
-    (actionId: ZoomControlActionId, action: () => void) =>
-      (event: ReactPointerEvent<HTMLButtonElement>) => {
-        if (!event.pointerType) {
-          return;
-        }
-
-        event.preventDefault();
-        event.stopPropagation();
-        activateZoomControl(actionId, action);
-      },
-    [activateZoomControl]
-  );
-
-  const activateZoomControlOnMouseUp = useCallback(
-    (actionId: ZoomControlActionId, action: () => void) =>
-      (event: ReactMouseEvent<HTMLButtonElement>) => {
-        event.preventDefault();
-        event.stopPropagation();
-        activateZoomControl(actionId, action);
-      },
-    [activateZoomControl]
-  );
-
-  const activateZoomControlOnClick = useCallback(
-    (actionId: ZoomControlActionId, action: () => void) =>
-      (event: ReactMouseEvent<HTMLButtonElement>) => {
-        if (zoomPointerActivationRef.current === actionId) {
-          zoomPointerActivationRef.current = null;
-          return;
-        }
-
-        event.stopPropagation();
-        action();
-      },
-    []
-  );
 
   if (!currentImagePath) return null;
 
@@ -2098,8 +2474,23 @@ export function ViewerChrome({
       <LongPressIndicator feedback={longPressFeedback} />
 
       {showProjectorGridPrompt && (
-        <div className="projector-grid-prompt-overlay" role="presentation">
-          <div className="projector-grid-prompt" role="dialog" aria-label="Projector mode setup">
+        <div
+          className="projector-grid-prompt-overlay"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              dismissProjectorGridPrompt();
+            }
+          }}
+        >
+          <div
+            ref={projectorPromptRef}
+            className="projector-grid-prompt"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Projector mode setup"
+            tabIndex={-1}
+          >
             <div className="projector-grid-prompt-header">
               <h3>Projector mode works best with grid view</h3>
             </div>
@@ -2310,49 +2701,7 @@ export function ViewerChrome({
 
         <div className="control-divider" />
 
-        <button
-          className="control-btn has-tooltip"
-          onPointerDown={stopZoomControlPointerDown}
-          onPointerUp={activateZoomControlOnPointerUp('zoom-out', zoomOut)}
-          onMouseUp={activateZoomControlOnMouseUp('zoom-out', zoomOut)}
-          onClick={activateZoomControlOnClick('zoom-out', zoomOut)}
-          data-tooltip="Zoom out (-)"
-          title="Zoom out (-)"
-          aria-label="Zoom out"
-          id="btn-zoom-out"
-          type="button"
-        >
-          <ToolbarIcon name="zoomOut" />
-        </button>
-
-        <button
-          className="zoom-display zoom-display--button has-tooltip"
-          onPointerDown={stopZoomControlPointerDown}
-          onPointerUp={activateZoomControlOnPointerUp('zoom-reset', resetZoom)}
-          onMouseUp={activateZoomControlOnMouseUp('zoom-reset', resetZoom)}
-          onClick={activateZoomControlOnClick('zoom-reset', resetZoom)}
-          data-tooltip="Recenter and fit"
-          title="Recenter and fit"
-          aria-label="Reset zoom to fit"
-          type="button"
-        >
-          {getZoomDisplay()}
-        </button>
-
-        <button
-          className="control-btn has-tooltip"
-          onPointerDown={stopZoomControlPointerDown}
-          onPointerUp={activateZoomControlOnPointerUp('zoom-in', zoomIn)}
-          onMouseUp={activateZoomControlOnMouseUp('zoom-in', zoomIn)}
-          onClick={activateZoomControlOnClick('zoom-in', zoomIn)}
-          data-tooltip="Zoom in (+)"
-          title="Zoom in (+)"
-          aria-label="Zoom in"
-          id="btn-zoom-in"
-          type="button"
-        >
-          <ToolbarIcon name="zoomIn" />
-        </button>
+        <ZoomControls />
 
         {shouldMoveRotateControls ? (
           <div className="control-divider" />
@@ -2420,27 +2769,7 @@ export function ViewerChrome({
           <div className="control-divider control-divider--rotate-end" />
         )}
 
-        <button
-          className={`control-btn has-tooltip ${zoomMode === 'fit' ? 'active' : ''}`}
-          onClick={resetZoom}
-          data-tooltip="Recenter and fit (0)"
-          title="Recenter and fit (0)"
-          aria-label="Recenter and fit"
-          id="btn-zoom-fit"
-        >
-          <ToolbarIcon name="fit" />
-        </button>
-
-        <button
-          className={`control-btn control-btn--text has-tooltip ${zoomMode === 'actual' ? 'active' : ''}`}
-          onClick={() => setZoomMode('actual')}
-          data-tooltip="Actual size (1)"
-          title="Actual size (1)"
-          aria-label="Actual size"
-          id="btn-zoom-actual"
-        >
-          1:1
-        </button>
+        <ZoomModeButtons />
 
         {viewMode === 'viewer' && !isCropMode && (
           <button
@@ -2474,200 +2803,29 @@ export function ViewerChrome({
           </button>
         )}
 
-        {viewMode === 'compare' && (
-          <button
-            className={`control-btn control-btn--text has-tooltip ${isCompareZoomLocked ? 'active' : ''}`}
-            onClick={() => setCompareZoomLocked(!isCompareZoomLocked)}
-            data-tooltip={
-              isCompareZoomLocked
-                ? 'Unlock compare zoom while switching images'
-                : 'Lock compare zoom while switching images'
-            }
-            title={
-              isCompareZoomLocked
-                ? 'Unlock compare zoom while switching images'
-                : 'Lock compare zoom while switching images'
-            }
-            aria-label={isCompareZoomLocked ? 'Unlock compare zoom' : 'Lock compare zoom'}
-            id="btn-compare-zoom-lock"
-            type="button"
-          >
-            <ToolbarIcon name="pin" />
-            <span className="sr-only">
-              {isCompareZoomLocked ? 'Unlock compare zoom' : 'Lock compare zoom'}
-            </span>
-          </button>
-        )}
+        {viewMode === 'compare' && <CompareZoomLockButton />}
 
-        <details
-          ref={qualityMenuRef}
-          className="quality-menu"
-          onToggle={(event) => setIsQualityMenuOpen(event.currentTarget.open)}
-        >
-          <summary
-            className={`control-btn control-btn--text has-tooltip ${imageSmoothing > 0 || imageSharpening > 0 ? 'active' : ''}`}
-            onClick={(event) => {
-              const details = event.currentTarget.parentElement as HTMLDetailsElement | null;
-              setIsQualityMenuOpen(!details?.open);
-            }}
-            data-tooltip="Scaled export quality"
-            title="Scaled export quality"
-            aria-label="Scaled export quality"
-            id="btn-quality-panel"
-          >
-            HQ
-          </summary>
-          {isQualityMenuOpen && (
-            <LazySurface
-              label="Scaled export"
-              loader={loadQualityExportMenu}
-              props={{
-                currentImagePath,
-                onQueueOpened: () => setIsEditQueuePanelOpen(true),
-              }}
-            />
-          )}
-        </details>
+        <QualityMenuTrigger
+          menuRef={qualityMenuRef}
+          isOpen={isQualityMenuOpen}
+          onToggleOpen={setIsQualityMenuOpen}
+          currentImagePath={currentImagePath}
+          onQueueOpened={() => setIsEditQueuePanelOpen(true)}
+        />
 
-        <details
-          className="edit-queue-menu"
-          ref={editQueueMenuRef}
-          open={isEditQueuePanelOpen}
-          onToggle={(event) => setIsEditQueuePanelOpen(event.currentTarget.open)}
-        >
-          <summary
-            className={`control-btn control-btn--text has-tooltip ${
-              editQueueIsRunning || editQueueActiveCount > 0 || editQueueFailedCount > 0
-                ? 'active'
-                : ''
-            }`}
-            data-tooltip="Editing queue"
-            title="Editing queue"
-            aria-label="Editing queue"
-            id="btn-edit-queue"
-          >
-            Queue
-            {editQueueActiveCount > 0
-              ? ` ${editQueueActiveCount}`
-              : editQueueFailedCount > 0
-                ? ` !${editQueueFailedCount}`
-                : ''}
-          </summary>
-          {isEditQueuePanelOpen && (
-            <LazySurface label="Editing queue" loader={loadEditQueuePanel} props={{}} />
-          )}
-        </details>
+        <EditQueueMenuTrigger
+          menuRef={editQueueMenuRef}
+          isOpen={isEditQueuePanelOpen}
+          onToggleOpen={setIsEditQueuePanelOpen}
+        />
 
-        {(isCropMode || pendingCropPreview) && (
-          <>
-            <div className="control-divider" />
-            <details className="crop-actions-menu" ref={cropActionsMenuRef}>
-              <summary
-                className={`control-btn control-btn--text has-tooltip ${isCropMode ? 'active' : ''}`}
-                data-tooltip="Crop actions"
-                title="Crop actions"
-                aria-label="Crop actions"
-                id="btn-crop-actions"
-              >
-                Crop
-              </summary>
-              <div className="crop-actions-panel">
-                <label className="crop-actions-field">
-                  <span>Aspect</span>
-                  <select
-                    className="crop-aspect-select"
-                    aria-label="Crop aspect ratio"
-                    value={cropAspectRatio}
-                    onChange={(event) =>
-                      setCropAspectRatio(
-                        event.target.value as 'free' | '1:1' | '4:3' | '3:2' | '16:9'
-                      )
-                    }
-                    disabled={!isCropMode}
-                  >
-                    <option value="free">Free</option>
-                    <option value="1:1">1:1</option>
-                    <option value="4:3">4:3</option>
-                    <option value="3:2">3:2</option>
-                    <option value="16:9">16:9</option>
-                  </select>
-                </label>
-                {isCropMode && (
-                  <SmartCropControls currentImagePath={currentImagePath} isCropMode={isCropMode} />
-                )}
-                <div className="crop-actions-grid">
-                  <button
-                    className="setting-button-secondary"
-                    onClick={resetCrop}
-                    aria-label="Reset crop"
-                    id="btn-crop-reset"
-                    type="button"
-                  >
-                    Reset
-                  </button>
-                  {isCropMode ? (
-                    <button
-                      className="setting-button-primary"
-                      onClick={applyCropPreview}
-                      aria-label="Preview crop"
-                      id="btn-crop-preview"
-                      disabled={!canPreviewCrop}
-                      type="button"
-                    >
-                      Preview
-                    </button>
-                  ) : (
-                    <button
-                      className="setting-button-secondary"
-                      onClick={clearCropPreview}
-                      aria-label="Clear crop preview"
-                      id="btn-crop-clear-preview"
-                      type="button"
-                    >
-                      Clear
-                    </button>
-                  )}
-                  {isCropMode && (
-                    <button
-                      className="setting-button-secondary"
-                      onClick={() => void handleQueueCroppedCopy()}
-                      aria-label="Queue cropped copy"
-                      id="btn-crop-queue-copy"
-                      disabled={!cropRect}
-                      type="button"
-                    >
-                      Queue
-                    </button>
-                  )}
-                  {isCropMode && (
-                    <button
-                      className="setting-button-primary"
-                      onClick={() => void handleSaveCroppedCopy()}
-                      aria-label="Save cropped copy"
-                      id="btn-crop-save-copy"
-                      disabled={!cropRect}
-                      type="button"
-                    >
-                      Save
-                    </button>
-                  )}
-                  {isCropMode && (
-                    <button
-                      className="setting-button-secondary crop-actions-danger"
-                      onClick={() => void handleOverwriteCrop()}
-                      aria-label="Overwrite original with crop"
-                      id="btn-crop-overwrite"
-                      disabled={!cropRect}
-                      type="button"
-                    >
-                      Overwrite
-                    </button>
-                  )}
-                </div>
-              </div>
-            </details>
-          </>
-        )}
+        <CropActionsMenu
+          menuRef={cropActionsMenuRef}
+          currentImagePath={currentImagePath}
+          onQueueCroppedCopy={handleQueueCroppedCopy}
+          onSaveCroppedCopy={() => handleSaveCroppedCopy()}
+          onOverwriteCrop={handleOverwriteCrop}
+        />
 
         {shouldUseCompactBottomControls ? (
           <details

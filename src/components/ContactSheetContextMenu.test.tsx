@@ -277,4 +277,42 @@ describe('ContactSheetContextMenu', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close actions menu' }));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it('clamps to all four viewport edges and blocks native right-click context menus', () => {
+    const parentContextMenu = vi.fn();
+    render(
+      <div onContextMenu={parentContextMenu}>
+        <ContactSheetContextMenu
+          x={-40}
+          y={-20}
+          fileName="edge.jpg"
+          isMarked={false}
+          isFavorite={false}
+          bulkTargetCount={1}
+          onClose={vi.fn()}
+          onQuickPreview={vi.fn()}
+          onOpenInViewer={vi.fn()}
+          onCopyImage={vi.fn()}
+          onCopyFullPath={vi.fn()}
+          onCopyFilename={vi.fn()}
+          onToggleMark={vi.fn()}
+          onToggleFavorite={vi.fn()}
+          onRevealInExplorer={vi.fn()}
+          onOpenInEditor={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      </div>
+    );
+
+    const menu = screen.getByRole('menu', { name: 'Actions for edge.jpg' });
+    expect(parseFloat(menu.style.left)).toBeGreaterThanOrEqual(8);
+    expect(parseFloat(menu.style.top)).toBeGreaterThanOrEqual(8);
+    expect(menu.style.maxWidth).toContain('100vw');
+    expect(menu.style.maxHeight).toContain('100vh');
+
+    const contextEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    menu.dispatchEvent(contextEvent);
+    expect(contextEvent.defaultPrevented).toBe(true);
+    expect(parentContextMenu).not.toHaveBeenCalled();
+  });
 });

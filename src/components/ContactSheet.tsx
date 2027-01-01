@@ -1,10 +1,12 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type UIEvent,
@@ -345,6 +347,205 @@ function mapFaceResults(
   };
 }
 
+interface ContactSheetTileProps {
+  result: ContactSheetSearchResult;
+  resultIndex: number;
+  thumbnailUrl: string | undefined;
+  isActive: boolean;
+  isSelected: boolean;
+  isMarked: boolean;
+  isFavorite: boolean;
+  rating: number;
+  tabIndex: 0 | -1;
+  burstBadgeClass: string | null;
+  burstBadgeLabel: string | null;
+  similarityScore: number | undefined;
+  duplicateCluster: DuplicateClusterTileInfo | undefined;
+  autoTag: AutoTagScore | undefined;
+  bestShotScore: BestShotScore | undefined;
+  faceAnalysis: ImageFaceAnalysis | undefined;
+  onTileClick: (
+    event: MouseEvent<HTMLButtonElement>,
+    resultIndex: number,
+    result: ContactSheetSearchResult
+  ) => void;
+  onTileDoubleClick: (
+    event: MouseEvent<HTMLButtonElement>,
+    result: ContactSheetSearchResult
+  ) => void;
+  onTileContextMenu: (
+    event: MouseEvent<HTMLButtonElement>,
+    result: ContactSheetSearchResult
+  ) => void;
+  onTileKeyDown: (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    resultIndex: number,
+    result: ContactSheetSearchResult
+  ) => void;
+}
+
+function ContactSheetTileAiBadges({
+  similarityScore,
+  duplicateCluster,
+  autoTag,
+  bestShotScore,
+  faceAnalysis,
+}: Pick<
+  ContactSheetTileProps,
+  'similarityScore' | 'duplicateCluster' | 'autoTag' | 'bestShotScore' | 'faceAnalysis'
+>) {
+  return (
+    <>
+      {similarityScore !== undefined && (
+        <span
+          className="grid-similarity-badge"
+          title={`Similarity: ${formatSimilarityPercent(similarityScore)}`}
+        >
+          {formatSimilarityPercent(similarityScore)}
+        </span>
+      )}
+      {duplicateCluster && (
+        <span
+          className={`grid-similarity-badge ${duplicateCluster.isBest ? 'grid-duplicate-badge--best' : ''}`}
+          title={
+            duplicateCluster.isBest
+              ? `Cluster #${duplicateCluster.clusterId} sharpest photo`
+              : `Cluster #${duplicateCluster.clusterId} near-duplicate`
+          }
+        >
+          {formatDuplicateBadgeLabel(duplicateCluster)}
+        </span>
+      )}
+      {autoTag && (
+        <span
+          className="grid-similarity-badge grid-autotag-badge"
+          title={`AI tag: ${formatAutoTagBadgeLabel(autoTag)}`}
+        >
+          {formatAutoTagBadgeLabel(autoTag)}
+        </span>
+      )}
+      {bestShotScore && (
+        <span
+          className={`grid-similarity-badge grid-bestshot-badge ${bestShotScore.rank === 1 ? 'grid-bestshot-badge--top' : ''}`}
+          title={`Best shot rank #${bestShotScore.rank} (aesthetic ${formatSimilarityPercent(bestShotScore.aestheticScore)}, sharpness ${formatSimilarityPercent(bestShotScore.sharpnessScore)})`}
+        >
+          {formatBestShotBadgeLabel(bestShotScore)}
+        </span>
+      )}
+      {faceAnalysis && faceAnalysis.faceCount > 0 && (
+        <span
+          className={`grid-similarity-badge grid-face-badge ${
+            isFaceAnalysisSharp(faceAnalysis) ? 'grid-face-badge--sharp' : 'grid-face-badge--soft'
+          }`}
+          title={`Detected ${faceAnalysis.faceCount} ${
+            faceAnalysis.faceCount === 1 ? 'face' : 'faces'
+          } · best face sharpness ${Math.round(faceAnalysis.bestFaceSharpness)}`}
+        >
+          {formatFaceBadgeLabel(faceAnalysis)}
+        </span>
+      )}
+    </>
+  );
+}
+
+const ContactSheetTile = memo(function ContactSheetTile({
+  result,
+  resultIndex,
+  thumbnailUrl,
+  isActive,
+  isSelected,
+  isMarked,
+  isFavorite,
+  rating,
+  tabIndex,
+  burstBadgeClass,
+  burstBadgeLabel,
+  similarityScore,
+  duplicateCluster,
+  autoTag,
+  bestShotScore,
+  faceAnalysis,
+  onTileClick,
+  onTileDoubleClick,
+  onTileContextMenu,
+  onTileKeyDown,
+}: ContactSheetTileProps) {
+  const { image } = result;
+  const accessibleStates = [
+    isMarked ? 'Marked' : 'Not marked',
+    isSelected ? 'Selected' : '',
+    isActive ? 'Current image' : '',
+    isFavorite ? 'Favourite' : '',
+  ].filter(Boolean);
+
+  return (
+    <button
+      className={`grid-item ${isActive ? 'active' : ''} ${isSelected ? 'selected' : ''} ${isMarked ? 'marked' : ''}`}
+      onClick={(event) => onTileClick(event, resultIndex, result)}
+      onDoubleClick={(event) => onTileDoubleClick(event, result)}
+      onContextMenu={(event) => onTileContextMenu(event, result)}
+      onKeyDown={(event) => onTileKeyDown(event, resultIndex, result)}
+      data-image-path={image.path}
+      role="gridcell"
+      aria-label={image.file_name}
+      aria-description={accessibleStates.join('. ')}
+      aria-selected={isSelected}
+      aria-current={isActive ? 'true' : undefined}
+      tabIndex={tabIndex}
+      type="button"
+      title={image.file_name}
+    >
+      <div className="grid-thumbnail-wrapper">
+        {isMarked && (
+          <span className="grid-mark-badge" aria-hidden="true">
+            ✓
+          </span>
+        )}
+        {(isFavorite || rating > 0) && (
+          <div className="grid-curation-badges" aria-hidden="true">
+            {isFavorite && <span className="grid-curation-badge favorite">★</span>}
+            {rating > 0 && <span className="grid-curation-badge rating">{rating}</span>}
+          </div>
+        )}
+        {burstBadgeLabel && burstBadgeClass && (
+          <span className={burstBadgeClass} aria-hidden="true">
+            {burstBadgeLabel}
+          </span>
+        )}
+        <ContactSheetTileAiBadges
+          similarityScore={similarityScore}
+          duplicateCluster={duplicateCluster}
+          autoTag={autoTag}
+          bestShotScore={bestShotScore}
+          faceAnalysis={faceAnalysis}
+        />
+        {thumbnailUrl ? (
+          <img src={thumbnailUrl} alt="" decoding="async" draggable={false} />
+        ) : (
+          <div className="grid-placeholder" />
+        )}
+      </div>
+      <div className="grid-label" title={image.file_name}>
+        {image.file_name}
+      </div>
+    </button>
+  );
+});
+
+function resolveBurstBadgeProps(
+  enabled: boolean,
+  hasGroup: boolean,
+  isSharpest: boolean
+): { badgeClass: string | null; badgeLabel: string | null } {
+  if (!enabled || !hasGroup) {
+    return { badgeClass: null, badgeLabel: null };
+  }
+  return {
+    badgeClass: `burst-badge grid-burst-badge ${isSharpest ? 'sharpest' : 'grouped'}`,
+    badgeLabel: isSharpest ? 'Sharpest' : 'Burst',
+  };
+}
+
 /**
  * A full-screen grid view of all images in the current folder.
  * Windowed rendering keeps large folders responsive.
@@ -443,6 +644,7 @@ export function ContactSheet({
   const selectedPathsRef = useRef<string[]>([]);
   const lastSelectedIndexRef = useRef<number | null>(null);
   const marqueeSessionRef = useRef<MarqueeDragSession | null>(null);
+  const marqueeMoveRafRef = useRef<number | null>(null);
   const marqueeAutoScrollRafRef = useRef<number | null>(null);
   const marqueeCleanupListenersRef = useRef<(() => void) | null>(null);
   const suppressClickCleanupRef = useRef<(() => void) | null>(null);
@@ -841,7 +1043,7 @@ export function ContactSheet({
     columns,
     contentWidth,
     gridThumbnailSize,
-    layout,
+    layout.rowPitch,
     resultIndexByPath,
     searchResults.length,
     viewportHeight,
@@ -1059,6 +1261,10 @@ export function ContactSheet({
     ) => {
       const session = marqueeSessionRef.current;
       marqueeSessionRef.current = null;
+      if (marqueeMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(marqueeMoveRafRef.current);
+        marqueeMoveRafRef.current = null;
+      }
       stopMarqueeAutoScroll();
       marqueeCleanupListenersRef.current?.();
       marqueeCleanupListenersRef.current = null;
@@ -1182,7 +1388,7 @@ export function ContactSheet({
 
   const handleContentPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     clearSuppressedClick();
-    if (event.button !== 0 || event.isPrimary === false) {
+    if (event.button !== 0 || event.isPrimary === false || event.pointerType === 'touch') {
       return;
     }
 
@@ -1247,14 +1453,31 @@ export function ContactSheet({
         }
         session.active = true;
         window.getSelection?.()?.removeAllRanges?.();
+        updateMarqueeSelection(session);
+        startMarqueeAutoScrollIfNeeded();
+        return;
       }
-      updateMarqueeSelection(session);
-      startMarqueeAutoScrollIfNeeded();
+      if (marqueeMoveRafRef.current === null) {
+        marqueeMoveRafRef.current = window.requestAnimationFrame(() => {
+          marqueeMoveRafRef.current = null;
+          if (marqueeSessionRef.current === session && session.active) {
+            updateMarqueeSelection(session);
+            startMarqueeAutoScrollIfNeeded();
+          }
+        });
+      }
     };
 
     const handlePointerUp = (upEvent: PointerEvent) => {
       if (upEvent.pointerId !== session.pointerId) {
         return;
+      }
+      if (marqueeMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(marqueeMoveRafRef.current);
+        marqueeMoveRafRef.current = null;
+        if (session.active) {
+          updateMarqueeSelection(session);
+        }
       }
       endMarqueeSession({ suppressClick: session.active });
     };
@@ -1921,8 +2144,8 @@ export function ContactSheet({
     if (imageIndex >= 0 && images[imageIndex]) {
       return {
         result: { image: images[imageIndex], sourceIndex: imageIndex },
-        resultIndex: imageIndex,
-        totalResults: images.length,
+        resultIndex: -1,
+        totalResults: searchResults.length,
       };
     }
     return null;
@@ -1947,10 +2170,15 @@ export function ContactSheet({
 
   const handleStepQuickPreview = useCallback(
     (direction: -1 | 1) => {
-      if (!quickPreviewResolution) {
+      if (!quickPreviewResolution || searchResults.length === 0) {
         return;
       }
-      const nextIndex = quickPreviewResolution.resultIndex + direction;
+      const nextIndex =
+        quickPreviewResolution.resultIndex >= 0
+          ? quickPreviewResolution.resultIndex + direction
+          : direction > 0
+            ? 0
+            : searchResults.length - 1;
       const nextResult = searchResults[nextIndex];
       if (!nextResult) {
         return;
@@ -2138,6 +2366,67 @@ export function ContactSheet({
     setCurrentIndex,
     tileContextMenu,
   ]);
+
+  const tileHandlersRef = useRef({
+    onClick: handleGridItemClick,
+    onDoubleClick: handleGridItemDoubleClick,
+    onContextMenu: handleGridItemContextMenu,
+    onSelect: handleSelect,
+  });
+  tileHandlersRef.current = {
+    onClick: handleGridItemClick,
+    onDoubleClick: handleGridItemDoubleClick,
+    onContextMenu: handleGridItemContextMenu,
+    onSelect: handleSelect,
+  };
+
+  const handleMemoTileClick = useCallback(
+    (
+      event: MouseEvent<HTMLButtonElement>,
+      resultIndex: number,
+      result: ContactSheetSearchResult
+    ) => {
+      tileHandlersRef.current.onClick(event, resultIndex, result);
+    },
+    []
+  );
+
+  const handleMemoTileDoubleClick = useCallback(
+    (event: MouseEvent<HTMLButtonElement>, result: ContactSheetSearchResult) => {
+      tileHandlersRef.current.onDoubleClick(event, result);
+    },
+    []
+  );
+
+  const handleMemoTileContextMenu = useCallback(
+    (event: MouseEvent<HTMLButtonElement>, result: ContactSheetSearchResult) => {
+      tileHandlersRef.current.onContextMenu(event, result);
+    },
+    []
+  );
+
+  const handleMemoTileKeyDown = useCallback(
+    (
+      event: ReactKeyboardEvent<HTMLButtonElement>,
+      resultIndex: number,
+      result: ContactSheetSearchResult
+    ) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        tileHandlersRef.current.onSelect(result);
+      } else if (event.key === ' ') {
+        event.preventDefault();
+        event.stopPropagation();
+        setSelectedPaths((current) => toggleSelectionPath(current, result.image.path));
+        setLastSelectedIndex(resultIndex);
+      }
+    },
+    []
+  );
+
+  const focusableTilePath =
+    searchResults[currentResultIndex]?.image.path ?? displayedImages[0]?.path;
 
   return (
     <div className="contact-sheet-overlay" ref={contactSheetRootRef}>
@@ -2770,145 +3059,56 @@ export function ContactSheet({
             {visibleRange.topHeight > 0 && (
               <div className="grid-spacer" style={{ height: visibleRange.topHeight }} />
             )}
-            {/* fallow-ignore-next-line complexity -- virtualized grid rendering boundary */}
             {visibleResults.map((result, visibleIndex) => {
               const resultIndex = visibleRange.startIndex + visibleIndex;
               const { image } = result;
-              const isActive = image.path === currentImagePath && currentResultIndex >= 0;
-              const url = getCachedThumbnail({
-                path: image.path,
-                sizeBytes: image.size_bytes,
-                modifiedAt: image.modified_at,
-              });
               const curation = curationByPath[image.path];
-              const isFavorite = Boolean(curation?.favorite);
-              const isMarked = markedPathSet.has(normalizeContactSheetPath(image.path));
-              const rating = curation?.rating ?? 0;
-              const accessibleStates = [
-                isMarked ? 'Marked' : 'Not marked',
-                selectedPathSet.has(image.path) ? 'Selected' : '',
-                isActive ? 'Current image' : '',
-                isFavorite ? 'Favourite' : '',
-              ].filter(Boolean);
+              const burstBadge = resolveBurstBadgeProps(
+                burstEnabled,
+                Boolean(burstGroupByPath[image.path]),
+                burstSharpestPaths.has(image.path)
+              );
 
               return (
-                <button
+                <ContactSheetTile
                   key={image.path}
-                  className={`grid-item ${isActive ? 'active' : ''} ${selectedPathSet.has(image.path) ? 'selected' : ''} ${isMarked ? 'marked' : ''}`}
-                  onClick={(event) => handleGridItemClick(event, resultIndex, result)}
-                  onDoubleClick={(event) => handleGridItemDoubleClick(event, result)}
-                  onContextMenu={(event) => handleGridItemContextMenu(event, result)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      handleSelect(result);
-                    } else if (event.key === ' ') {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      setSelectedPaths((current) => toggleSelectionPath(current, image.path));
-                      setLastSelectedIndex(resultIndex);
-                    }
-                  }}
-                  data-image-path={image.path}
-                  role="gridcell"
-                  aria-label={image.file_name}
-                  aria-description={accessibleStates.join('. ')}
-                  aria-selected={selectedPathSet.has(image.path)}
-                  aria-current={isActive ? 'true' : undefined}
-                  tabIndex={
-                    image.path ===
-                    (searchResults[currentResultIndex]?.image.path ?? displayedImages[0]?.path)
-                      ? 0
-                      : -1
+                  result={result}
+                  resultIndex={resultIndex}
+                  thumbnailUrl={getCachedThumbnail({
+                    path: image.path,
+                    sizeBytes: image.size_bytes,
+                    modifiedAt: image.modified_at,
+                  })}
+                  isActive={image.path === currentImagePath && currentResultIndex >= 0}
+                  isSelected={selectedPathSet.has(image.path)}
+                  isMarked={markedPathSet.has(normalizeContactSheetPath(image.path))}
+                  isFavorite={Boolean(curation?.favorite)}
+                  rating={curation?.rating ?? 0}
+                  tabIndex={image.path === focusableTilePath ? 0 : -1}
+                  burstBadgeClass={burstBadge.badgeClass}
+                  burstBadgeLabel={burstBadge.badgeLabel}
+                  similarityScore={
+                    similarityMode.isActive ? similarityScoreByPath.get(image.path) : undefined
                   }
-                  type="button"
-                  title={image.file_name}
-                >
-                  <div className="grid-thumbnail-wrapper">
-                    {isMarked && (
-                      <span className="grid-mark-badge" aria-hidden="true">
-                        ✓
-                      </span>
-                    )}
-                    {(isFavorite || rating > 0) && (
-                      <div className="grid-curation-badges" aria-hidden="true">
-                        {isFavorite && <span className="grid-curation-badge favorite">★</span>}
-                        {rating > 0 && <span className="grid-curation-badge rating">{rating}</span>}
-                      </div>
-                    )}
-                    {burstEnabled && burstGroupByPath[image.path] && (
-                      <span
-                        className={`burst-badge grid-burst-badge ${burstSharpestPaths.has(image.path) ? 'sharpest' : 'grouped'}`}
-                        aria-hidden="true"
-                      >
-                        {burstSharpestPaths.has(image.path) ? 'Sharpest' : 'Burst'}
-                      </span>
-                    )}
-                    {similarityMode.isActive && similarityScoreByPath.has(image.path) && (
-                      <span
-                        className="grid-similarity-badge"
-                        title={`Similarity: ${formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}`}
-                      >
-                        {formatSimilarityPercent(similarityScoreByPath.get(image.path) ?? 0)}
-                      </span>
-                    )}
-                    {duplicateMode.isActive && duplicateFilterResult.clusterByPath[image.path] && (
-                      <span
-                        className={`grid-similarity-badge ${duplicateFilterResult.clusterByPath[image.path].isBest ? 'grid-duplicate-badge--best' : ''}`}
-                        title={
-                          duplicateFilterResult.clusterByPath[image.path].isBest
-                            ? `Cluster #${duplicateFilterResult.clusterByPath[image.path].clusterId} sharpest photo`
-                            : `Cluster #${duplicateFilterResult.clusterByPath[image.path].clusterId} near-duplicate`
-                        }
-                      >
-                        {formatDuplicateBadgeLabel(duplicateFilterResult.clusterByPath[image.path])}
-                      </span>
-                    )}
-                    {autoTagMode.isActive && autoTagFilterResult.topTagByPath[image.path] && (
-                      <span
-                        className="grid-similarity-badge grid-autotag-badge"
-                        title={`AI tag: ${formatAutoTagBadgeLabel(autoTagFilterResult.topTagByPath[image.path])}`}
-                      >
-                        {formatAutoTagBadgeLabel(autoTagFilterResult.topTagByPath[image.path])}
-                      </span>
-                    )}
-                    {bestShotMode.isActive && bestShotFilterResult.scoreByPath[image.path] && (
-                      <span
-                        className={`grid-similarity-badge grid-bestshot-badge ${bestShotFilterResult.scoreByPath[image.path].rank === 1 ? 'grid-bestshot-badge--top' : ''}`}
-                        title={`Best shot rank #${bestShotFilterResult.scoreByPath[image.path].rank} (aesthetic ${formatSimilarityPercent(bestShotFilterResult.scoreByPath[image.path].aestheticScore)}, sharpness ${formatSimilarityPercent(bestShotFilterResult.scoreByPath[image.path].sharpnessScore)})`}
-                      >
-                        {formatBestShotBadgeLabel(bestShotFilterResult.scoreByPath[image.path])}
-                      </span>
-                    )}
-                    {faceMode.isActive &&
-                      faceFilterResult.analysisByPath[image.path] &&
-                      faceFilterResult.analysisByPath[image.path].faceCount > 0 && (
-                        <span
-                          className={`grid-similarity-badge grid-face-badge ${
-                            isFaceAnalysisSharp(faceFilterResult.analysisByPath[image.path])
-                              ? 'grid-face-badge--sharp'
-                              : 'grid-face-badge--soft'
-                          }`}
-                          title={`Detected ${faceFilterResult.analysisByPath[image.path].faceCount} ${
-                            faceFilterResult.analysisByPath[image.path].faceCount === 1
-                              ? 'face'
-                              : 'faces'
-                          } · best face sharpness ${Math.round(faceFilterResult.analysisByPath[image.path].bestFaceSharpness)}`}
-                        >
-                          {formatFaceBadgeLabel(faceFilterResult.analysisByPath[image.path])}
-                        </span>
-                      )}
-                    {url ? (
-                      <img src={url} alt="" decoding="async" draggable={false} />
-                    ) : (
-                      <div className="grid-placeholder" />
-                    )}
-                  </div>
-                  <div className="grid-label" title={image.file_name}>
-                    {image.file_name}
-                  </div>
-                </button>
+                  duplicateCluster={
+                    duplicateMode.isActive
+                      ? duplicateFilterResult.clusterByPath[image.path]
+                      : undefined
+                  }
+                  autoTag={
+                    autoTagMode.isActive ? autoTagFilterResult.topTagByPath[image.path] : undefined
+                  }
+                  bestShotScore={
+                    bestShotMode.isActive ? bestShotFilterResult.scoreByPath[image.path] : undefined
+                  }
+                  faceAnalysis={
+                    faceMode.isActive ? faceFilterResult.analysisByPath[image.path] : undefined
+                  }
+                  onTileClick={handleMemoTileClick}
+                  onTileDoubleClick={handleMemoTileDoubleClick}
+                  onTileContextMenu={handleMemoTileContextMenu}
+                  onTileKeyDown={handleMemoTileKeyDown}
+                />
               );
             })}
             {visibleRange.bottomHeight > 0 && (
