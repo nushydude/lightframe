@@ -350,4 +350,40 @@ describe('useZoomPan', () => {
     expect(addListenerSpy.mock.calls.filter(([type]) => type === 'wheel')).toHaveLength(1);
     expect(removeListenerSpy.mock.calls.filter(([type]) => type === 'wheel')).toHaveLength(0);
   });
+
+  it('does not initiate drag-pan when mousedown starts on interactive controls or HUD cards', () => {
+    act(() => {
+      useViewerStore.getState().setZoomLevel(2);
+    });
+
+    const { result } = renderHook(() => useZoomPan(containerRef));
+
+    const input = document.createElement('input');
+    const button = document.createElement('button');
+    const slider = document.createElement('div');
+    slider.setAttribute('role', 'slider');
+    const lookCard = document.createElement('div');
+    lookCard.className = 'look-preview-card';
+    const lookCardChild = document.createElement('span');
+    lookCard.appendChild(lookCardChild);
+    const hud = document.createElement('div');
+    hud.className = 'viewer-analysis-hud';
+    const hudChild = document.createElement('span');
+    hud.appendChild(hudChild);
+
+    for (const target of [input, button, slider, lookCardChild, hudChild]) {
+      const preventDefault = vi.fn();
+      act(() => {
+        result.current.handleMouseDown({
+          button: 0,
+          clientX: 100,
+          clientY: 100,
+          target,
+          preventDefault,
+        } as any);
+      });
+      expect(result.current.isDragging).toBe(false);
+      expect(preventDefault).not.toHaveBeenCalled();
+    }
+  });
 });

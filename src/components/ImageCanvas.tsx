@@ -83,6 +83,7 @@ type MetadataLoadState = {
 
 const PREVIEW_STALL_FULL_RESOLUTION_DELAY_MS = 350;
 const VIRTUAL_NAV_DOUBLE_TAP_MS = 320;
+const VIRTUAL_NAV_DOUBLE_CLICK_SUPPRESS_MS = 450;
 const VIRTUAL_NAV_MAX_MOVE_PX = 12;
 const VIRTUAL_NAV_MAX_TAP_DISTANCE_PX = 40;
 const EMPTY_METADATA_LOAD_STATE: MetadataLoadState = {
@@ -137,7 +138,7 @@ export function ImageCanvas({
   const navigationDirectionRef = useRef<NavigationDirection>('idle');
   const virtualNavPointerStartRef = useRef<VirtualNavPointerStart | null>(null);
   const lastVirtualNavTapRef = useRef<VirtualNavTap | null>(null);
-  const suppressNextDoubleClickRef = useRef(false);
+  const suppressNextDoubleClickUntilRef = useRef(0);
   const zoomStateRef = useRef<{ zoomMode: ZoomMode; zoomLevel: number }>({
     zoomMode: 'fit',
     zoomLevel: 1,
@@ -748,6 +749,7 @@ export function ImageCanvas({
   ]);
 
   const previewSrc = previewAsset?.url ?? '';
+  const effectivePreviewSrc = previewDisplayFailed ? '' : previewSrc;
   const fullSrc = fullAsset?.url ?? '';
   const fullFallbackSrc = fullLoadFailed ? '' : fullSrc;
   const isTiledRendererActive =
@@ -762,11 +764,11 @@ export function ImageCanvas({
       hasPendingCropPreview: Boolean(pendingCropPreview),
     });
   const imageSrc = isTiledRendererActive
-    ? previewSrc
+    ? effectivePreviewSrc
     : isFullResolutionReady
       ? fullSrc
-      : previewSrc || fullFallbackSrc;
-  const isImageLoading = isLoading && !previewSrc && !isFullResolutionReady;
+      : effectivePreviewSrc || fullFallbackSrc;
+  const isImageLoading = isLoading && !effectivePreviewSrc && !isFullResolutionReady;
 
   useEffect(() => {
     if (!currentImagePath) {
@@ -1018,7 +1020,7 @@ export function ImageCanvas({
   const shouldPreloadFullImage =
     !isTiledRendererActive &&
     Boolean(fullSrc) &&
-    Boolean(previewSrc) &&
+    Boolean(effectivePreviewSrc) &&
     !isFullResolutionReady &&
     !fullLoadFailed;
 
@@ -1036,6 +1038,7 @@ export function ImageCanvas({
       if (!isVirtualNavigationEnabled || event.pointerType !== 'touch') {
         virtualNavPointerStartRef.current = null;
         lastVirtualNavTapRef.current = null;
+        suppressNextDoubleClickUntilRef.current = 0;
         return;
       }
 
@@ -1098,7 +1101,7 @@ export function ImageCanvas({
         onVirtualNavNext?.();
       }
 
-      suppressNextDoubleClickRef.current = true;
+      suppressNextDoubleClickUntilRef.current = Date.now() + VIRTUAL_NAV_DOUBLE_CLICK_SUPPRESS_MS;
       lastVirtualNavTapRef.current = null;
       event.preventDefault();
       event.stopPropagation();
@@ -1107,11 +1110,12 @@ export function ImageCanvas({
   );
 
   const handleVirtualNavDoubleClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!suppressNextDoubleClickRef.current) {
+    if (Date.now() > suppressNextDoubleClickUntilRef.current) {
+      suppressNextDoubleClickUntilRef.current = 0;
       return;
     }
 
-    suppressNextDoubleClickRef.current = false;
+    suppressNextDoubleClickUntilRef.current = 0;
     event.preventDefault();
     event.stopPropagation();
   }, []);
@@ -1124,10 +1128,13 @@ export function ImageCanvas({
       state.showLoupe ||
       state.showLookPreview
   );
+  const needsAnalysisBounds = useViewerAnalysisStore(
+    (state) => state.showFocusPeaking || state.showClippingOverlay || state.showLoupe
+  );
   const needsLayoutMeasurement =
     !isTiledRendererActive &&
     Boolean(imageSrc) &&
-    (isCropMode || hasActiveAnalysisHud || Boolean(pendingCropPreview));
+    (isCropMode || needsAnalysisBounds || Boolean(pendingCropPreview));
 
   const updateImageBounds = useCallback(() => {
     if (!needsLayoutMeasurement) {
@@ -1275,11 +1282,12 @@ export function ImageCanvas({
           containerRef={containerRef}
           filePath={currentImagePath}
           metadata={metadata}
-          previewSrc={previewSrc}
+          previewSrc={effectivePreviewSrc}
           zoomMode={zoomMode}
           zoomLevel={zoomLevel}
           panX={panX}
           panY={panY}
+          lookPreviewFilter={lookPreviewFilter}
           performanceMode={performanceMode}
           onPreviewLoad={handleTiledPreviewLoad}
           onPreviewError={handleTiledPreviewError}
@@ -1348,6 +1356,7 @@ export function ImageCanvas({
             containerRef={containerRef}
             imageBounds={imageBounds}
             imageKey={`${currentImagePath}::${imageSrc}`}
+            rotation={rotation}
           />
         </Suspense>
       )}

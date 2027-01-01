@@ -1,5 +1,5 @@
-import { useLayoutEffect, useState, type RefObject } from 'react';
-import { clampMenuPosition } from '../services/contextMenuPosition';
+import { type RefObject } from 'react';
+import { useClampedContextMenuPosition } from '../hooks/useClampedContextMenuPosition';
 import { ContextMenuBackdrop, ContextMenuTouchHeader } from './ContextMenuTouchChrome';
 import { MenuLabel } from './ViewerChromeMenus';
 
@@ -48,27 +48,13 @@ export function ViewerContextMenu({
   onDelete,
 }: ViewerContextMenuProps) {
   const fallbackSize = touchFriendly ? TOUCH_FALLBACK_SIZE : POINTER_FALLBACK_SIZE;
-  const [menuSize, setMenuSize] = useState(fallbackSize);
-
-  useLayoutEffect(() => {
-    const rect = menuRef.current?.getBoundingClientRect();
-    const nextSize =
-      rect && rect.width > 0 && rect.height > 0
-        ? { width: rect.width, height: rect.height }
-        : fallbackSize;
-
-    setMenuSize((current) =>
-      current.width === nextSize.width && current.height === nextSize.height ? current : nextSize
-    );
-  }, [fallbackSize, menuRef, x, y, touchFriendly, fileName]);
-
-  const menuPosition = clampMenuPosition(
+  const menuPosition = useClampedContextMenuPosition(
+    menuRef,
     x,
     y,
-    menuSize.width,
-    menuSize.height,
-    window.innerWidth,
-    window.innerHeight
+    fallbackSize.width,
+    fallbackSize.height,
+    `${touchFriendly}:${fileName}`
   );
 
   return (
@@ -80,7 +66,17 @@ export function ViewerContextMenu({
         aria-label="Image actions"
         data-presentation={touchFriendly ? 'touch' : 'pointer'}
         ref={menuRef}
-        style={{ left: menuPosition.left, top: menuPosition.top }}
+        style={{
+          left: menuPosition.left,
+          top: menuPosition.top,
+          maxWidth: 'calc(100vw - 16px)',
+          maxHeight: 'calc(100vh - 16px)',
+        }}
+        onClick={(event) => event.stopPropagation()}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
       >
         {touchFriendly && (
           <ContextMenuTouchHeader

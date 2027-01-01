@@ -1,3 +1,4 @@
+import { useMemo, useRef } from 'react';
 import { useKeyboardShortcuts } from './useKeyboardShortcuts';
 import { useViewerStore } from '../state/viewerStore';
 import type { KeyboardHandlers } from '../services/keyboardShortcutDispatcher';
@@ -9,24 +10,7 @@ import {
 } from '../services/viewerActions';
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
 
-export function useAppKeyboardShortcuts({
-  openFilePicker,
-  goNext,
-  goPrev,
-  goFirst,
-  goLast,
-  refreshFolder,
-  startSlideshow,
-  stopSlideshow,
-  toggleSlideshowPause,
-  openCommandPalette,
-  togglePerformanceTelemetry,
-  handleExitGridView,
-  navigateHistoryBack,
-  navigateHistoryForward,
-  toggleFavorite,
-  setRating,
-}: {
+export interface UseAppKeyboardShortcutsOptions {
   openFilePicker: KeyboardHandlers['openFilePicker'];
   goNext: KeyboardHandlers['goNext'];
   goPrev: KeyboardHandlers['goPrev'];
@@ -43,54 +27,66 @@ export function useAppKeyboardShortcuts({
   navigateHistoryForward?: KeyboardHandlers['navigateHistoryForward'];
   toggleFavorite: (path: string) => Promise<unknown>;
   setRating: (path: string, rating: number) => Promise<unknown>;
-}) {
-  const handlers: KeyboardHandlers = {
-    openFilePicker,
-    openCurrentImageInEditor: () =>
-      openCurrentImageInEditor(useViewerStore.getState().currentImagePath),
-    copyCurrentImagePath: () => copyCurrentImagePath(useViewerStore.getState().currentImagePath),
-    goNext,
-    goPrev,
-    goFirst,
-    goLast,
-    refreshFolder,
-    deleteCurrentImage: (options) =>
-      deleteCurrentImage({
-        currentImagePath: useViewerStore.getState().currentImagePath,
-        removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
-        skipConfirmation: options?.skipConfirmation,
-      }),
-    undoLastDelete: () => undoLastDeletedImage(),
-    startSlideshow,
-    stopSlideshow,
-    toggleSlideshowPause,
-    openCommandPalette,
-    toggleGridView: () => {
-      const state = useViewerStore.getState();
-      if (state.viewMode === 'viewer') {
-        state.setViewMode('grid');
-        return;
-      }
-      void handleExitGridView();
-    },
-    togglePerformanceTelemetry,
-    toggleFavoriteCurrent: () => {
-      const path = useViewerStore.getState().currentImagePath;
-      if (path) void toggleFavoriteFromUi(path, undefined, toggleFavorite);
-    },
-    toggleMarkedCurrent: () => {
-      const path = useViewerStore.getState().currentImagePath;
-      if (path) toggleMarkFromUi(path);
-    },
-    setRatingCurrent: (rating) => {
-      const path = useViewerStore.getState().currentImagePath;
-      if (path) void setRating(path, rating);
-    },
-    navigateHistoryBack:
-      navigateHistoryBack ?? (() => useViewerStore.getState().navigateViewHistory('back')),
-    navigateHistoryForward:
-      navigateHistoryForward ?? (() => useViewerStore.getState().navigateViewHistory('forward')),
-  };
+}
+
+export function useAppKeyboardShortcuts(options: UseAppKeyboardShortcutsOptions) {
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+
+  const handlers = useMemo<KeyboardHandlers>(
+    () => ({
+      openFilePicker: () => optionsRef.current.openFilePicker(),
+      openCurrentImageInEditor: () =>
+        openCurrentImageInEditor(useViewerStore.getState().currentImagePath),
+      copyCurrentImagePath: () => copyCurrentImagePath(useViewerStore.getState().currentImagePath),
+      goNext: (loop) => optionsRef.current.goNext(loop),
+      goPrev: (loop) => optionsRef.current.goPrev(loop),
+      goFirst: () => optionsRef.current.goFirst(),
+      goLast: () => optionsRef.current.goLast(),
+      refreshFolder: () => optionsRef.current.refreshFolder(),
+      deleteCurrentImage: (deleteOptions) =>
+        deleteCurrentImage({
+          currentImagePath: useViewerStore.getState().currentImagePath,
+          removeImagesByPaths: useViewerStore.getState().removeImagesByPaths,
+          skipConfirmation: deleteOptions?.skipConfirmation,
+        }),
+      undoLastDelete: () => undoLastDeletedImage(),
+      startSlideshow: () => optionsRef.current.startSlideshow(),
+      stopSlideshow: () => optionsRef.current.stopSlideshow(),
+      toggleSlideshowPause: () => optionsRef.current.toggleSlideshowPause(),
+      openCommandPalette: () => optionsRef.current.openCommandPalette(),
+      toggleGridView: () => {
+        const state = useViewerStore.getState();
+        if (state.viewMode === 'viewer') {
+          state.setViewMode('grid');
+          return;
+        }
+        void optionsRef.current.handleExitGridView();
+      },
+      togglePerformanceTelemetry: () => optionsRef.current.togglePerformanceTelemetry(),
+      toggleFavoriteCurrent: () => {
+        const path = useViewerStore.getState().currentImagePath;
+        if (path) void toggleFavoriteFromUi(path, undefined, optionsRef.current.toggleFavorite);
+      },
+      toggleMarkedCurrent: () => {
+        const path = useViewerStore.getState().currentImagePath;
+        if (path) toggleMarkFromUi(path);
+      },
+      setRatingCurrent: (rating) => {
+        const path = useViewerStore.getState().currentImagePath;
+        if (path) void optionsRef.current.setRating(path, rating);
+      },
+      navigateHistoryBack: () =>
+        optionsRef.current.navigateHistoryBack
+          ? optionsRef.current.navigateHistoryBack()
+          : useViewerStore.getState().navigateViewHistory('back'),
+      navigateHistoryForward: () =>
+        optionsRef.current.navigateHistoryForward
+          ? optionsRef.current.navigateHistoryForward()
+          : useViewerStore.getState().navigateViewHistory('forward'),
+    }),
+    []
+  );
 
   useKeyboardShortcuts(handlers);
 }

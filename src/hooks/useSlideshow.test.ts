@@ -889,4 +889,16 @@ describe('useSlideshow', () => {
       isFullscreen: true,
     });
   });
+
+  it('does not call images.map on re-renders while slideshow is inactive', () => {
+    const mapSpy = vi.spyOn(images, 'map');
+    try {
+      const { rerender } = renderHook(() => useSlideshow());
+      rerender();
+      rerender();
+      expect(mapSpy).not.toHaveBeenCalled();
+    } finally {
+      mapSpy.mockRestore();
+    }
+  });
 });

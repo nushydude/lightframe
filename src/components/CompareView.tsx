@@ -151,16 +151,30 @@ function CompareWipeStage({
   primaryPath,
   secondaryPath,
   imageStyle,
+  onWheelNext,
+  onWheelPrev,
 }: {
   primaryPath: string;
   secondaryPath: string;
   imageStyle: CSSProperties;
+  onWheelNext: () => void;
+  onWheelPrev: () => void;
 }) {
   const primary = useComparePreview(primaryPath);
   const secondary = useComparePreview(secondaryPath);
   const [wipePercent, setWipePercent] = useState(50);
   const [isDraggingWipe, setIsDraggingWipe] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
+  const { zoomMode, isDragging, handleMouseDown, handleMouseMove, handleMouseUp, handleWheel } =
+    useZoomPan(stageRef, { onWheelNext, onWheelPrev });
+  const isZoomable = zoomMode === 'actual' || zoomMode === 'custom';
+  const canvasClassName = [
+    'compare-wipe-canvas',
+    isDragging ? 'dragging' : '',
+    isZoomable ? 'zoomable' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   const updateWipeFromClientX = (clientX: number) => {
     const stage = stageRef.current;
@@ -171,6 +185,7 @@ function CompareWipeStage({
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
     setIsDraggingWipe(true);
     updateWipeFromClientX(event.clientX);
   };
@@ -202,7 +217,12 @@ function CompareWipeStage({
       </div>
       <div
         ref={stageRef}
-        className="compare-wipe-canvas"
+        className={canvasClassName}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+        onWheel={handleWheel}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerLeave={handlePointerUp}
@@ -218,17 +238,25 @@ function CompareWipeStage({
           />
         )}
         {primary.src && (
-          <img
-            src={primary.src}
-            alt=""
-            className="compare-wipe-layer compare-wipe-primary"
-            decoding="async"
-            draggable={false}
+          <div
+            className="compare-wipe-primary-clip"
             style={{
-              ...imageStyle,
+              position: 'absolute',
+              inset: 0,
               clipPath: `inset(0 ${100 - wipePercent}% 0 0)`,
+              pointerEvents: 'none',
+              overflow: 'hidden',
             }}
-          />
+          >
+            <img
+              src={primary.src}
+              alt=""
+              className="compare-wipe-layer compare-wipe-primary"
+              decoding="async"
+              draggable={false}
+              style={imageStyle}
+            />
+          </div>
         )}
         <div
           className="compare-wipe-divider"
@@ -236,6 +264,7 @@ function CompareWipeStage({
           aria-orientation="vertical"
           aria-label="Split wipe divider"
           style={{ left: `${wipePercent}%` }}
+          onMouseDown={(event) => event.stopPropagation()}
           onPointerDown={handlePointerDown}
         />
       </div>
@@ -249,13 +278,28 @@ function CompareFlickerCanvas({
   activeSide,
   diffBlend,
   imageStyle,
+  onWheelNext,
+  onWheelPrev,
 }: {
   primarySrc: string;
   secondarySrc: string;
   activeSide: 'primary' | 'secondary';
   diffBlend: boolean;
   imageStyle: CSSProperties;
+  onWheelNext: () => void;
+  onWheelPrev: () => void;
 }) {
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const { zoomMode, isDragging, handleMouseDown, handleMouseMove, handleMouseUp, handleWheel } =
+    useZoomPan(canvasRef, { onWheelNext, onWheelPrev });
+  const isZoomable = zoomMode === 'actual' || zoomMode === 'custom';
+  const canvasClassName = [
+    'compare-flicker-canvas',
+    isDragging ? 'dragging' : '',
+    isZoomable ? 'zoomable' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const showPrimary = diffBlend || activeSide === 'primary';
   const showSecondary = diffBlend || activeSide === 'secondary';
   const primaryStyle: CSSProperties = {
@@ -271,7 +315,15 @@ function CompareFlickerCanvas({
   };
 
   return (
-    <div className="compare-flicker-canvas">
+    <div
+      ref={canvasRef}
+      className={canvasClassName}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+      onMouseLeave={handleMouseUp}
+      onWheel={handleWheel}
+    >
       {primarySrc && (
         <img
           src={primarySrc}
@@ -304,10 +356,14 @@ function CompareFlickerStage({
   primaryPath,
   secondaryPath,
   imageStyle,
+  onWheelNext,
+  onWheelPrev,
 }: {
   primaryPath: string;
   secondaryPath: string;
   imageStyle: CSSProperties;
+  onWheelNext: () => void;
+  onWheelPrev: () => void;
 }) {
   const primary = useComparePreview(primaryPath);
   const secondary = useComparePreview(secondaryPath);
@@ -367,6 +423,8 @@ function CompareFlickerStage({
         activeSide={activeSide}
         diffBlend={diffBlend}
         imageStyle={imageStyle}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
       />
     </section>
   );
@@ -441,6 +499,7 @@ function CompareModeStage({
   quadIndices,
   focusedQuadSlot,
   imageStyle,
+  onFocusComparePane,
   onFocusQuadSlot,
   onWheelNext,
   onWheelPrev,
@@ -453,6 +512,7 @@ function CompareModeStage({
   quadIndices: number[];
   focusedQuadSlot: number;
   imageStyle: CSSProperties;
+  onFocusComparePane: (pane: 'primary' | 'secondary') => void;
   onFocusQuadSlot: (slot: number) => void;
   onWheelNext: () => void;
   onWheelPrev: () => void;
@@ -479,6 +539,8 @@ function CompareModeStage({
         primaryPath={primaryPath}
         secondaryPath={secondaryPath}
         imageStyle={imageStyle}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
       />
     );
   }
@@ -488,6 +550,8 @@ function CompareModeStage({
         primaryPath={primaryPath}
         secondaryPath={secondaryPath}
         imageStyle={imageStyle}
+        onWheelNext={onWheelNext}
+        onWheelPrev={onWheelPrev}
       />
     );
   }
@@ -500,6 +564,7 @@ function CompareModeStage({
         index={comparePrimaryIndex}
         imageCount={images.length}
         imageStyle={imageStyle}
+        onFocusPane={() => onFocusComparePane('primary')}
         onWheelNext={onWheelNext}
         onWheelPrev={onWheelPrev}
       />
@@ -510,6 +575,7 @@ function CompareModeStage({
         index={compareSecondaryIndex}
         imageCount={images.length}
         imageStyle={imageStyle}
+        onFocusPane={() => onFocusComparePane('secondary')}
         onWheelNext={onWheelNext}
         onWheelPrev={onWheelPrev}
       />
@@ -526,9 +592,12 @@ export function CompareView() {
   const zoomLevel = useViewerStore((state) => state.zoomLevel);
   const panX = useViewerStore((state) => state.panX);
   const panY = useViewerStore((state) => state.panY);
+  const switchCompareFocus = useViewerStore((state) => state.switchCompareFocus);
   const moveCompareFocusedCandidate = useViewerStore((state) => state.moveCompareFocusedCandidate);
   const [layoutMode, setLayoutMode] = useState<CompareLayoutMode>('2-up');
-  const [focusedQuadSlot, setFocusedQuadSlot] = useState(0);
+  const [focusedQuadSlot, setFocusedQuadSlot] = useState(() =>
+    compareFocusedPane === 'primary' ? 0 : 1
+  );
 
   const primaryImage = images[comparePrimaryIndex];
   const secondaryImage = images[compareSecondaryIndex];
@@ -540,6 +609,29 @@ export function CompareView() {
     () => buildCompareImageStyle(zoomMode, zoomLevel, panX, panY),
     [panX, panY, zoomLevel, zoomMode]
   );
+
+  useEffect(() => {
+    setFocusedQuadSlot((current) => {
+      if (compareFocusedPane === 'primary') {
+        return 0;
+      }
+      if (current === 0 || current >= quadIndices.length) {
+        return Math.min(1, Math.max(0, quadIndices.length - 1));
+      }
+      return current;
+    });
+  }, [compareFocusedPane, quadIndices.length]);
+
+  const handleFocusComparePane = (pane: 'primary' | 'secondary') => {
+    if (useViewerStore.getState().compareFocusedPane !== pane) {
+      switchCompareFocus();
+    }
+  };
+
+  const handleFocusQuadSlot = (slot: number) => {
+    setFocusedQuadSlot(slot);
+    handleFocusComparePane(slot === 0 ? 'primary' : 'secondary');
+  };
 
   if (!primaryImage || !secondaryImage) {
     return (
@@ -577,7 +669,8 @@ export function CompareView() {
         quadIndices={quadIndices}
         focusedQuadSlot={focusedQuadSlot}
         imageStyle={imageStyle}
-        onFocusQuadSlot={setFocusedQuadSlot}
+        onFocusComparePane={handleFocusComparePane}
+        onFocusQuadSlot={handleFocusQuadSlot}
         onWheelNext={() => void moveCompareFocusedCandidate(1)}
         onWheelPrev={() => void moveCompareFocusedCandidate(-1)}
       />

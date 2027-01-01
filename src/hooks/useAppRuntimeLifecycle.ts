@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useImageNavigation } from './useImageNavigation';
 import { useSlideshow } from './useSlideshow';
@@ -134,6 +134,8 @@ export function useAppRuntimeLifecycle({
     updateSettings,
     isSecondary,
   });
+  const handleGoNext = useCallback(() => goNext(), [goNext]);
+  const handleGoPrev = useCallback(() => goPrev(), [goPrev]);
   const actions = useAppViewerActions({
     appWindow: appWindowRef.current,
     currentImagePath,
@@ -143,8 +145,8 @@ export function useAppRuntimeLifecycle({
     openFolder,
     openFilePicker,
     openFolderPicker,
-    goNext: () => goNext(),
-    goPrev: () => goPrev(),
+    goNext: handleGoNext,
+    goPrev: handleGoPrev,
     goFirst,
     goLast,
     refreshProjectorState,
@@ -153,6 +155,19 @@ export function useAppRuntimeLifecycle({
     setShowPerformanceTelemetry,
     reset,
   });
+  const { handleNavigateViewHistory } = actions;
+  const handleOpenCommandPalette = useCallback(
+    () => setShowCommandPalette(true),
+    [setShowCommandPalette]
+  );
+  const handleNavigateHistoryBack = useCallback(
+    () => handleNavigateViewHistory('back'),
+    [handleNavigateViewHistory]
+  );
+  const handleNavigateHistoryForward = useCallback(
+    () => handleNavigateViewHistory('forward'),
+    [handleNavigateViewHistory]
+  );
   useAppKeyboardShortcuts({
     openFilePicker,
     goNext,
@@ -163,11 +178,11 @@ export function useAppRuntimeLifecycle({
     startSlideshow: actions.handleStartSlideshow,
     stopSlideshow,
     toggleSlideshowPause,
-    openCommandPalette: () => setShowCommandPalette(true),
+    openCommandPalette: handleOpenCommandPalette,
     togglePerformanceTelemetry: actions.handleTogglePerformanceTelemetry,
     handleExitGridView: actions.handleExitGridView,
-    navigateHistoryBack: () => actions.handleNavigateViewHistory('back'),
-    navigateHistoryForward: () => actions.handleNavigateViewHistory('forward'),
+    navigateHistoryBack: handleNavigateHistoryBack,
+    navigateHistoryForward: handleNavigateHistoryForward,
     toggleFavorite,
     setRating,
   });

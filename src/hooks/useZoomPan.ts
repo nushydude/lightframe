@@ -14,6 +14,22 @@ type UseZoomPanOptions = {
   onWheelPrev?: () => void;
 };
 
+const INTERACTIVE_DRAG_TARGET_SELECTOR = [
+  'input',
+  'button',
+  'select',
+  'textarea',
+  '[role="slider"]',
+  '.look-preview-card',
+  '.viewer-analysis-hud',
+  '.analysis-hud-card',
+  '.analysis-hud-stack',
+].join(', ');
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(INTERACTIVE_DRAG_TARGET_SELECTOR));
+}
+
 /** Hook for zoom and pan functionality */
 export function useZoomPan(
   containerRef: React.RefObject<HTMLDivElement | null>,
@@ -112,7 +128,7 @@ export function useZoomPan(
   /** Start panning */
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
-      if (e.button !== 0) {
+      if (e.button !== 0 || isInteractiveDragTarget(e.target)) {
         return;
       }
       if (zoomMode === 'custom' || zoomMode === 'actual' || zoomLevel > 1) {

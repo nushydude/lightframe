@@ -160,4 +160,55 @@ describe('useAppKeyboardShortcuts curation wiring', () => {
 
     unmount();
   });
+
+  it('keeps the window keydown listener stable across re-renders with new callback identities', async () => {
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const firstGoNext = vi.fn(() => true);
+    const secondGoNext = vi.fn(() => true);
+
+    useViewerStore.setState({ viewMode: 'viewer', isSlideshowActive: false });
+
+    const { rerender, unmount } = renderHook(
+      ({ goNext }) =>
+        useAppKeyboardShortcuts({
+          openFilePicker: vi.fn(),
+          goNext,
+          goPrev: vi.fn(() => true),
+          goFirst: vi.fn(),
+          goLast: vi.fn(),
+          refreshFolder: vi.fn(),
+          startSlideshow: vi.fn(),
+          stopSlideshow: vi.fn(),
+          toggleSlideshowPause: vi.fn(),
+          openCommandPalette: vi.fn(),
+          togglePerformanceTelemetry: vi.fn(),
+          handleExitGridView: vi.fn(async () => true),
+          toggleFavorite: vi.fn(async () => undefined),
+          setRating: vi.fn(async () => undefined),
+        }),
+      { initialProps: { goNext: firstGoNext } }
+    );
+
+    const keydownAddsBefore = addSpy.mock.calls.filter(([type]) => type === 'keydown').length;
+    const keydownRemovesBefore = removeSpy.mock.calls.filter(([type]) => type === 'keydown').length;
+
+    rerender({ goNext: secondGoNext });
+    rerender({ goNext: secondGoNext });
+
+    expect(addSpy.mock.calls.filter(([type]) => type === 'keydown').length).toBe(keydownAddsBefore);
+    expect(removeSpy.mock.calls.filter(([type]) => type === 'keydown').length).toBe(
+      keydownRemovesBefore
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true }));
+    });
+    expect(firstGoNext).not.toHaveBeenCalled();
+    expect(secondGoNext).toHaveBeenCalledTimes(1);
+
+    unmount();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
 });

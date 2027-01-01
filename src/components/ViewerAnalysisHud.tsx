@@ -17,12 +17,62 @@ import type { ImageBounds } from './imageCanvasLayout';
 const HISTOGRAM_SVG_WIDTH = 256;
 const HISTOGRAM_SVG_HEIGHT = 88;
 const LOUPE_SIZE = 180;
+const LOUPE_OFFSET = 20;
+const LOUPE_MARGIN = 8;
+
+type QuarterRotation = 0 | 90 | 180 | 270;
+
+function normalizeQuarterRotation(rotation: number): QuarterRotation {
+  const normalized = (((Math.round(rotation / 90) * 90) % 360) + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) {
+    return normalized;
+  }
+  return 0;
+}
+
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function mapVisualToImageNormalized(
+  u: number,
+  v: number,
+  rotation: QuarterRotation
+): { imgU: number; imgV: number } {
+  if (rotation === 90) return { imgU: v, imgV: 1 - u };
+  if (rotation === 180) return { imgU: 1 - u, imgV: 1 - v };
+  if (rotation === 270) return { imgU: 1 - v, imgV: u };
+  return { imgU: u, imgV: v };
+}
+
+function computeLoupePosition(
+  cursorX: number,
+  cursorY: number,
+  containerWidth: number,
+  containerHeight: number
+): { left: number; top: number } {
+  const boundWidth = containerWidth > 0 ? containerWidth : window.innerWidth;
+  const boundHeight = containerHeight > 0 ? containerHeight : window.innerHeight;
+  const preferredRight = cursorX + LOUPE_OFFSET;
+  const preferredLeft = cursorX - LOUPE_OFFSET - LOUPE_SIZE;
+  const rawLeft =
+    preferredRight + LOUPE_SIZE + LOUPE_MARGIN > boundWidth && preferredLeft >= LOUPE_MARGIN
+      ? preferredLeft
+      : preferredRight;
+  const maxLeft = Math.max(LOUPE_MARGIN, boundWidth - LOUPE_SIZE - LOUPE_MARGIN);
+  const maxTop = Math.max(LOUPE_MARGIN, boundHeight - LOUPE_SIZE - LOUPE_MARGIN);
+  return {
+    left: Math.max(LOUPE_MARGIN, Math.min(maxLeft, rawLeft)),
+    top: Math.max(LOUPE_MARGIN, Math.min(maxTop, cursorY - LOUPE_SIZE / 2)),
+  };
+}
 
 interface ViewerAnalysisHudProps {
   imgRef: RefObject<HTMLImageElement | null>;
   containerRef: RefObject<HTMLDivElement | null>;
   imageBounds: ImageBounds | null;
   imageKey: string;
+  rotation?: number;
 }
 
 function buildHistogramPolyline(bins: Uint32Array, maxCount: number): string {
@@ -119,11 +169,13 @@ function HistogramCard({
 function AnalysisCanvasOverlay({
   sample,
   imageBounds,
+  rotation = 0,
   showFocusPeaking,
   showClippingOverlay,
 }: {
   sample: SampledRgba | null;
   imageBounds: ImageBounds | null;
+  rotation?: number;
   showFocusPeaking: boolean;
   showClippingOverlay: boolean;
 }) {
@@ -193,16 +245,25 @@ function AnalysisCanvasOverlay({
 
   if (!sample || !imageBounds) return null;
 
+  const normalizedRotation = normalizeQuarterRotation(rotation);
+  const isQuarterTurn = normalizedRotation === 90 || normalizedRotation === 270;
+  const boxWidth = isQuarterTurn ? imageBounds.height : imageBounds.width;
+  const boxHeight = isQuarterTurn ? imageBounds.width : imageBounds.height;
+  const left = imageBounds.left + (imageBounds.width - boxWidth) / 2;
+  const top = imageBounds.top + (imageBounds.height - boxHeight) / 2;
+
   return (
     <canvas
       ref={canvasRef}
       className="analysis-overlay-canvas"
       aria-label="Visual analysis overlay"
       style={{
-        left: `${imageBounds.left}px`,
-        top: `${imageBounds.top}px`,
-        width: `${imageBounds.width}px`,
-        height: `${imageBounds.height}px`,
+        left: `${left}px`,
+        top: `${top}px`,
+        width: `${boxWidth}px`,
+        height: `${boxHeight}px`,
+        transform: normalizedRotation !== 0 ? `rotate(${normalizedRotation}deg)` : undefined,
+        transformOrigin: 'center center',
       }}
     />
   );
@@ -212,15 +273,27 @@ function PrecisionLoupe({
   imgRef,
   containerRef,
   imageBounds,
+  rotation = 0,
 }: {
   imgRef: RefObject<HTMLImageElement | null>;
   containerRef: RefObject<HTMLDivElement | null>;
   imageBounds: ImageBounds | null;
+  rotation?: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const pendingCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const pendingCursorRef = useRef<{
+    x: number;
+    y: number;
+    containerWidth: number;
+    containerHeight: number;
+  } | null>(null);
   const rafIdRef = useRef<number | null>(null);
-  const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
+  const [cursor, setCursor] = useState<{
+    x: number;
+    y: number;
+    containerWidth: number;
+    containerHeight: number;
+  } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -238,6 +311,8 @@ function PrecisionLoupe({
       pendingCursorRef.current = {
         x: event.clientX - rect.left,
         y: event.clientY - rect.top,
+        containerWidth: rect.width,
+        containerHeight: rect.height,
       };
       if (rafIdRef.current === null) {
         rafIdRef.current = window.requestAnimationFrame(() => {
@@ -265,6 +340,8 @@ function PrecisionLoupe({
     };
   }, [containerRef]);
 
+  const normalizedRotation = normalizeQuarterRotation(rotation);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const img = imgRef.current;
@@ -274,20 +351,52 @@ function PrecisionLoupe({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const normX = (cursor.x - imageBounds.left) / Math.max(1, imageBounds.width);
-    const normY = (cursor.y - imageBounds.top) / Math.max(1, imageBounds.height);
-    const srcX = normX * img.naturalWidth - LOUPE_SIZE / 2;
-    const srcY = normY * img.naturalHeight - LOUPE_SIZE / 2;
+    const visualU = clampUnit((cursor.x - imageBounds.left) / Math.max(1, imageBounds.width));
+    const visualV = clampUnit((cursor.y - imageBounds.top) / Math.max(1, imageBounds.height));
+    const { imgU, imgV } = mapVisualToImageNormalized(visualU, visualV, normalizedRotation);
+    const sampleWidth = Math.min(LOUPE_SIZE, img.naturalWidth);
+    const sampleHeight = Math.min(LOUPE_SIZE, img.naturalHeight);
+    const maxSrcX = Math.max(0, img.naturalWidth - sampleWidth);
+    const maxSrcY = Math.max(0, img.naturalHeight - sampleHeight);
+    const srcX = Math.max(0, Math.min(maxSrcX, imgU * img.naturalWidth - sampleWidth / 2));
+    const srcY = Math.max(0, Math.min(maxSrcY, imgV * img.naturalHeight - sampleHeight / 2));
+    const destX = (LOUPE_SIZE - sampleWidth) / 2;
+    const destY = (LOUPE_SIZE - sampleHeight) / 2;
 
     ctx.clearRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
+    ctx.save();
+    if (normalizedRotation !== 0) {
+      ctx.translate(LOUPE_SIZE / 2, LOUPE_SIZE / 2);
+      ctx.rotate((normalizedRotation * Math.PI) / 180);
+      ctx.translate(-LOUPE_SIZE / 2, -LOUPE_SIZE / 2);
+    }
     try {
-      ctx.drawImage(img, srcX, srcY, LOUPE_SIZE, LOUPE_SIZE, 0, 0, LOUPE_SIZE, LOUPE_SIZE);
+      ctx.drawImage(
+        img,
+        srcX,
+        srcY,
+        sampleWidth,
+        sampleHeight,
+        destX,
+        destY,
+        sampleWidth,
+        sampleHeight
+      );
     } catch {
       // Ignore tainted or not-yet-ready image draw failures.
+    } finally {
+      ctx.restore();
     }
-  }, [cursor, imageBounds, imgRef]);
+  }, [cursor, imageBounds, imgRef, normalizedRotation]);
 
   if (!cursor) return null;
+
+  const loupePosition = computeLoupePosition(
+    cursor.x,
+    cursor.y,
+    cursor.containerWidth,
+    cursor.containerHeight
+  );
 
   return (
     <div
@@ -295,8 +404,8 @@ function PrecisionLoupe({
       role="region"
       aria-label="1:1 precision loupe"
       style={{
-        left: `${cursor.x + 20}px`,
-        top: `${cursor.y - LOUPE_SIZE / 2}px`,
+        left: `${loupePosition.left}px`,
+        top: `${loupePosition.top}px`,
       }}
     >
       <canvas ref={canvasRef} width={LOUPE_SIZE} height={LOUPE_SIZE} />
@@ -414,7 +523,7 @@ function AnalysisFloatingStack({
 }) {
   if (!showHistogram && !showLookPreview) return null;
   return (
-    <div className="analysis-hud-stack">
+    <div className="analysis-hud-stack" onMouseDown={(event) => event.stopPropagation()}>
       {showHistogram && <HistogramCard histogram={histogram} onClose={onCloseHistogram} />}
       {showLookPreview && <LookPreviewCard onClose={onCloseLookPreview} />}
     </div>
@@ -426,6 +535,7 @@ export function ViewerAnalysisHud({
   containerRef,
   imageBounds,
   imageKey,
+  rotation = 0,
 }: ViewerAnalysisHudProps) {
   const {
     showHistogram,
@@ -463,12 +573,18 @@ export function ViewerAnalysisHud({
         <AnalysisCanvasOverlay
           sample={sample}
           imageBounds={imageBounds}
+          rotation={rotation}
           showFocusPeaking={showFocusPeaking}
           showClippingOverlay={showClippingOverlay}
         />
       )}
       {showLoupe && (
-        <PrecisionLoupe imgRef={imgRef} containerRef={containerRef} imageBounds={imageBounds} />
+        <PrecisionLoupe
+          imgRef={imgRef}
+          containerRef={containerRef}
+          imageBounds={imageBounds}
+          rotation={rotation}
+        />
       )}
       <AnalysisFloatingStack
         showHistogram={showHistogram}

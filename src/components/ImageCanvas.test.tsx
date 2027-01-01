@@ -1788,4 +1788,162 @@ describe('ImageCanvas', () => {
       globalThis.ResizeObserver = originalResizeObserver;
     }
   });
+
+  it('skips getBoundingClientRect measurements on pan/zoom frames when Crop and Analysis overlays are off', async () => {
+    seedCurrentImage();
+    useViewerStore.setState({
+      zoomMode: 'custom',
+      isCropMode: false,
+      pendingCropPreview: null,
+    });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    try {
+      const { rerender } = render(<ImageCanvas />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      rectSpy.mockClear();
+      zoomPanState.panX = 25;
+      zoomPanState.panY = -15;
+      zoomPanState.zoomLevel = 2;
+      rerender(<ImageCanvas />);
+
+      zoomPanState.panX = 60;
+      zoomPanState.panY = -40;
+      zoomPanState.zoomLevel = 2.5;
+      rerender(<ImageCanvas />);
+
+      expect(rectSpy).not.toHaveBeenCalled();
+    } finally {
+      zoomPanState.panX = 0;
+      zoomPanState.panY = 0;
+      zoomPanState.zoomLevel = 1;
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('switches immediately from a broken preview URL to the full-resolution fallback URL on preview error', async () => {
+    getImageMetadataMock.mockResolvedValue({
+      width: 1600,
+      height: 1200,
+      file_size_bytes: 1024,
+      format: 'JPEG',
+      rust_decode_supported: true,
+    });
+    seedCurrentImage();
+    const { container } = render(<ImageCanvas />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const previewImg = container.querySelector(
+      'img[data-active-viewer-image="true"]'
+    ) as HTMLImageElement;
+    expect(previewImg).not.toBeNull();
+    expect(previewImg.getAttribute('src')).toContain('preview');
+
+    fireEvent.error(previewImg);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const fallbackImg = container.querySelector(
+      'img[data-active-viewer-image="true"]'
+    ) as HTMLImageElement;
+    expect(fallbackImg).not.toBeNull();
+    expect(fallbackImg.getAttribute('src')).toContain('full');
+  });
+
+  it('expires touch double-tap dblclick suppression so a later mouse double-click is not swallowed', async () => {
+    vi.useFakeTimers();
+    const rectSpy = stubCanvasRect();
+    const onVirtualNavNext = vi.fn();
+    const onVirtualNavPrev = vi.fn();
+    const parentDoubleClick = vi.fn();
+
+    try {
+      seedCurrentImage();
+      const { container } = render(
+        <div onDoubleClick={parentDoubleClick}>
+          <ImageCanvas onVirtualNavNext={onVirtualNavNext} onVirtualNavPrev={onVirtualNavPrev} />
+        </div>
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const canvas = container.querySelector('.image-canvas') as HTMLDivElement;
+      fireEvent.pointerDown(canvas, {
+        pointerType: 'touch',
+        pointerId: 1,
+        clientX: 700,
+        clientY: 200,
+      });
+      fireEvent.pointerUp(canvas, {
+        pointerType: 'touch',
+        pointerId: 1,
+        clientX: 700,
+        clientY: 200,
+      });
+      fireEvent.pointerDown(canvas, {
+        pointerType: 'touch',
+        pointerId: 1,
+        clientX: 702,
+        clientY: 200,
+      });
+      fireEvent.pointerUp(canvas, {
+        pointerType: 'touch',
+        pointerId: 1,
+        clientX: 702,
+        clientY: 200,
+      });
+      expect(onVirtualNavNext).toHaveBeenCalledTimes(1);
+
+      // Advance past suppression deadline without firing synthetic dblclick.
+      vi.advanceTimersByTime(600);
+      fireEvent.doubleClick(canvas);
+      expect(parentDoubleClick).toHaveBeenCalledTimes(1);
+    } finally {
+      rectSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('unmounts the tiled preview image when preview display fails in tiled mode', async () => {
+    const rectSpy = stubCanvasRect();
+    zoomPanState.zoomLevel = 1.5;
+    getImageMetadataMock.mockResolvedValue({
+      width: 20000,
+      height: 12000,
+      file_size_bytes: 1,
+      format: 'JPEG',
+      browser_renderable: true,
+    });
+    seedCurrentImage();
+    useViewerStore.setState({ zoomMode: 'custom', zoomLevel: 1.5 });
+
+    try {
+      const { container } = render(<ImageCanvas />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const tiledPreview = container.querySelector('.tiled-image-preview') as HTMLImageElement;
+      expect(tiledPreview).not.toBeNull();
+
+      fireEvent.error(tiledPreview);
+      expect(container.querySelector('.tiled-image-preview')).toBeNull();
+    } finally {
+      zoomPanState.zoomLevel = 1;
+      rectSpy.mockRestore();
+    }
+  });
 });

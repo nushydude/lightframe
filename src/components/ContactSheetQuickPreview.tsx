@@ -13,10 +13,12 @@ import { getCachedThumbnail } from '../services/thumbnailCache';
 import type { ContactSheetSearchResult } from '../services/contactSheetSearch';
 import { useViewerStore } from '../state/viewerStore';
 import type { ImageFile } from '../types/image';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { canRequestFullResolutionSafely } from './imagePreviewStrategy';
 import { ToolbarIcon } from './ToolbarIcon';
 
 const RAPID_PROMOTE_WINDOW_MS = 280;
+const BACKDROP_CLOSE_SUPPRESS_MS = 200;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
 const TOGGLED_ZOOM = 2;
@@ -58,7 +60,10 @@ function shouldIgnoreQuickPreviewKeyEvent(event: KeyboardEvent): boolean {
   return showSettings || showCommandPalette || isEditableKeyboardTarget(event.target);
 }
 
-function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | null {
+function useQuickPreviewImageSource(
+  image: ImageFile,
+  zoom: number
+): { src: string | null; hasError: boolean; onImageError: () => void } {
   const thumbnailUrl =
     getCachedThumbnail({
       path: image.path,
@@ -68,10 +73,16 @@ function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | nu
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [fullUrl, setFullUrl] = useState<string | null>(null);
+  const [fullLoadFailed, setFullLoadFailed] = useState(false);
+  const [previewRequestFailed, setPreviewRequestFailed] = useState(false);
+  const [displayFailed, setDisplayFailed] = useState(false);
 
   useEffect(() => {
     setPreviewUrl(null);
     setFullUrl(null);
+    setFullLoadFailed(false);
+    setPreviewRequestFailed(false);
+    setDisplayFailed(false);
   }, [image.path]);
 
   useEffect(() => {
@@ -82,9 +93,15 @@ function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | nu
       .then((url) => {
         if (!cancelled) {
           setPreviewUrl(url);
+          setPreviewRequestFailed(false);
+          setDisplayFailed(false);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted) {
+          setPreviewRequestFailed(true);
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -93,7 +110,7 @@ function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | nu
   }, [image.path]);
 
   useEffect(() => {
-    if (zoom <= 1 || fullUrl) {
+    if (zoom <= 1 || fullUrl || fullLoadFailed) {
       return undefined;
     }
 
@@ -124,9 +141,20 @@ function useQuickPreviewImageSource(image: ImageFile, zoom: number): string | nu
       cancelled = true;
       controller.abort();
     };
-  }, [fullUrl, image.path, zoom]);
+  }, [fullLoadFailed, fullUrl, image.path, zoom]);
 
-  return fullUrl ?? previewUrl ?? thumbnailUrl;
+  const onImageError = useCallback(() => {
+    if (fullUrl) {
+      setFullLoadFailed(true);
+      setFullUrl(null);
+      return;
+    }
+    setDisplayFailed(true);
+  }, [fullUrl]);
+
+  const src = displayFailed ? null : (fullUrl ?? previewUrl ?? thumbnailUrl);
+  const hasError = displayFailed || (!src && previewRequestFailed);
+  return { src, hasError, onImageError };
 }
 
 function useQuickPreviewKeyboard({
@@ -220,7 +248,7 @@ function useQuickPreviewPanZoom(imagePath: string) {
     originPanY: number;
     moved: boolean;
   } | null>(null);
-  const suppressNextBackdropCloseRef = useRef(false);
+  const suppressBackdropCloseUntilRef = useRef(0);
 
   const resetZoom = useCallback(() => {
     setZoom(1);
@@ -294,7 +322,7 @@ function useQuickPreviewPanZoom(imagePath: string) {
       return;
     }
     if (drag.moved) {
-      suppressNextBackdropCloseRef.current = true;
+      suppressBackdropCloseUntilRef.current = Date.now() + BACKDROP_CLOSE_SUPPRESS_MS;
     }
     dragStartRef.current = null;
     setIsDragging(false);
@@ -307,7 +335,7 @@ function useQuickPreviewPanZoom(imagePath: string) {
     zoom,
     pan,
     isDragging,
-    suppressNextBackdropCloseRef,
+    suppressBackdropCloseUntilRef,
     resetZoom,
     toggleZoom,
     handleWheel,
@@ -382,6 +410,12 @@ function QuickPreviewToolbar({
   const favoriteAria = isFavorite ? 'Remove favorite' : 'Mark as favorite';
   const markAria = isMarked ? 'Unmark image' : 'Mark image';
   const markText = isMarked ? 'Marked' : 'Mark';
+  const positionLabel =
+    resultIndex < 0
+      ? totalResults > 0
+        ? `Filtered · ${totalResults}`
+        : '0 / 0'
+      : `${resultIndex + 1} / ${totalResults}`;
 
   return (
     <div className="contact-sheet-quick-preview-bar" onClick={(event) => event.stopPropagation()}>
@@ -389,9 +423,7 @@ function QuickPreviewToolbar({
         <span className="contact-sheet-quick-preview-filename" title={fileName}>
           {fileName}
         </span>
-        <span className="contact-sheet-quick-preview-position">
-          {resultIndex + 1} / {totalResults}
-        </span>
+        <span className="contact-sheet-quick-preview-position">{positionLabel}</span>
       </div>
 
       <div className="contact-sheet-quick-preview-actions">
@@ -495,6 +527,8 @@ function getQuickPreviewImageClassName(zoom: number, isDragging: boolean): strin
 function QuickPreviewStage({
   fileName,
   displaySrc,
+  hasError,
+  onImageError,
   panZoom,
   canStepPrev,
   canStepNext,
@@ -505,6 +539,8 @@ function QuickPreviewStage({
 }: {
   fileName: string;
   displaySrc: string | null;
+  hasError: boolean;
+  onImageError: () => void;
   panZoom: ReturnType<typeof useQuickPreviewPanZoom>;
   canStepPrev: boolean;
   canStepNext: boolean;
@@ -533,6 +569,7 @@ function QuickPreviewStage({
           draggable={false}
           className={imageClassName}
           style={{ transform }}
+          onError={onImageError}
           onClick={onImageClick}
           onDoubleClick={onImageDoubleClick}
           onPointerDown={panZoom.handlePointerDown}
@@ -540,6 +577,10 @@ function QuickPreviewStage({
           onPointerUp={panZoom.endPointerDrag}
           onPointerCancel={panZoom.endPointerDrag}
         />
+      ) : hasError ? (
+        <div className="contact-sheet-quick-preview-placeholder" role="alert">
+          Unable to load preview
+        </div>
       ) : (
         <div className="contact-sheet-quick-preview-placeholder" aria-busy="true">
           Loading preview…
@@ -567,8 +608,20 @@ export function ContactSheetQuickPreview({
   onCopyPath,
 }: ContactSheetQuickPreviewProps) {
   const { image } = result;
+  const dialogRef = useRef<HTMLDivElement>(null);
   const panZoom = useQuickPreviewPanZoom(image.path);
-  const displaySrc = useQuickPreviewImageSource(image, panZoom.zoom);
+  const {
+    src: displaySrc,
+    hasError,
+    onImageError,
+  } = useQuickPreviewImageSource(image, panZoom.zoom);
+
+  useModalFocusTrap({
+    isOpen: true,
+    containerRef: dialogRef,
+    onClose,
+    closeOnEscape: false,
+  });
 
   useQuickPreviewKeyboard({
     result,
@@ -590,10 +643,11 @@ export function ContactSheetQuickPreview({
       onOpenInViewer(result);
       return;
     }
-    if (panZoom.suppressNextBackdropCloseRef.current) {
-      panZoom.suppressNextBackdropCloseRef.current = false;
+    if (Date.now() <= panZoom.suppressBackdropCloseUntilRef.current) {
+      panZoom.suppressBackdropCloseUntilRef.current = 0;
       return;
     }
+    panZoom.suppressBackdropCloseUntilRef.current = 0;
     if (event.target === event.currentTarget) {
       onClose();
     }
@@ -601,6 +655,7 @@ export function ContactSheetQuickPreview({
 
   const handleImageClick = (event: ReactMouseEvent<HTMLImageElement>) => {
     event.stopPropagation();
+    panZoom.suppressBackdropCloseUntilRef.current = 0;
     if (isWithinRapidPromoteWindow()) {
       onOpenInViewer(result);
     }
@@ -618,6 +673,8 @@ export function ContactSheetQuickPreview({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="contact-sheet-quick-preview"
       role="dialog"
       aria-modal="true"
@@ -642,9 +699,14 @@ export function ContactSheetQuickPreview({
       <QuickPreviewStage
         fileName={image.file_name}
         displaySrc={displaySrc}
+        hasError={hasError}
+        onImageError={onImageError}
         panZoom={panZoom}
-        canStepPrev={resultIndex > 0}
-        canStepNext={resultIndex >= 0 && resultIndex < totalResults - 1}
+        canStepPrev={resultIndex > 0 || (resultIndex < 0 && totalResults > 0)}
+        canStepNext={
+          (resultIndex >= 0 && resultIndex < totalResults - 1) ||
+          (resultIndex < 0 && totalResults > 0)
+        }
         onStep={onStep}
         onStageClick={handleStageClick}
         onImageClick={handleImageClick}
