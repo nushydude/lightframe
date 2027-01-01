@@ -242,30 +242,42 @@ export async function installOpenedSession(
     return;
   }
   const state = useViewerStore.getState();
+  const { sortOrder, sortDirection } = useSettingsStore.getState().settings;
+  const sortedSnapshot =
+    snapshot.images.length > 1
+      ? { ...snapshot, images: sortImages(snapshot.images, sortOrder, sortDirection) }
+      : snapshot;
   setNextImageSelectionKind('startup-open');
-  state.setSession(snapshot);
+  state.setSession(sortedSnapshot);
   state.setViewMode('viewer');
   state.setMarkedPaths(
-    getPersistedMarkedPathsForFolder(useSettingsStore.getState().settings, snapshot.folderPath)
+    getPersistedMarkedPathsForFolder(
+      useSettingsStore.getState().settings,
+      sortedSnapshot.folderPath
+    )
   );
-  completeMarkedSelectionHydration(snapshot.folderPath);
-  rememberOpenedFolder(snapshot.folderPath);
+  completeMarkedSelectionHydration(sortedSnapshot.folderPath);
+  rememberOpenedFolder(sortedSnapshot.folderPath);
   void useCurationStore
     .getState()
     .loadCuration(
-      snapshot.images.map((image) => image.path),
+      sortedSnapshot.images.map((image) => image.path),
       { replace: true }
     )
     .catch(() => undefined);
-  if (!snapshot.images.length) state.setError('No supported images found in the selected folder');
-  const selected = snapshot.images.find((image) => image.image_id === snapshot.selectedImageId);
+  if (!sortedSnapshot.images.length)
+    state.setError('No supported images found in the selected folder');
+  const selected = sortedSnapshot.images.find(
+    (image) => image.image_id === sortedSnapshot.selectedImageId
+  );
   if (!ingress.isCurrent()) {
     await discardOpenedSession(snapshot);
     return;
   }
   await getCurrentWindow().setTitle(
     mainWindowTitle(
-      selected?.file_name ?? `[Folder] ${snapshot.folderPath.replace(/\\/g, '/').split('/').pop()}`
+      selected?.file_name ??
+        `[Folder] ${sortedSnapshot.folderPath.replace(/\\/g, '/').split('/').pop()}`
     )
   );
   if (!ingress.isCurrent()) {
@@ -273,7 +285,7 @@ export async function installOpenedSession(
     return;
   }
   state.setFolderScanning(false);
-  if (snapshot.needsRefresh) window.dispatchEvent(new Event('lightframe-refresh-session'));
+  if (sortedSnapshot.needsRefresh) window.dispatchEvent(new Event('lightframe-refresh-session'));
 }
 
 /** Hook for image navigation and file opening */
@@ -337,47 +349,71 @@ export function useImageNavigation() {
   const randomOrderRef = useRef<string[] | null>(null);
   const randomSortKeyRef = useRef<string | null>(null);
   const randomFolderRef = useRef<string | null>(null);
+  const lastSortedRef = useRef<{
+    source: ImageFile[];
+    folderPath: string | null;
+    sortKey: string;
+  } | null>(null);
 
   const isCurrentGeneration = useCallback(
     (generation: number) => useViewerStore.getState().loadGeneration === generation,
     []
   );
 
+  const sortSourceImages = allImages.length > 0 ? allImages : images;
+
   useEffect(() => {
-    const sourceImages = allImages.length > 0 ? allImages : images;
-    if (sourceImages.length === 0) return;
+    if (sortSourceImages.length === 0) return;
+
+    const sortKey = `${sortOrder}:${sortDirection}`;
+    if (
+      lastSortedRef.current &&
+      lastSortedRef.current.source === sortSourceImages &&
+      lastSortedRef.current.folderPath === folderPath &&
+      lastSortedRef.current.sortKey === sortKey
+    ) {
+      return;
+    }
 
     if (randomFolderRef.current !== folderPath) {
       randomFolderRef.current = folderPath;
       randomOrderRef.current = null;
       randomSortKeyRef.current = null;
     }
-    const sortKey = `${sortOrder}:${sortDirection}`;
     if (randomSortKeyRef.current !== sortKey) {
       randomSortKeyRef.current = sortKey;
       randomOrderRef.current = null;
     }
 
-    const sorted = sortImages(sourceImages, sortOrder, sortDirection, randomOrderRef.current);
+    const sorted = sortImages(sortSourceImages, sortOrder, sortDirection, randomOrderRef.current);
     if (sortOrder === 'random' && randomOrderRef.current === null) {
       randomOrderRef.current = sorted.map((image) => image.path);
     }
-    const hasOrderChanged = sorted.some((image, index) => image.path !== sourceImages[index]?.path);
-    if (!hasOrderChanged) return;
+    const hasOrderChanged = sorted.some(
+      (image, index) => image.path !== sortSourceImages[index]?.path
+    );
+    if (!hasOrderChanged) {
+      lastSortedRef.current = { source: sortSourceImages, folderPath, sortKey };
+      return;
+    }
 
+    lastSortedRef.current = { source: sorted, folderPath, sortKey };
     setImages(sorted);
-  }, [allImages, folderPath, images, setImages, sortDirection, sortOrder]);
+  }, [folderPath, setImages, sortDirection, sortOrder, sortSourceImages]);
 
   useEffect(() => {
     const handleReshuffle = () => {
       if (useSettingsStore.getState().settings.sortOrder !== 'random') return;
       randomOrderRef.current = null;
-      const source =
-        useViewerStore.getState().allImages.length > 0
-          ? useViewerStore.getState().allImages
-          : useViewerStore.getState().images;
+      const viewerState = useViewerStore.getState();
+      const source = viewerState.allImages.length > 0 ? viewerState.allImages : viewerState.images;
       const sorted = sortImages(source, 'random');
       randomOrderRef.current = sorted.map((image) => image.path);
+      lastSortedRef.current = {
+        source: sorted,
+        folderPath: viewerState.folderPath,
+        sortKey: `random:${useSettingsStore.getState().settings.sortDirection}`,
+      };
       setImages(sorted);
     };
     window.addEventListener('lightframe-reshuffle-folder', handleReshuffle);
@@ -385,6 +421,7 @@ export function useImageNavigation() {
   }, [setImages]);
 
   const applyActiveSortOrder = useCallback((folderImages: ImageFile[], nextFolderPath?: string) => {
+    const resolvedFolderPath = nextFolderPath ?? useViewerStore.getState().folderPath;
     if (nextFolderPath !== undefined && randomFolderRef.current !== nextFolderPath) {
       randomFolderRef.current = nextFolderPath;
       randomOrderRef.current = null;
@@ -406,6 +443,11 @@ export function useImageNavigation() {
     if (settings.sortOrder === 'random') {
       randomOrderRef.current = sorted.map((image) => image.path);
     }
+    lastSortedRef.current = {
+      source: sorted,
+      folderPath: resolvedFolderPath,
+      sortKey,
+    };
     return sorted;
   }, []);
 
@@ -795,6 +837,19 @@ export function useImageNavigation() {
     await loadImageFile();
   }, [loadImageFile]);
 
+  const resolveInitialCachedFolderImages = useCallback(
+    async (snapshot: FolderSessionSnapshot) => {
+      if (!snapshot.needsRefresh) {
+        return [];
+      }
+      if (snapshot.images.length > 0) {
+        return snapshot.images;
+      }
+      return readCachedFolderImages(snapshot.folderPath);
+    },
+    [readCachedFolderImages]
+  );
+
   /** Open a specific folder */
   const openFolder = useCallback(
     async (nextFolderPath?: string, options?: { curationFilter?: CurationFilter }) => {
@@ -806,8 +861,10 @@ export function useImageNavigation() {
         const snapshot = await openCurrentFolderSession(nextFolderPath, loadGeneration);
         if (!snapshot) return;
         beginMarkedSelectionHydration(snapshot.folderPath);
-        useViewerStore.getState().setSession(snapshot);
-        nextFolderPath = snapshot.folderPath;
+        const initialSortedImages = applyActiveSortOrder(snapshot.images, snapshot.folderPath);
+        const sortedSnapshot = { ...snapshot, images: initialSortedImages };
+        useViewerStore.getState().setSession(sortedSnapshot);
+        nextFolderPath = sortedSnapshot.folderPath;
         setViewMode('viewer');
         await setFolderWindowTitle(nextFolderPath);
         if (options?.curationFilter) {
@@ -815,10 +872,7 @@ export function useImageNavigation() {
         }
 
         beginFolderOpenTelemetry(loadGeneration);
-        const cachedImages = snapshot.needsRefresh
-          ? await readCachedFolderImages(nextFolderPath, snapshot.images)
-          : [];
-
+        const cachedImages = await resolveInitialCachedFolderImages(sortedSnapshot);
         if (!isCurrentGeneration(loadGeneration)) {
           clearPendingFolderOpenTelemetry(loadGeneration);
           return;
@@ -826,34 +880,16 @@ export function useImageNavigation() {
 
         if (cachedImages.length > 0) {
           recordFolderOpenSourceTelemetry('cache');
-          const appliedCachedImages = await applyOpenedFolderImages(
-            loadGeneration,
-            nextFolderPath,
-            cachedImages
-          );
-          if (!appliedCachedImages) {
-            return;
+          if (await applyOpenedFolderImages(loadGeneration, nextFolderPath, cachedImages)) {
+            rememberOpenedFolder(nextFolderPath);
+            backgroundRefreshStarted = true;
+            startBackgroundFolderRefresh(loadGeneration, nextFolderPath);
           }
-
-          rememberOpenedFolder(nextFolderPath);
-          backgroundRefreshStarted = true;
-          startBackgroundFolderRefresh(loadGeneration, nextFolderPath);
           return;
         }
 
         recordFolderOpenSourceTelemetry('scan');
-        const folderImages = applyActiveSortOrder(snapshot.images, nextFolderPath);
-        if (!folderImages || !isCurrentGeneration(loadGeneration)) {
-          clearPendingFolderOpenTelemetry(loadGeneration);
-          return;
-        }
-
-        const appliedFolderImages = await applyOpenedFolderImages(
-          loadGeneration,
-          nextFolderPath,
-          folderImages
-        );
-        if (appliedFolderImages) {
+        if (await applyOpenedFolderImages(loadGeneration, nextFolderPath, initialSortedImages)) {
           rememberOpenedFolder(nextFolderPath);
         }
       } catch (err) {
@@ -876,7 +912,7 @@ export function useImageNavigation() {
       setViewMode,
       prepareCurationFilter,
       applyOpenedFolderImages,
-      readCachedFolderImages,
+      resolveInitialCachedFolderImages,
       applyActiveSortOrder,
       startBackgroundFolderRefresh,
       setFolderWindowTitle,

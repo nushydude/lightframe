@@ -22,6 +22,7 @@ type TiledImageRendererProps = {
   zoomLevel: number;
   panX: number;
   panY: number;
+  lookPreviewFilter?: string;
   performanceMode?: PerformanceMode;
   onPreviewLoad: (event: SyntheticEvent<HTMLImageElement>) => void;
   onPreviewError: (event: SyntheticEvent<HTMLImageElement>) => void;
@@ -120,6 +121,7 @@ export function TiledImageRenderer({
   zoomLevel,
   panX,
   panY,
+  lookPreviewFilter,
   performanceMode = 'balanced',
   onPreviewLoad,
   onPreviewError,
@@ -394,6 +396,7 @@ export function TiledImageRenderer({
         transform: `translate3d(${layout.left}px, ${layout.top}px, 0)`,
         width: layout.width,
         height: layout.height,
+        ...(lookPreviewFilter ? { filter: lookPreviewFilter } : undefined),
       }}
     >
       {previewSrc && (

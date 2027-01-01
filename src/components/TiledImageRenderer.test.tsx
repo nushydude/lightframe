@@ -293,4 +293,38 @@ describe('TiledImageRenderer', () => {
 
     expect(contexts.every((context) => context.signal.aborted)).toBe(true);
   });
+
+  it('applies lookPreviewFilter to the tiled renderer container in deep-zoom mode', async () => {
+    getImageTileMock.mockResolvedValue({
+      file_path: 'C:/cache/tile.png',
+      cache_key: '0:0',
+    });
+
+    function FilteredHarness() {
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={containerRef}>
+          <TiledImageRenderer
+            containerRef={containerRef}
+            filePath="C:/images/huge-filtered.jpg"
+            metadata={metadata()}
+            previewSrc="asset://localhost/preview.jpg"
+            zoomMode="custom"
+            zoomLevel={2}
+            panX={0}
+            panY={0}
+            lookPreviewFilter="brightness(1.2) contrast(1.1)"
+            onPreviewLoad={vi.fn()}
+            onPreviewError={vi.fn()}
+            onTileError={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    const { container } = render(<FilteredHarness />);
+    const renderer = container.querySelector('.tiled-image-renderer') as HTMLElement | null;
+    expect(renderer).not.toBeNull();
+    expect(renderer!.style.filter).toBe('brightness(1.2) contrast(1.1)');
+  });
 });

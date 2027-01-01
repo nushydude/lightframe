@@ -2,6 +2,7 @@ import React from 'react';
 import { getNativeMediaStats } from '../services/nativeMedia';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { grantDestination, grantExternalEditor } from '../services/folderSession';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { useSettingsStore } from '../state/settingsStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { AppSettings, QuickDestination } from '../types/settings';
@@ -155,6 +156,15 @@ export function SettingsPanel() {
     resetSettingsAfterLoadError,
   } = useSettingsStore();
   const setShowSettings = useViewerStore((s) => s.setShowSettings);
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = React.useRef<HTMLButtonElement | null>(null);
+
+  useModalFocusTrap({
+    isOpen: true,
+    containerRef: panelRef,
+    onClose: () => setShowSettings(false),
+    initialFocusRef: closeButtonRef,
+  });
 
   const handleChange = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     void updateSettings({ [key]: value });
@@ -177,7 +187,8 @@ export function SettingsPanel() {
       return;
     }
 
-    if (settings.quickDestinations.some((destination) => destination.path === normalizedPath)) {
+    const currentDestinations = useSettingsStore.getState().settings.quickDestinations;
+    if (currentDestinations.some((destination) => destination.path === normalizedPath)) {
       return;
     }
 
@@ -189,13 +200,14 @@ export function SettingsPanel() {
     };
 
     await updateSettings({
-      quickDestinations: [...settings.quickDestinations, nextDestination],
+      quickDestinations: [...currentDestinations, nextDestination],
     });
   };
 
   const handleRemoveQuickDestination = async (destinationId: string) => {
+    const currentDestinations = useSettingsStore.getState().settings.quickDestinations;
     await updateSettings({
-      quickDestinations: settings.quickDestinations.filter(
+      quickDestinations: currentDestinations.filter(
         (destination) => destination.id !== destinationId
       ),
     });
@@ -229,10 +241,18 @@ export function SettingsPanel() {
 
   return (
     <div className="settings-overlay" onClick={handleOverlayClick}>
-      <div className="settings-panel" role="dialog" aria-label="Settings">
+      <div
+        ref={panelRef}
+        className="settings-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        tabIndex={-1}
+      >
         <div className="settings-header">
           <h2>Settings</h2>
           <button
+            ref={closeButtonRef}
             className="settings-close"
             onClick={() => setShowSettings(false)}
             aria-label="Close settings"
@@ -760,16 +780,29 @@ function CodecHealthSettings() {
   const [codecHealth, setCodecHealth] = React.useState<CodecHealthReport | null>(null);
   const [codecHealthStatus, setCodecHealthStatus] = React.useState<string | null>(null);
   const [isCodecHealthBusy, setIsCodecHealthBusy] = React.useState(false);
+  const isMountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const refreshCodecHealth = React.useCallback(async () => {
     setIsCodecHealthBusy(true);
     setCodecHealthStatus(null);
     try {
-      setCodecHealth(await getCodecHealth());
+      const report = await getCodecHealth();
+      if (!isMountedRef.current) return;
+      setCodecHealth(report);
     } catch (error) {
+      if (!isMountedRef.current) return;
       setCodecHealthStatus(error instanceof Error ? error.message : String(error));
     } finally {
-      setIsCodecHealthBusy(false);
+      if (isMountedRef.current) {
+        setIsCodecHealthBusy(false);
+      }
     }
   }, []);
 
@@ -782,12 +815,18 @@ function CodecHealthSettings() {
     setCodecHealthStatus(null);
     try {
       const cleared = await retryNativeCodecs();
+      if (!isMountedRef.current) return;
       setCodecHealthStatus(cleared > 0 ? `Retry queue reset (${cleared})` : 'Retry queue clear');
-      setCodecHealth(await getCodecHealth());
+      const report = await getCodecHealth();
+      if (!isMountedRef.current) return;
+      setCodecHealth(report);
     } catch (error) {
+      if (!isMountedRef.current) return;
       setCodecHealthStatus(error instanceof Error ? error.message : String(error));
     } finally {
-      setIsCodecHealthBusy(false);
+      if (isMountedRef.current) {
+        setIsCodecHealthBusy(false);
+      }
     }
   };
 
@@ -796,12 +835,17 @@ function CodecHealthSettings() {
     setCodecHealthStatus(null);
     try {
       await clearGeneratedImageCache(scope);
-      setCodecHealth(await getCodecHealth());
+      const report = await getCodecHealth();
+      if (!isMountedRef.current) return;
+      setCodecHealth(report);
       setCodecHealthStatus(`${formatCacheScope(scope)} cache cleared`);
     } catch (error) {
+      if (!isMountedRef.current) return;
       setCodecHealthStatus(error instanceof Error ? error.message : String(error));
     } finally {
-      setIsCodecHealthBusy(false);
+      if (isMountedRef.current) {
+        setIsCodecHealthBusy(false);
+      }
     }
   };
 

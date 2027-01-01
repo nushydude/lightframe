@@ -1,6 +1,8 @@
+import { useRef } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import type { ContactSheetSearchResult } from '../services/contactSheetSearch';
 import { useViewerStore } from '../state/viewerStore';
 
@@ -362,5 +364,211 @@ describe('ContactSheetQuickPreview', () => {
     expect(onOpenInViewer).not.toHaveBeenCalled();
     expect(onToggleFavorite).not.toHaveBeenCalled();
     expect(onToggleMark).not.toHaveBeenCalled();
+  });
+
+  it('shows an error message instead of an infinite loading spinner when preview loading fails', async () => {
+    getCachedThumbnailMock.mockReturnValue(null);
+    getPreviewAssetMock.mockRejectedValueOnce(new Error('decode failed'));
+
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('broken.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load preview');
+    expect(screen.queryByText('Loading preview…')).not.toBeInTheDocument();
+  });
+
+  it('does not eat a subsequent backdrop close click after panning and releasing over the image', async () => {
+    const onClose = vi.fn();
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('pan.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={onClose}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const img = await screen.findByRole('img', { name: 'pan.jpg' });
+    fireEvent.doubleClick(img);
+    fireEvent.pointerDown(img, { button: 0, pointerId: 1, clientX: 50, clientY: 50 });
+    fireEvent.pointerMove(img, { pointerId: 1, clientX: 90, clientY: 80 });
+    fireEvent.pointerUp(img, { pointerId: 1, clientX: 90, clientY: 80 });
+    fireEvent.click(img);
+
+    const stage = screen.getByTestId('quick-preview-stage');
+    fireEvent.click(stage);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('traps Tab focus within the quick preview dialog and restores focus on unmount', async () => {
+    const triggerButton = document.createElement('button');
+    triggerButton.textContent = 'Trigger';
+    document.body.appendChild(triggerButton);
+    triggerButton.focus();
+    expect(document.activeElement).toBe(triggerButton);
+
+    const { unmount } = render(
+      <ContactSheetQuickPreview
+        result={createResult('focus.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Quick preview: focus.jpg' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    const closeBtn = screen.getByRole('button', { name: 'Close quick preview' });
+    closeBtn.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Reset zoom' }));
+
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(closeBtn);
+
+    unmount();
+    expect(document.activeElement).toBe(triggerButton);
+    triggerButton.remove();
+  });
+
+  it('falls back to preview without re-requesting full resolution in a loop when the full image errors', async () => {
+    getPreviewAssetMock.mockResolvedValue('asset://preview/zoom-err.jpg');
+    requestFullAssetMock.mockResolvedValue('asset://full/zoom-err.jpg');
+
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('zoom-err.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const img = await screen.findByRole('img', { name: 'zoom-err.jpg' });
+    await waitFor(() => expect(img).toHaveAttribute('src', 'asset://preview/zoom-err.jpg'));
+
+    fireEvent.doubleClick(img);
+    await waitFor(() => expect(img).toHaveAttribute('src', 'asset://full/zoom-err.jpg'));
+    expect(requestFullAssetMock).toHaveBeenCalledTimes(1);
+
+    fireEvent.error(img);
+    await waitFor(() => expect(img).toHaveAttribute('src', 'asset://preview/zoom-err.jpg'));
+    expect(requestFullAssetMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not hijack Tab focus from an overlapping top modal using useModalFocusTrap', () => {
+    function OverlappingModal() {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocusTrap({ isOpen: true, containerRef: ref, onClose: vi.fn() });
+      return (
+        <div
+          ref={ref}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Overlapping settings"
+          tabIndex={-1}
+        >
+          <button type="button">Settings First</button>
+          <button type="button">Settings Last</button>
+        </div>
+      );
+    }
+
+    render(
+      <>
+        <ContactSheetQuickPreview
+          result={createResult('stacked.jpg', 0)}
+          resultIndex={0}
+          totalResults={1}
+          isFavorite={false}
+          isMarked={false}
+          onClose={vi.fn()}
+          onOpenInViewer={vi.fn()}
+          onStep={vi.fn()}
+          onToggleFavorite={vi.fn()}
+          onToggleMark={vi.fn()}
+          onCopyImage={vi.fn()}
+          onCopyPath={vi.fn()}
+        />
+        <OverlappingModal />
+      </>
+    );
+
+    const settingsLast = screen.getByRole('button', { name: 'Settings Last' });
+    const settingsFirst = screen.getByRole('button', { name: 'Settings First' });
+    settingsLast.focus();
+    expect(document.activeElement).toBe(settingsLast);
+
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(settingsFirst);
+  });
+
+  it('shows Filtered indicator and enables Prev/Next stepping buttons when resultIndex is -1 with displayed results', () => {
+    const onStep = vi.fn();
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('filtered-out.jpg', 0)}
+        resultIndex={-1}
+        totalResults={3}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={onStep}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Filtered · 3')).toBeInTheDocument();
+    const prevBtn = screen.getByRole('button', { name: 'Previous image' });
+    const nextBtn = screen.getByRole('button', { name: 'Next image' });
+    fireEvent.click(prevBtn);
+    fireEvent.click(nextBtn);
+    expect(onStep).toHaveBeenNthCalledWith(1, -1);
+    expect(onStep).toHaveBeenNthCalledWith(2, 1);
   });
 });

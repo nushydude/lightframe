@@ -1,8 +1,11 @@
-import { useCallback, useMemo, useState, type UIEvent } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 import { getFileName } from '../services/tauriCommands';
 import { useEditQueueStore, type EditQueueJob } from '../state/editQueueStore';
 
-const QUEUE_ROW_SLOT_HEIGHT = 78;
+const QUEUE_ROW_BASE_HEIGHT = 70;
+const QUEUE_ROW_GAP = 8;
+const QUEUE_ROW_ERROR_LINE_HEIGHT = 16;
+const QUEUE_ROW_ERROR_CHARS_PER_LINE = 36;
 const QUEUE_ROW_OVERSCAN = 4;
 
 interface QueueListMetrics {
@@ -14,6 +17,52 @@ interface VisibleJobRange {
   startIndex: number;
   endIndex: number;
   totalHeight: number;
+  offsets: number[];
+}
+
+function estimateJobRowHeight(job: EditQueueJob): number {
+  if (!job.error) {
+    return QUEUE_ROW_BASE_HEIGHT + QUEUE_ROW_GAP;
+  }
+
+  const estimatedLines = Math.max(1, Math.ceil(job.error.length / QUEUE_ROW_ERROR_CHARS_PER_LINE));
+  return QUEUE_ROW_BASE_HEIGHT + estimatedLines * QUEUE_ROW_ERROR_LINE_HEIGHT + QUEUE_ROW_GAP;
+}
+
+function buildRowOffsets(
+  jobs: EditQueueJob[],
+  measuredHeights: ReadonlyMap<string, number>
+): { offsets: number[]; totalHeight: number } {
+  const offsets: number[] = new Array(jobs.length);
+  let cursor = 0;
+
+  for (let i = 0; i < jobs.length; i += 1) {
+    offsets[i] = cursor;
+    const measured = measuredHeights.get(jobs[i].id);
+    const slotHeight =
+      measured !== undefined ? measured + QUEUE_ROW_GAP : estimateJobRowHeight(jobs[i]);
+    cursor += slotHeight;
+  }
+
+  return { offsets, totalHeight: cursor };
+}
+
+function findFirstIndexAtOrAfter(offsets: number[], target: number): number {
+  let low = 0;
+  let high = offsets.length - 1;
+  let result = offsets.length;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (offsets[mid] >= target) {
+      result = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+
+  return result;
 }
 
 function getJobTitle(job: EditQueueJob): string {
@@ -41,23 +90,27 @@ function getStatusLabel(status: EditQueueJob['status']): string {
   return 'Canceled';
 }
 
-function getVisibleJobRange(jobCount: number, metrics: QueueListMetrics): VisibleJobRange {
-  if (jobCount === 0) {
-    return { startIndex: 0, endIndex: 0, totalHeight: 0 };
+function getVisibleJobRange(
+  jobs: EditQueueJob[],
+  metrics: QueueListMetrics,
+  measuredHeights: ReadonlyMap<string, number>
+): VisibleJobRange {
+  if (jobs.length === 0) {
+    return { startIndex: 0, endIndex: 0, totalHeight: 0, offsets: [] };
   }
 
-  const viewportHeight = Math.max(metrics.viewportHeight, QUEUE_ROW_SLOT_HEIGHT);
-  const visibleSlotCount =
-    Math.ceil(viewportHeight / QUEUE_ROW_SLOT_HEIGHT) + QUEUE_ROW_OVERSCAN * 2;
-  const rawStartIndex = Math.floor(metrics.scrollTop / QUEUE_ROW_SLOT_HEIGHT) - QUEUE_ROW_OVERSCAN;
-  const maxStartIndex = Math.max(0, jobCount - visibleSlotCount);
-  const startIndex = Math.min(Math.max(0, rawStartIndex), maxStartIndex);
-  const endIndex = Math.min(jobCount, startIndex + visibleSlotCount);
+  const { offsets, totalHeight } = buildRowOffsets(jobs, measuredHeights);
+  const viewportHeight = Math.max(metrics.viewportHeight, QUEUE_ROW_BASE_HEIGHT + QUEUE_ROW_GAP);
+  const firstVisible = Math.max(0, findFirstIndexAtOrAfter(offsets, metrics.scrollTop) - 1);
+  const lastVisible = findFirstIndexAtOrAfter(offsets, metrics.scrollTop + viewportHeight);
+  const startIndex = Math.max(0, firstVisible - QUEUE_ROW_OVERSCAN);
+  const endIndex = Math.min(jobs.length, lastVisible + QUEUE_ROW_OVERSCAN + 1);
 
   return {
     startIndex,
     endIndex,
-    totalHeight: jobCount * QUEUE_ROW_SLOT_HEIGHT,
+    totalHeight,
+    offsets,
   };
 }
 
@@ -66,11 +119,41 @@ interface EditQueueRowProps {
   top: number;
   cancelJob: (jobId: string) => void;
   retryJob: (jobId: string) => void;
+  onMeasureHeight: (jobId: string, height: number) => void;
 }
 
-function EditQueueRow({ job, top, cancelJob, retryJob }: EditQueueRowProps) {
+function EditQueueRow({ job, top, cancelJob, retryJob, onMeasureHeight }: EditQueueRowProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const element = rowRef.current;
+    if (!element) {
+      return;
+    }
+
+    const report = () => {
+      const nextHeight = Math.ceil(element.getBoundingClientRect().height || element.offsetHeight);
+      if (nextHeight > 0) {
+        onMeasureHeight(job.id, nextHeight);
+      }
+    };
+
+    report();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    const observer = new ResizeObserver(report);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [job.error, job.id, job.status, onMeasureHeight]);
+
   return (
-    <div className="edit-queue-virtual-row" style={{ transform: `translateY(${top}px)` }}>
+    <div
+      className="edit-queue-virtual-row"
+      ref={rowRef}
+      style={{ transform: `translateY(${top}px)` }}
+    >
       <div className={`edit-queue-row edit-queue-row--${job.status}`}>
         <div className="edit-queue-row-main">
           <div className="edit-queue-row-title">{getJobTitle(job)}</div>
@@ -127,9 +210,20 @@ export function EditQueuePanel() {
     scrollTop: 0,
     viewportHeight: 320,
   });
+  const [measuredHeights, setMeasuredHeights] = useState<Map<string, number>>(() => new Map());
+  const handleMeasureHeight = useCallback((jobId: string, height: number) => {
+    setMeasuredHeights((current) => {
+      if (current.get(jobId) === height) {
+        return current;
+      }
+      const next = new Map(current);
+      next.set(jobId, height);
+      return next;
+    });
+  }, []);
   const visibleRange = useMemo(
-    () => getVisibleJobRange(jobs.length, listMetrics),
-    [jobs.length, listMetrics]
+    () => getVisibleJobRange(jobs, listMetrics, measuredHeights),
+    [jobs, listMetrics, measuredHeights]
   );
   void jobsVersion;
   const visibleJobs = jobs.slice(visibleRange.startIndex, visibleRange.endIndex);
@@ -221,8 +315,9 @@ export function EditQueuePanel() {
                 cancelJob={cancelJob}
                 job={job}
                 key={job.id}
+                onMeasureHeight={handleMeasureHeight}
                 retryJob={retryJob}
-                top={(visibleRange.startIndex + offset) * QUEUE_ROW_SLOT_HEIGHT}
+                top={visibleRange.offsets[visibleRange.startIndex + offset] ?? 0}
               />
             ))}
           </div>

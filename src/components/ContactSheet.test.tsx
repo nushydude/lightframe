@@ -3149,4 +3149,111 @@ describe('ContactSheet', () => {
       vi.useRealTimers();
     }
   });
+
+  it('does not start marquee selection for touch pointers so native touch scrolling works', () => {
+    const images = createContactSheetImages(6);
+    useViewerStore.setState({
+      images,
+      allImages: images,
+      currentIndex: 0,
+      currentImagePath: images[0].path,
+      viewMode: 'grid',
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn()}
+        onGoHome={vi.fn()}
+        onOpenFile={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onRefreshFolder={vi.fn()}
+        onStartSlideshow={vi.fn()}
+      />
+    );
+    const content = document.querySelector('.contact-sheet-content') as HTMLDivElement;
+    vi.spyOn(content, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 500,
+      right: 600,
+      bottom: 500,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(content, {
+      button: 0,
+      pointerId: 7,
+      pointerType: 'touch',
+      isPrimary: true,
+      clientX: 40,
+      clientY: 40,
+    });
+    fireEvent.pointerMove(window, {
+      pointerId: 7,
+      pointerType: 'touch',
+      clientX: 220,
+      clientY: 220,
+    });
+
+    expect(screen.queryByTestId('contact-sheet-marquee')).not.toBeInTheDocument();
+  });
+
+  it('steps Quick Preview strictly across the filtered ContactSheet results rather than raw images', () => {
+    const images = [
+      {
+        path: 'C:/images/cat-1.jpg',
+        file_name: 'cat-1.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        path: 'C:/images/dog-1.jpg',
+        file_name: 'dog-1.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+      {
+        path: 'C:/images/cat-2.jpg',
+        file_name: 'cat-2.jpg',
+        extension: 'jpg',
+        size_bytes: 100,
+        modified_at: '1000',
+      },
+    ];
+    useViewerStore.setState({
+      images,
+      allImages: images,
+      currentIndex: 0,
+      currentImagePath: images[0].path,
+      viewMode: 'grid',
+    });
+
+    render(
+      <ContactSheet
+        onExitGridView={vi.fn()}
+        onGoHome={vi.fn()}
+        onOpenFile={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onRefreshFolder={vi.fn()}
+        onStartSlideshow={vi.fn()}
+      />
+    );
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search filenames' }), {
+      target: { value: 'cat' },
+    });
+
+    fireEvent.click(screen.getByRole('gridcell', { name: 'cat-1.jpg' }));
+    expect(screen.getByRole('dialog', { name: 'Quick preview: cat-1.jpg' })).toBeInTheDocument();
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next image' }));
+    expect(screen.getByRole('dialog', { name: 'Quick preview: cat-2.jpg' })).toBeInTheDocument();
+    expect(useViewerStore.getState().gridPreviewPath).toBe('C:/images/cat-2.jpg');
+    expect(screen.getByText('2 / 2')).toBeInTheDocument();
+  });
 });

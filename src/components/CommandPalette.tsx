@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import {
   COMMAND_CATEGORY_ORDER,
   type CommandCategory,
@@ -444,6 +445,7 @@ export function CommandPalette({ commands, isOpen, onClose }: CommandPaletteProp
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>('All');
   const [activeIndex, setActiveIndex] = useState(0);
+  const paletteRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const recordRecentCommand = useViewerStore((state) => state.recordRecentCommand);
@@ -453,6 +455,13 @@ export function CommandPalette({ commands, isOpen, onClose }: CommandPaletteProp
     query
   );
 
+  useModalFocusTrap({
+    isOpen,
+    containerRef: paletteRef,
+    onClose,
+    initialFocusRef: inputRef,
+  });
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -461,7 +470,6 @@ export function CommandPalette({ commands, isOpen, onClose }: CommandPaletteProp
     setQuery('');
     setSelectedCategory('All');
     setActiveIndex(0);
-    inputRef.current?.focus();
   }, [isOpen]);
 
   useActiveCommandSync({
@@ -474,8 +482,13 @@ export function CommandPalette({ commands, isOpen, onClose }: CommandPaletteProp
 
   const runCommand = async (command: ViewerCommand) => {
     recordRecentCommand(command.id);
-    await command.run();
-    onClose();
+    try {
+      await command.run();
+    } catch (error) {
+      console.error(`Command "${command.id}" failed:`, error);
+    } finally {
+      onClose();
+    }
   };
 
   const handleKeyDown = createPaletteKeyDownHandler({
@@ -493,10 +506,12 @@ export function CommandPalette({ commands, isOpen, onClose }: CommandPaletteProp
   return (
     <div className="command-palette-overlay" onClick={onClose}>
       <div
+        ref={paletteRef}
         className="command-palette"
         role="dialog"
         aria-modal="true"
         aria-labelledby="command-palette-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <CommandPaletteHeader
