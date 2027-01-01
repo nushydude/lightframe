@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRef } from 'react';
 import { ViewerAnalysisHud } from './ViewerAnalysisHud';
@@ -151,5 +151,120 @@ describe('ViewerAnalysisHud', () => {
       />
     );
     expect(drawImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('rotates and aligns focus peaking overlay when the image is rotated 90 degrees', () => {
+    const img = document.createElement('img');
+    Object.defineProperty(img, 'complete', { value: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 32 });
+    Object.defineProperty(img, 'naturalHeight', { value: 16 });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(32 * 16 * 4) })),
+      clearRect: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    useViewerAnalysisStore.setState({ showFocusPeaking: true });
+
+    render(
+      <ViewerAnalysisHud
+        imgRef={{ current: img }}
+        containerRef={{ current: document.createElement('div') }}
+        imageBounds={{ left: 100, top: 50, width: 200, height: 400 }}
+        imageKey="rotated.jpg::1"
+        rotation={90}
+      />
+    );
+
+    const overlay = screen.getByLabelText('Visual analysis overlay') as HTMLCanvasElement;
+    expect(overlay.style.transform).toBe('rotate(90deg)');
+    expect(overlay.style.width).toBe('400px');
+    expect(overlay.style.height).toBe('200px');
+    expect(overlay.style.left).toBe('0px');
+    expect(overlay.style.top).toBe('150px');
+  });
+
+  it('clamps loupe edge sampling, rotates sampling for 90deg rotation, and keeps loupe within viewport bounds', () => {
+    const img = document.createElement('img');
+    Object.defineProperty(img, 'complete', { value: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 400 });
+    Object.defineProperty(img, 'naturalHeight', { value: 300 });
+
+    const drawImage = vi.fn();
+    const rotate = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+      getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(16 * 16 * 4) })),
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate,
+      createImageData: vi.fn((w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+
+    const container = document.createElement('div');
+    vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 500,
+      height: 400,
+      right: 500,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    useViewerAnalysisStore.setState({ showLoupe: true });
+
+    render(
+      <ViewerAnalysisHud
+        imgRef={{ current: img }}
+        containerRef={{ current: container }}
+        imageBounds={{ left: 0, top: 0, width: 500, height: 400 }}
+        imageKey="loupe.jpg::1"
+        rotation={90}
+      />
+    );
+
+    // Move pointer near the bottom-right corner where naive left=x+20 would clip off-screen.
+    act(() => {
+      fireEvent(container, new MouseEvent('pointermove', { clientX: 495, clientY: 395 }));
+      for (const cb of rafCallbacks.splice(0)) {
+        cb(16);
+      }
+    });
+
+    const loupe = screen.getByRole('region', { name: '1:1 precision loupe' }) as HTMLDivElement;
+    const left = parseFloat(loupe.style.left);
+    const top = parseFloat(loupe.style.top);
+    expect(left).toBeGreaterThanOrEqual(8);
+    expect(left + 180).toBeLessThanOrEqual(500);
+    expect(top).toBeGreaterThanOrEqual(8);
+    expect(top + 180).toBeLessThanOrEqual(400);
+
+    expect(rotate).toHaveBeenCalled();
+    expect(drawImage).toHaveBeenCalled();
+    const [, srcX, srcY, sw, sh] = drawImage.mock.calls[drawImage.mock.calls.length - 1];
+    expect(srcX).toBeGreaterThanOrEqual(0);
+    expect(srcX + sw).toBeLessThanOrEqual(400);
+    expect(srcY).toBeGreaterThanOrEqual(0);
+    expect(srcY + sh).toBeLessThanOrEqual(300);
   });
 });

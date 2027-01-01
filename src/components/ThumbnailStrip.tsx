@@ -110,6 +110,9 @@ export function ThumbnailStrip() {
   const thumbnailOwnerRef = useRef(Symbol('thumbnail-strip'));
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const rafTokenRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const pendingKeyboardFocusRef = useRef(false);
   const initialWindow = getCurrentIndexWindow(currentIndex, 0, images.length);
   const pendingScrollLeftRef = useRef(initialWindow.scrollLeft);
   const virtualMetricsRef = useRef(initialWindow.metrics);
@@ -147,17 +150,37 @@ export function ThumbnailStrip() {
     [images]
   );
 
+  const cancelScheduledVirtualMetrics = useCallback(() => {
+    rafTokenRef.current += 1;
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
+
   const scheduleVirtualMetricsUpdate = useCallback(
     (nextScrollLeft: number, nextContainerWidth = virtualMetricsRef.current.containerWidth) => {
       pendingScrollLeftRef.current = nextScrollLeft;
       if (scrollRafRef.current !== null) return;
 
+      const scheduledToken = rafTokenRef.current;
+      const scheduledImages = images;
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        commitVirtualMetrics(pendingScrollLeftRef.current, nextContainerWidth);
+        if (
+          !isMountedRef.current ||
+          rafTokenRef.current !== scheduledToken ||
+          metricsImagesRef.current !== scheduledImages
+        ) {
+          return;
+        }
+        commitVirtualMetrics(
+          pendingScrollLeftRef.current,
+          containerRef.current?.clientWidth ?? nextContainerWidth
+        );
       });
     },
-    [commitVirtualMetrics]
+    [commitVirtualMetrics, images]
   );
 
   const syncScrollToCurrentIndex = useCallback(
@@ -181,6 +204,7 @@ export function ThumbnailStrip() {
   useLayoutEffect(() => {
     if (metricsImagesRef.current === images) return;
 
+    cancelScheduledVirtualMetrics();
     const container = containerRef.current;
     const nextContainerWidth = container?.clientWidth ?? virtualMetricsRef.current.containerWidth;
     const { scrollLeft: nextScrollLeft, metrics: nextMetrics } = getCurrentIndexWindow(
@@ -202,7 +226,7 @@ export function ThumbnailStrip() {
     setVirtualMetrics((currentMetrics) =>
       virtualMetricsEqual(currentMetrics, nextMetrics) ? currentMetrics : nextMetrics
     );
-  }, [currentIndex, images]);
+  }, [cancelScheduledVirtualMetrics, currentIndex, images]);
 
   useEffect(() => {
     preloadThumbnails(
@@ -266,12 +290,12 @@ export function ThumbnailStrip() {
   }, [commitVirtualMetrics, syncScrollToCurrentIndex]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (scrollRafRef.current !== null) {
-        window.cancelAnimationFrame(scrollRafRef.current);
-      }
+      isMountedRef.current = false;
+      cancelScheduledVirtualMetrics();
     };
-  }, []);
+  }, [cancelScheduledVirtualMetrics]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -329,22 +353,29 @@ export function ThumbnailStrip() {
   };
 
   useLayoutEffect(() => {
-    const activeElement = document.activeElement;
-    if (activeElement === containerRef.current) return;
+    const container = containerRef.current;
+    if (!container) return;
 
-    if (
-      activeElement !== document.body &&
-      !containerRef.current?.contains(activeElement) &&
-      !activeElement?.matches('[role="option"]')
-    ) {
+    const activeElement = document.activeElement;
+    if (activeElement === container) return;
+
+    const isFocusedInsideStripOption = Boolean(
+      activeElement && container.contains(activeElement) && activeElement.matches('[role="option"]')
+    );
+    if (!pendingKeyboardFocusRef.current && !isFocusedInsideStripOption) {
       return;
     }
 
     const activePath = images[currentIndex]?.path;
     const activeButton = Array.from(
-      containerRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []
+      container.querySelectorAll<HTMLButtonElement>('[role="option"]')
     ).find((button) => button.dataset.imagePath === activePath);
-    activeButton?.focus();
+    if (activeButton) {
+      pendingKeyboardFocusRef.current = false;
+      if (activeButton !== activeElement) {
+        activeButton.focus({ preventScroll: true });
+      }
+    }
   }, [currentIndex, endIndex, images, startIndex]);
 
   if (images.length <= 1) return null;
@@ -392,7 +423,10 @@ export function ThumbnailStrip() {
                 if (nextIndex !== null) {
                   event.preventDefault();
                   event.stopPropagation();
-                  setCurrentIndex(nextIndex);
+                  if (nextIndex !== currentIndex) {
+                    pendingKeyboardFocusRef.current = true;
+                    setCurrentIndex(nextIndex);
+                  }
                 }
               }}
               role="option"

@@ -287,8 +287,89 @@ describe('CompareView', () => {
 
     const slider = screen.getByLabelText('Split wipe position');
     fireEvent.change(slider, { target: { value: '25' } });
-    const primaryImg = document.querySelector<HTMLImageElement>('.compare-wipe-primary');
-    expect(primaryImg?.style.clipPath).toBe('inset(0px 75% 0px 0px)');
+    const primaryClip = document.querySelector<HTMLDivElement>('.compare-wipe-primary-clip');
+    expect(primaryClip?.style.clipPath).toBe('inset(0px 75% 0px 0px)');
+  });
+
+  it('focuses either pane reliably on click in 2-Up mode and keeps 4-Up badge synced with store focus', async () => {
+    const images = ['a', 'b', 'c', 'd'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    await waitFor(() => expect(getPreviewAssetMock).toHaveBeenCalledTimes(2));
+
+    const primaryPane = screen.getByLabelText('Primary image pane');
+    const candidatePane = screen.getByLabelText('Candidate image pane');
+    expect(useViewerStore.getState().compareFocusedPane).toBe('secondary');
+
+    fireEvent.click(primaryPane);
+    expect(useViewerStore.getState().compareFocusedPane).toBe('primary');
+    expect(primaryPane).toHaveClass('focused');
+
+    fireEvent.click(candidatePane);
+    expect(useViewerStore.getState().compareFocusedPane).toBe('secondary');
+    expect(candidatePane).toHaveClass('focused');
+
+    fireEvent.click(screen.getByRole('button', { name: '4-Up' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Candidate 1 image pane')).toBeInTheDocument()
+    );
+    expect(screen.getByLabelText('Candidate 1 image pane')).toHaveClass('focused');
+
+    fireEvent.click(screen.getByLabelText('Primary image pane'));
+    expect(useViewerStore.getState().compareFocusedPane).toBe('primary');
+    expect(screen.getByLabelText('Primary image pane')).toHaveClass('focused');
+  });
+
+  it('allows panning in Split Wipe and Flicker modes when zoomed and keeps wipe clip aligned', async () => {
+    const images = ['a', 'b'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+    useViewerStore.getState().setZoomLevel(2);
+
+    render(<CompareView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Split Wipe' }));
+
+    await waitFor(() => {
+      expect(document.querySelector('.compare-wipe-primary')).toBeInTheDocument();
+    });
+
+    const wipeCanvas = document.querySelector<HTMLDivElement>('.compare-wipe-canvas')!;
+    fireEvent.mouseDown(wipeCanvas, { button: 0, clientX: 20, clientY: 30 });
+    fireEvent.mouseMove(wipeCanvas, { clientX: 50, clientY: 70 });
+    fireEvent.mouseUp(wipeCanvas);
+
+    expect(useViewerStore.getState().panX).toBe(30);
+    expect(useViewerStore.getState().panY).toBe(40);
+    const primaryClip = document.querySelector<HTMLDivElement>('.compare-wipe-primary-clip')!;
+    expect(primaryClip.style.transform).toBe('');
+    expect(primaryClip.style.clipPath).toBe('inset(0px 50% 0px 0px)');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Flicker / Diff' }));
+    await waitFor(() => {
+      expect(document.querySelector('.compare-flicker-canvas')).toBeInTheDocument();
+    });
+
+    const flickerCanvas = document.querySelector<HTMLDivElement>('.compare-flicker-canvas')!;
+    fireEvent.mouseDown(flickerCanvas, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(flickerCanvas, { clientX: 25, clientY: 35 });
+    fireEvent.mouseUp(flickerCanvas);
+
+    expect(useViewerStore.getState().panX).toBe(45);
+    expect(useViewerStore.getState().panY).toBe(65);
   });
 
   it('supports Flicker A/B toggle and Difference blend mode', async () => {

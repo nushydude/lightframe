@@ -3219,4 +3219,93 @@ describe('ViewerChrome', () => {
 
     expect(grantOutput).toHaveBeenCalledWith('C:\\dir\\a$&b.png\\a$&b-cropped.png');
   });
+
+  it('ignores right-click and outside drag-release on zoom buttons', () => {
+    const zoomInSpy = vi.fn();
+    const zoomOutSpy = vi.fn();
+    const resetZoomSpy = vi.fn();
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+      zoomIn: zoomInSpy,
+      zoomOut: zoomOutSpy,
+      resetZoom: resetZoomSpy,
+    });
+
+    render(<ViewerChrome {...defaultProps} />);
+
+    const zoomInBtn = screen.getByLabelText('Zoom in');
+    const zoomOutBtn = screen.getByLabelText('Zoom out');
+    const zoomResetBtn = screen.getByLabelText('Reset zoom to fit');
+
+    // Right-click down+up must not zoom
+    fireEvent.pointerDown(zoomInBtn, { button: 2, pointerType: 'mouse' });
+    fireEvent.pointerUp(zoomInBtn, { button: 2, pointerType: 'mouse' });
+    fireEvent.mouseUp(zoomInBtn, { button: 2 });
+    expect(zoomInSpy).not.toHaveBeenCalled();
+
+    // Drag-release (pointerUp/mouseUp without prior primary pointerDown on the button) must not zoom
+    fireEvent.pointerUp(zoomOutBtn, { button: 0, pointerType: 'mouse' });
+    fireEvent.mouseUp(zoomOutBtn, { button: 0 });
+    expect(zoomOutSpy).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(zoomResetBtn, { button: 0, pointerType: 'mouse' });
+    fireEvent.mouseUp(zoomResetBtn, { button: 0 });
+    expect(resetZoomSpy).not.toHaveBeenCalled();
+
+    // Genuine primary pointerDown + pointerUp DOES trigger zoom once
+    fireEvent.pointerDown(zoomInBtn, { button: 0, pointerType: 'mouse' });
+    fireEvent.pointerUp(zoomInBtn, { button: 0, pointerType: 'mouse' });
+    expect(zoomInSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('adds aria-modal, focus trap, and Escape dismissal to projector-grid-prompt', async () => {
+    useSettingsStore.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        promptProjectorGridOnOpen: true,
+        openProjectorInGridView: false,
+      },
+    }));
+    useViewerStore.setState({
+      currentImagePath: 'C:/Images/photo.jpg',
+      images: [
+        {
+          path: 'C:/Images/photo.jpg',
+          file_name: 'photo.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: '1',
+        },
+      ],
+      currentIndex: 0,
+      viewMode: 'viewer',
+    });
+    vi.spyOn(tauriCommands, 'openSecondaryWindow').mockResolvedValue(undefined);
+
+    render(<ViewerChrome {...defaultProps} />);
+
+    const projectorBtn = screen.getByLabelText('Open projector mode');
+    projectorBtn.focus();
+    await act(async () => {
+      fireEvent.click(projectorBtn);
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Projector mode setup' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Projector mode setup' })).not.toBeInTheDocument();
+  });
 });

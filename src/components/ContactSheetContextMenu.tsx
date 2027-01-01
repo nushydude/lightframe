@@ -1,8 +1,8 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { clampMenuPosition } from '../services/contextMenuPosition';
+import { Fragment, useEffect, useRef, type RefObject } from 'react';
 import type { QuickDestination } from '../types/settings';
 import { ContextMenuBackdrop, ContextMenuTouchHeader } from './ContextMenuTouchChrome';
 import { ToolbarIcon } from './ToolbarIcon';
+import { useClampedContextMenuPosition } from '../hooks/useClampedContextMenuPosition';
 
 const FALLBACK_MENU_WIDTH_PX = 250;
 const FALLBACK_MENU_HEIGHT_PX = 420;
@@ -55,28 +55,6 @@ interface ContextMenuSectionSpec {
   title: string;
   ariaLabel: string;
   items: ContextMenuItemSpec[];
-}
-
-function useClampedMenuPosition(
-  menuRef: RefObject<HTMLDivElement | null>,
-  x: number,
-  y: number,
-  touchFriendly: boolean
-) {
-  const fallbackWidth = touchFriendly ? TOUCH_FALLBACK_MENU_WIDTH_PX : FALLBACK_MENU_WIDTH_PX;
-  const fallbackHeight = touchFriendly ? TOUCH_FALLBACK_MENU_HEIGHT_PX : FALLBACK_MENU_HEIGHT_PX;
-  const [position, setPosition] = useState(() =>
-    clampMenuPosition(x, y, fallbackWidth, fallbackHeight, window.innerWidth, window.innerHeight)
-  );
-
-  useLayoutEffect(() => {
-    const rect = menuRef.current?.getBoundingClientRect();
-    const width = rect && rect.width > 0 ? rect.width : fallbackWidth;
-    const height = rect && rect.height > 0 ? rect.height : fallbackHeight;
-    setPosition(clampMenuPosition(x, y, width, height, window.innerWidth, window.innerHeight));
-  }, [fallbackHeight, fallbackWidth, menuRef, touchFriendly, x, y]);
-
-  return position;
 }
 
 function useContextMenuDismiss(menuRef: RefObject<HTMLDivElement | null>, onClose: () => void) {
@@ -364,7 +342,14 @@ function ContextMenuTransferSubmenu({
 export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
   const touchFriendly = Boolean(props.touchFriendly);
   const menuRef = useRef<HTMLDivElement>(null);
-  const position = useClampedMenuPosition(menuRef, props.x, props.y, touchFriendly);
+  const position = useClampedContextMenuPosition(
+    menuRef,
+    props.x,
+    props.y,
+    touchFriendly ? TOUCH_FALLBACK_MENU_WIDTH_PX : FALLBACK_MENU_WIDTH_PX,
+    touchFriendly ? TOUCH_FALLBACK_MENU_HEIGHT_PX : FALLBACK_MENU_HEIGHT_PX,
+    String(touchFriendly)
+  );
   useContextMenuDismiss(menuRef, props.onClose);
 
   const sections = buildContextMenuSections(props);
@@ -391,10 +376,18 @@ export function ContactSheetContextMenu(props: ContactSheetContextMenuProps) {
         role="menu"
         aria-label={`Actions for ${props.fileName}`}
         data-presentation={touchFriendly ? 'touch' : 'pointer'}
-        style={{ left: position.left, top: position.top }}
+        style={{
+          left: position.left,
+          top: position.top,
+          maxWidth: 'calc(100vw - 16px)',
+          maxHeight: 'calc(100vh - 16px)',
+        }}
         onClick={(event) => event.stopPropagation()}
         onDoubleClick={(event) => event.stopPropagation()}
-        onContextMenu={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
       >
         {touchFriendly && (
           <ContextMenuTouchHeader
