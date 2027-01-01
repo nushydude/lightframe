@@ -643,4 +643,73 @@ describe('imageAssetCache', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('invalidates cached full-asset URLs when a new session or rotated image_id is registered', async () => {
+    const { registerSession } = await import('./folderSession');
+    const { requestFullAsset } = await loadCacheModule();
+    const path = 'C:/images/session-bound.jpg';
+
+    let callIndex = 0;
+    convertFileSrcMock.mockImplementation(() => `lightframe-media://localhost/call-${++callIndex}`);
+
+    registerSession({
+      sessionId: 'session-1',
+      folderPath: 'C:/images',
+      images: [
+        {
+          path,
+          file_name: 'session-bound.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: null,
+          image_id: 'img-1',
+        },
+      ],
+    });
+
+    const first = await requestFullAsset(path);
+    const cached = await requestFullAsset(path);
+    expect(cached).toBe(first);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(1);
+
+    // Reopening the same folder with a new session ID must bypass the stale cached URL.
+    registerSession({
+      sessionId: 'session-2',
+      folderPath: 'C:/images',
+      images: [
+        {
+          path,
+          file_name: 'session-bound.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: null,
+          image_id: 'img-1',
+        },
+      ],
+    });
+
+    const afterNewSession = await requestFullAsset(path);
+    expect(afterNewSession).not.toBe(first);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(2);
+
+    // Rotating image_id within the same session must also bypass the stale cached URL.
+    registerSession({
+      sessionId: 'session-2',
+      folderPath: 'C:/images',
+      images: [
+        {
+          path,
+          file_name: 'session-bound.jpg',
+          extension: 'jpg',
+          size_bytes: 100,
+          modified_at: null,
+          image_id: 'img-2',
+        },
+      ],
+    });
+
+    const afterRotatedId = await requestFullAsset(path);
+    expect(afterRotatedId).not.toBe(afterNewSession);
+    expect(convertFileSrcMock).toHaveBeenCalledTimes(3);
+  });
 });

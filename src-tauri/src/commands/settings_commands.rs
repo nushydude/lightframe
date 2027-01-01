@@ -512,12 +512,34 @@ pub fn read_settings_sync(app: &AppHandle) -> Result<AppSettings, String> {
     Ok(settings)
 }
 
-/// Read application settings
+pub(crate) fn redact_settings_for_window(
+    window_label: &str,
+    mut settings: AppSettings,
+) -> AppSettings {
+    if window_label != "main" {
+        settings.recent_folders.clear();
+        settings.quick_destinations.clear();
+        settings.persisted_marked_folders.clear();
+        settings.external_editor_path = None;
+        settings.external_editor_label = None;
+    }
+    settings
+}
+
+/// Read application settings (redacting user directory history and external editor config for non-main windows)
 #[tauri::command]
-pub async fn read_settings(app: AppHandle) -> Result<AppSettings, String> {
-    tokio::task::spawn_blocking(move || read_settings_sync(&app))
-        .await
-        .map_err(|e| format!("Settings read task failed: {}", e))?
+pub async fn read_settings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<AppSettings, String> {
+    let window_label = window.label().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let settings =
+            if window_label == "main" { read_settings_sync(&app)? } else { cached_settings(&app)? };
+        Ok(redact_settings_for_window(&window_label, settings))
+    })
+    .await
+    .map_err(|e| format!("Settings read task failed: {}", e))?
 }
 
 /// Write application settings (strips `persisted_marked_folders` from `settings.json`
@@ -598,6 +620,49 @@ mod tests {
         let settings = read_settings_from_path(&path).unwrap();
         assert_eq!(settings.theme, AppSettings::default().theme);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn redact_settings_for_secondary_clears_directory_history_and_preserves_ui_prefs() {
+        let mut settings = AppSettings::default();
+        settings.theme = "light".to_string();
+        settings.default_fit_mode = "actual".to_string();
+        settings.recent_folders = vec![super::super::RecentFolder {
+            path: r"C:\Users\Alice\Private".to_string(),
+            label: "Private".to_string(),
+            opened_at: 123,
+        }];
+        settings.quick_destinations = vec![super::super::QuickDestination {
+            id: "dest-1".to_string(),
+            path: r"C:\Users\Alice\Export".to_string(),
+            label: "Export".to_string(),
+        }];
+        settings.persisted_marked_folders = vec![PersistedMarkedFolder {
+            folder_path: r"C:\Users\Alice\Private".to_string(),
+            marked_paths: vec![r"C:\Users\Alice\Private\secret.jpg".to_string()],
+            updated_at: 456,
+        }];
+        settings.external_editor_path = Some(r"C:\Program Files\Editor\editor.exe".to_string());
+        settings.external_editor_label = Some("Editor".to_string());
+
+        let main_view = redact_settings_for_window("main", settings.clone());
+        assert_eq!(main_view.recent_folders.len(), 1);
+        assert_eq!(main_view.quick_destinations.len(), 1);
+        assert_eq!(main_view.persisted_marked_folders.len(), 1);
+        assert_eq!(
+            main_view.external_editor_path.as_deref(),
+            Some(r"C:\Program Files\Editor\editor.exe")
+        );
+        assert_eq!(main_view.external_editor_label.as_deref(), Some("Editor"));
+
+        let secondary_view = redact_settings_for_window("secondary", settings);
+        assert_eq!(secondary_view.theme, "light");
+        assert_eq!(secondary_view.default_fit_mode, "actual");
+        assert!(secondary_view.recent_folders.is_empty());
+        assert!(secondary_view.quick_destinations.is_empty());
+        assert!(secondary_view.persisted_marked_folders.is_empty());
+        assert_eq!(secondary_view.external_editor_path, None);
+        assert_eq!(secondary_view.external_editor_label, None);
     }
 
     #[test]

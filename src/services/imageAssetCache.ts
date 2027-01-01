@@ -1,4 +1,5 @@
 import { invalidateImageMetadata } from './imageMetadataCache';
+import { imageMetadataIdentity } from './folderSession';
 import {
   convertFileSrc,
   generatedImageAssetToUrl,
@@ -32,6 +33,7 @@ import {
 type ImageAssetEntry = {
   url: string;
   version: number;
+  sessionIdentity?: string;
   estimatedBytes: number;
   lastUsedAt: number;
 };
@@ -128,6 +130,7 @@ function updateUrlSearchParams(url: string, update: (params: URLSearchParams) =>
 function createCacheEntry(
   path: string,
   version: number,
+  sessionIdentity: string | undefined,
   dimensions?: { width?: number | null; height?: number | null }
 ): ImageAssetEntry {
   const baseUrl = convertFileSrc(path);
@@ -135,6 +138,7 @@ function createCacheEntry(
   return {
     url,
     version,
+    sessionIdentity,
     estimatedBytes: estimateFullAssetBytes({
       url,
       width: dimensions?.width,
@@ -391,9 +395,13 @@ function createAbortError(message: string): Error {
   return error;
 }
 
-function buildFullAssetEntry(path: string, options?: CacheReadOptions): ImageAssetEntry {
+function buildFullAssetEntry(
+  path: string,
+  sessionIdentity: string | undefined,
+  options?: CacheReadOptions
+): ImageAssetEntry {
   const startVersion = currentVersion(path);
-  const entry = createCacheEntry(path, startVersion, options);
+  const entry = createCacheEntry(path, startVersion, sessionIdentity, options);
   const resolvedVersion = Math.max(startVersion, currentVersion(path));
 
   if (resolvedVersion !== entry.version) {
@@ -429,8 +437,12 @@ function createPreviewAssetEntry(
   };
 }
 
-function fullAssetWorkKey(path: string, version: number): string {
-  return `full::${path}::${version}`;
+function fullAssetWorkKey(
+  path: string,
+  version: number,
+  sessionIdentity: string | undefined
+): string {
+  return `full::${path}::${version}::${sessionIdentity ?? ''}`;
 }
 
 function previewAssetWorkKey(path: string, maxDimension: number, version: number): string {
@@ -447,9 +459,10 @@ function workScope(priority: ImageWorkPriority): 'interactive' | 'background' {
 function scopedFullAssetWorkKey(
   path: string,
   version: number,
+  sessionIdentity: string | undefined,
   priority: ImageWorkPriority
 ): string {
-  return `${fullAssetWorkKey(path, version)}::${workScope(priority)}`;
+  return `${fullAssetWorkKey(path, version, sessionIdentity)}::${workScope(priority)}`;
 }
 
 function scopedPreviewAssetWorkKey(
@@ -462,13 +475,17 @@ function scopedPreviewAssetWorkKey(
 }
 
 function storeFullAsset(path: string, entry: ImageAssetEntry, options?: CacheReadOptions): string {
-  if (!shouldStore(options)) {
+  if (!shouldStore(options) || imageMetadataIdentity(path) !== entry.sessionIdentity) {
     syncImageAssetTelemetry();
     return entry.url;
   }
 
   const current = fullImageAssetCache.get(path);
-  if (current && current.version >= entry.version) {
+  if (
+    current &&
+    current.sessionIdentity === entry.sessionIdentity &&
+    current.version >= entry.version
+  ) {
     current.lastUsedAt = Date.now();
     recordFullAssetCacheHit();
     syncImageAssetTelemetry();
@@ -586,8 +603,9 @@ async function loadFullAssetWithPriority(
   options?: CacheReadOptions
 ): Promise<string> {
   const version = currentVersion(path);
+  const sessionIdentity = imageMetadataIdentity(path);
   const cached = fullImageAssetCache.get(path);
-  if (cached && cached.version === version) {
+  if (cached && cached.version === version && cached.sessionIdentity === sessionIdentity) {
     cached.lastUsedAt = Date.now();
     recordFullAssetCacheHit();
     syncImageAssetTelemetry();
@@ -597,7 +615,7 @@ async function loadFullAssetWithPriority(
   retainMutationVersion(path, version);
   return imageWorkScheduler
     .schedule({
-      key: scopedFullAssetWorkKey(path, version, priority),
+      key: scopedFullAssetWorkKey(path, version, sessionIdentity, priority),
       priority,
       sourcePath: path,
       generationToken: version,
@@ -608,7 +626,7 @@ async function loadFullAssetWithPriority(
         }
 
         recordFullAssetCacheMiss();
-        const entry = buildFullAssetEntry(path, options);
+        const entry = buildFullAssetEntry(path, sessionIdentity, options);
 
         if (signal.aborted) {
           throw createAbortError('Full asset work aborted after execution.');

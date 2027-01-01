@@ -814,8 +814,28 @@ fn registered_command_surface_has_no_legacy_privileged_path_or_plugin_reveal_byp
     ] {
         assert!(!handler.contains(raw), "{raw}");
     }
-    assert!(!include_str!("../../capabilities/default.json")
-        .contains("opener:allow-reveal-item-in-dir"));
+    let main_cap = include_str!("../../capabilities/main.json");
+    let secondary_cap = include_str!("../../capabilities/secondary.json");
+    let tauri_conf = include_str!("../../tauri.conf.json");
+
+    assert!(!main_cap.contains("opener:allow-reveal-item-in-dir"));
+    assert!(!main_cap.contains("dialog:default"));
+    assert!(main_cap.contains("dialog:allow-confirm"));
+
+    for forbidden_in_secondary in
+        ["opener:", "dialog:", "updater:", "process:", "core:webview:allow-create-webview-window"]
+    {
+        assert!(
+            !secondary_cap.contains(forbidden_in_secondary),
+            "secondary capability must not grant {forbidden_in_secondary}"
+        );
+    }
+
+    assert!(
+        !tauri_conf.contains("\"**\""),
+        "tauri.conf.json must not contain wildcard asset scope"
+    );
+    assert!(tauri_conf.contains("lightframe-media:"));
     for command in [
         "get_image_metadata",
         "get_image_caption",

@@ -1,7 +1,13 @@
 import { useRef } from 'react';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useMarkedSelectionPersistence } from './useAppWindowEffects';
+import {
+  useIdleMemoryTrim,
+  useMarkedSelectionPersistence,
+  usePerformanceCacheConfiguration,
+} from './useAppWindowEffects';
+import { trimIdleMediaCaches } from '../services/tauriCommands';
+import { configureNativeMedia } from '../services/nativeMedia';
 import {
   beginMarkedSelectionHydration,
   completeMarkedSelectionHydration,
@@ -20,6 +26,10 @@ vi.mock('../services/tauriCommands', () => ({
   setWebviewMemoryUsageTarget: vi.fn().mockResolvedValue(undefined),
   trimIdleMediaCaches: vi.fn().mockResolvedValue(undefined),
   updateRecentFoldersJumpList: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock('../services/nativeMedia', () => ({
+  configureNativeMedia: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -304,5 +314,54 @@ describe('useMarkedSelectionPersistence (C-5)', () => {
       'c:/A/1.jpg',
       'c:/A/2.jpg',
     ]);
+  });
+});
+
+describe('secondary window main_only command gating (BL-032)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('skips configureNativeMedia in secondary windows and calls it in main windows', () => {
+    renderHook(() => usePerformanceCacheConfiguration('balanced', false));
+    expect(configureNativeMedia).not.toHaveBeenCalled();
+
+    renderHook(() => usePerformanceCacheConfiguration('balanced', true));
+    expect(configureNativeMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips trimIdleMediaCaches on idle trim in secondary windows and calls it in main windows', () => {
+    const secondary = renderHook(() =>
+      useIdleMemoryTrim({
+        isMainWindow: false,
+        isSecondary: true,
+        currentImagePath: null,
+        viewMode: 'viewer',
+      })
+    );
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(trimIdleMediaCaches).not.toHaveBeenCalled();
+    secondary.unmount();
+
+    const main = renderHook(() =>
+      useIdleMemoryTrim({
+        isMainWindow: true,
+        isSecondary: false,
+        currentImagePath: null,
+        viewMode: 'viewer',
+      })
+    );
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(trimIdleMediaCaches).toHaveBeenCalledTimes(1);
+    main.unmount();
   });
 });

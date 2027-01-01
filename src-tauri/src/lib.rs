@@ -14,6 +14,7 @@ mod image_metadata;
 pub mod image_resource_policy;
 mod logging;
 mod media_executor;
+mod media_protocol;
 mod native_codecs;
 mod path_normalization;
 mod raw_preview;
@@ -48,15 +49,19 @@ pub(crate) fn resolve_isolated_data_dir_from_env() -> Option<PathBuf> {
 
 #[tauri::command]
 fn acquire_slideshow_display_inhibition(
+    window: tauri::WebviewWindow,
     inhibition: State<'_, display_inhibition::DisplayInhibition>,
 ) -> Result<(), String> {
+    authority::main_only(window.label())?;
     inhibition.inner().acquire()
 }
 
 #[tauri::command]
 fn release_slideshow_display_inhibition(
+    window: tauri::WebviewWindow,
     inhibition: State<'_, display_inhibition::DisplayInhibition>,
 ) -> Result<(), String> {
+    authority::main_only(window.label())?;
     inhibition.inner().release()
 }
 
@@ -109,6 +114,9 @@ pub fn run() {
     let executor = media_executor::MediaExecutor::default();
     executor.install_global();
     builder
+        .register_asynchronous_uri_scheme_protocol("lightframe-media", |ctx, request, responder| {
+            media_protocol::handle_media_protocol_request(ctx, request, responder);
+        })
         .manage(executor)
         .manage(authority::Authority::default())
         .manage(display_inhibition::DisplayInhibition::default())
@@ -292,5 +300,12 @@ mod tests {
             parse_isolated_data_dir(Some(absolute.clone().into_os_string())),
             Some(absolute)
         );
+    }
+
+    #[test]
+    fn main_only_guard_allows_main_and_rejects_secondary_and_unknown_windows() {
+        assert!(authority::main_only("main").is_ok());
+        assert_eq!(authority::main_only("secondary").unwrap_err(), "AUTHORITY_WINDOW_DENIED");
+        assert_eq!(authority::main_only("popup").unwrap_err(), "AUTHORITY_WINDOW_DENIED");
     }
 }

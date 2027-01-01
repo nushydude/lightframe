@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { registerSession } from './folderSession';
 import {
   acquireSlideshowDisplayInhibition,
+  convertFileSrc,
+  generatedImageAssetToUrl,
   getAnimationFrame,
   getDiagnosticsLogs,
   getImageCaption,
@@ -135,8 +137,52 @@ describe('tauriCommands memory target and animation frame cache wrappers', () =>
       imageId: 'anim-img',
       frameIndex: 0,
     });
-    expect(url).toContain('frame-0.png');
-    expect(url).toContain('v=k0');
+    expect(url).toBe('lightframe-media://localhost/generated/animation-frames/frame-0.png?v=k0');
+  });
+
+  it('builds session-scoped lightframe-media URLs and rejects unauthorized paths', () => {
+    registerSession({
+      sessionId: 'media-session-1',
+      folderPath: 'C:/Photos',
+      images: [
+        {
+          image_id: 'img-42',
+          session_id: 'media-session-1',
+          path: 'C:/Photos/cat.jpg',
+          file_name: 'cat.jpg',
+          extension: 'jpg',
+          size_bytes: 512,
+          modified_at: null,
+        },
+      ],
+    });
+
+    expect(convertFileSrc('C:/Photos/cat.jpg')).toBe(
+      'lightframe-media://localhost/session/media-session-1/image/img-42'
+    );
+    expect(() => convertFileSrc('C:/Windows/System32/secret.jpg')).toThrow();
+
+    expect(
+      generatedImageAssetToUrl({
+        file_path: 'C:/cache/thumbnails/thumb-1.jpg',
+        cache_key: 'hash1',
+        media_path: 'generated/thumbnails/thumb-1.jpg',
+      })
+    ).toBe('lightframe-media://localhost/generated/thumbnails/thumb-1.jpg?v=hash1');
+
+    expect(
+      generatedImageAssetToUrl({
+        file_path: 'C:/Temp/lightframe-generated-assets/fallback-1.jpg',
+        cache_key: 'hash2',
+      })
+    ).toBe('lightframe-media://localhost/generated/temp-fallback/fallback-1.jpg?v=hash2');
+
+    expect(() =>
+      generatedImageAssetToUrl({
+        file_path: 'C:/Windows/System32/drivers/etc/hosts',
+        cache_key: 'bad',
+      })
+    ).toThrow(/outside allowed media cache buckets/);
   });
 });
 
