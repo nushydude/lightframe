@@ -14,7 +14,7 @@ use windows::{
 };
 
 #[cfg(windows)]
-fn encode_windows_api_path(path: &Path) -> Result<Vec<u16>, String> {
+pub(crate) fn encode_windows_api_path(path: &Path) -> Result<Vec<u16>, String> {
     let absolute = std::path::absolute(path)
         .map_err(|error| format!("Failed to resolve Windows path '{}': {error}", path.display()))?;
     let path_wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();

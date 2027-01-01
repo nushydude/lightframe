@@ -122,16 +122,18 @@ pub async fn delete_ai_model(
     ai_jobs: State<'_, AiJobManager>,
 ) -> Result<AiStatus, String> {
     main_only(window.label())?;
-    if ai_jobs.has_active_job() {
-        return Err("Cannot remove AI models while an AI job is running.".to_string());
-    }
+    let maintenance_guard =
+        ai_jobs.try_begin_maintenance("Cannot remove AI models while an AI job is running.")?;
     let cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
-    tauri::async_runtime::spawn_blocking(move || delete_ai_models(&cache_dir))
-        .await
-        .map_err(|e| format!("AI model delete worker failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = maintenance_guard;
+        delete_ai_models(&cache_dir)
+    })
+    .await
+    .map_err(|e| format!("AI model delete worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -141,14 +143,14 @@ pub async fn clear_ai_embedding_cache(
     ai_jobs: State<'_, AiJobManager>,
 ) -> Result<AiStatus, String> {
     main_only(window.label())?;
-    if ai_jobs.has_active_job() {
-        return Err("Cannot clear AI embedding cache while an AI job is running.".to_string());
-    }
+    let maintenance_guard = ai_jobs
+        .try_begin_maintenance("Cannot clear AI embedding cache while an AI job is running.")?;
     let cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = maintenance_guard;
         clear_embedding_cache(&embedding_cache_dir(&cache_dir))?;
         Ok(read_ai_status(&cache_dir))
     })
@@ -172,13 +174,27 @@ pub async fn find_similar_images(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_ai_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let target_id_clone = target_image_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let (target_path, candidate_paths) = tauri::async_runtime::spawn_blocking(move || {
+        if !is_ai_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        let target_path =
+            authority_clone.image(&window_label, &session_id_clone, &target_id_clone, false)?;
+        let candidate_paths = resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )?;
+        Ok((target_path, candidate_paths))
+    })
+    .await
+    .map_err(|e| format!("AI similarity preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -236,12 +252,23 @@ pub async fn search_images_by_text(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_semantic_search_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let candidate_paths = tauri::async_runtime::spawn_blocking(move || {
+        if !is_semantic_search_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )
+    })
+    .await
+    .map_err(|e| format!("AI semantic search preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -287,7 +314,15 @@ pub async fn extract_text_from_image(
     target_image_id: String,
 ) -> Result<AiJobStartResponse, String> {
     main_only(window.label())?;
-    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let target_id_clone = target_image_id.clone();
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        authority_clone.image(&window_label, &session_id_clone, &target_id_clone, false)
+    })
+    .await
+    .map_err(|e| format!("AI OCR preparation worker failed: {e}"))??;
 
     let operation = build_session_operation(
         authority.inner(),
@@ -335,12 +370,24 @@ pub async fn find_duplicate_clusters(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_ai_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let candidate_paths = tauri::async_runtime::spawn_blocking(move || {
+        if !is_ai_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )
+    })
+    .await
+    .map_err(|e| format!("AI duplicate preparation worker failed: {e}"))??;
 
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
     let threshold = clamp_duplicate_threshold(min_similarity);
     let performance_mode = cached_performance_mode(&app);
 
@@ -391,12 +438,23 @@ pub async fn auto_tag_images(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_semantic_search_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let candidate_paths = tauri::async_runtime::spawn_blocking(move || {
+        if !is_semantic_search_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )
+    })
+    .await
+    .map_err(|e| format!("AI auto-tag preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -446,12 +504,23 @@ pub async fn rank_best_shots(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_semantic_search_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let candidate_paths = tauri::async_runtime::spawn_blocking(move || {
+        if !is_semantic_search_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )
+    })
+    .await
+    .map_err(|e| format!("AI best-shot preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -501,12 +570,23 @@ pub async fn detect_faces(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_face_detection_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let candidate_paths =
-        resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let candidate_paths = tauri::async_runtime::spawn_blocking(move || {
+        if !is_face_detection_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        resolve_candidate_paths(
+            &authority_clone,
+            &window_label,
+            &session_id_clone,
+            candidate_image_ids,
+        )
+    })
+    .await
+    .map_err(|e| format!("AI face detection preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -555,7 +635,16 @@ pub async fn suggest_smart_crops(
         .path()
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
-    let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
+
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let target_id_clone = target_image_id.clone();
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        authority_clone.image(&window_label, &session_id_clone, &target_id_clone, false)
+    })
+    .await
+    .map_err(|e| format!("AI smart crop preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 
@@ -610,11 +699,19 @@ pub async fn remove_image_background(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
 
-    if !is_cutout_ready(&cache_dir) {
-        return Err("AI_MODEL_NOT_INSTALLED".to_string());
-    }
-
-    let target_path = authority.image(window.label(), &session_id, &target_image_id, true)?;
+    let authority_clone = authority.inner().clone();
+    let window_label = window.label().to_string();
+    let session_id_clone = session_id.clone();
+    let target_id_clone = target_image_id.clone();
+    let cache_dir_check = cache_dir.clone();
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        if !is_cutout_ready(&cache_dir_check) {
+            return Err("AI_MODEL_NOT_INSTALLED".to_string());
+        }
+        authority_clone.image(&window_label, &session_id_clone, &target_id_clone, true)
+    })
+    .await
+    .map_err(|e| format!("AI cutout preparation worker failed: {e}"))??;
 
     let performance_mode = cached_performance_mode(&app);
 

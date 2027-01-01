@@ -1,13 +1,18 @@
 //! CPU-only AI Aesthetic / "Best Shot" ranking pipeline.
 //! Encodes a curated positive vs. negative photography aesthetic prompt bank once
-//! with `ClipTextEncoder`, reuses cached CLIP ViT-B/32 (INT8) vision embeddings
-//! from `embedding_cache.rs` (`DEFAULT_MODEL_ID`), combines aesthetic contrast with
+//! with `ClipTextEncoder` (caching the encoded vectors across scans until idle trim
+//! or model deletion), reuses cached CLIP ViT-B/32 (INT8) vision embeddings AND
+//! cached thumbnail sharpness from `embedding_cache.rs` (`DEFAULT_MODEL_ID`) to avoid
+//! redundant disk re-decodes on cache hits, combines aesthetic contrast with
 //! log-scaled Laplacian variance sharpness (`image_analysis::compute_sharpness_score`),
 //! and ranks folder photos deterministically from strongest to weakest.
 
-use super::clip_tokenizer::ClipTokenizer;
+use super::clip_tokenizer::{
+    file_fingerprint, load_cached_tokenizer, ClipTokenizer, FileFingerprint,
+};
 use super::embedding_cache::{
-    embedding_cache_dir, get_cached_embedding, put_cached_embedding, EmbeddingKey,
+    embedding_cache_dir, get_cached_embedding_entry, put_cached_embedding_with_sharpness,
+    EmbeddingKey,
 };
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{
@@ -15,7 +20,8 @@ use super::model_manager::{
 };
 use super::semantic_search::ClipTextEncoder;
 use super::similarity::{
-    cosine_similarity, load_bounded_thumbnail, ClipVisionEncoder, EmbeddingContext,
+    cosine_similarity, current_ai_cache_generation, load_bounded_thumbnail,
+    should_retain_session_cache, ClipVisionEncoder, EmbeddingContext,
 };
 use super::BestShotScore;
 use crate::authority::{run_captured, Operation};
@@ -23,6 +29,7 @@ use crate::image_analysis::compute_sharpness_score;
 use crate::thumbnails::resolve_source_metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const AESTHETIC_WEIGHT: f32 = 0.70;
 pub const SHARPNESS_WEIGHT: f32 = 0.30;
@@ -39,6 +46,64 @@ pub const NEGATIVE_AESTHETIC_PROMPTS: &[&str] = &[
     "a low quality photograph with motion blur, harsh glare, or awkward framing",
     "a dark, grainy, accidental or unflattering photo",
 ];
+
+type AestheticPromptBank = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+struct CachedAestheticPrompts {
+    text_model_fp: FileFingerprint,
+    tokenizer_fp: FileFingerprint,
+    generation: u64,
+    bank: Arc<AestheticPromptBank>,
+}
+
+static AESTHETIC_PROMPT_CACHE: OnceLock<Mutex<Option<CachedAestheticPrompts>>> = OnceLock::new();
+
+fn aesthetic_prompt_cache() -> &'static Mutex<Option<CachedAestheticPrompts>> {
+    AESTHETIC_PROMPT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears cached static aesthetic prompt embeddings (called on idle trim and model deletion).
+pub fn clear_cached_aesthetic_prompts() {
+    if let Ok(mut guard) = aesthetic_prompt_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn get_or_encode_aesthetic_prompts(
+    text_model_path: &Path,
+    tokenizer_path: &Path,
+    encode_fn: impl FnOnce() -> Result<AestheticPromptBank, String>,
+) -> Result<Arc<AestheticPromptBank>, String> {
+    let text_fp = file_fingerprint(text_model_path)?;
+    let tok_fp = file_fingerprint(tokenizer_path)?;
+    let generation = current_ai_cache_generation();
+
+    {
+        let guard = aesthetic_prompt_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.generation == generation
+                && cached.text_model_fp == text_fp
+                && cached.tokenizer_fp == tok_fp
+            {
+                return Ok(Arc::clone(&cached.bank));
+            }
+        }
+    }
+
+    let computed = Arc::new(encode_fn()?);
+    if current_ai_cache_generation() == generation {
+        let mut guard = aesthetic_prompt_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if current_ai_cache_generation() == generation {
+            *guard = Some(CachedAestheticPrompts {
+                text_model_fp: text_fp,
+                tokenizer_fp: tok_fp,
+                generation,
+                bank: Arc::clone(&computed),
+            });
+        }
+    }
+    Ok(computed)
+}
 
 /// Computes a `[0.0, 1.0]` aesthetic score from the contrast between mean positive
 /// and mean negative CLIP prompt similarities mapped through a smooth sigmoid.
@@ -198,6 +263,7 @@ fn score_best_shot_candidate(
     vision_encoder: &mut Option<ClipVisionEncoder>,
     positive_embeddings: &[Vec<f32>],
     negative_embeddings: &[Vec<f32>],
+    expected_dim: Option<usize>,
     handle: &AiJobHandle,
 ) -> Result<(String, f32, f32), CandidateScoreError> {
     if handle.is_cancelled() {
@@ -221,21 +287,34 @@ fn score_best_shot_candidate(
         model_id: DEFAULT_MODEL_ID,
     };
 
-    let (embedding, sharpness) = if let Some(cached) = get_cached_embedding(ctx.emb_cache_dir, &key)
+    let (embedding, sharpness) = if let Some(cached) =
+        get_cached_embedding_entry(ctx.emb_cache_dir, &key, expected_dim)
     {
-        let thumb_image = run_captured(ctx.operation.cloned(), || {
-            load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
-        })
-        .map_err(|err| {
-            if err.starts_with("AUTHORITY_") {
-                CandidateScoreError::Fatal(err)
-            } else {
-                CandidateScoreError::Skip
-            }
-        })?;
-        let sharpness = compute_sharpness_score(&thumb_image);
-        drop(thumb_image);
-        (cached, sharpness)
+        if let Some(cached_sharpness) = cached.sharpness_score {
+            // Full cache hit: zero thumbnail disk re-decode needed!
+            (cached.embedding, cached_sharpness)
+        } else {
+            // Legacy v1 cache entry without sharpness: decode once and upgrade entry to v2.
+            let thumb_image = run_captured(ctx.operation.cloned(), || {
+                load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
+            })
+            .map_err(|err| {
+                if err.starts_with("AUTHORITY_") {
+                    CandidateScoreError::Fatal(err)
+                } else {
+                    CandidateScoreError::Skip
+                }
+            })?;
+            let sharpness = compute_sharpness_score(&thumb_image);
+            drop(thumb_image);
+            let _ = put_cached_embedding_with_sharpness(
+                ctx.emb_cache_dir,
+                &key,
+                &cached.embedding,
+                Some(sharpness),
+            );
+            (cached.embedding, sharpness)
+        }
     } else {
         if vision_encoder.is_none() {
             let loaded =
@@ -261,12 +340,19 @@ fn score_best_shot_candidate(
             .ok_or_else(|| CandidateScoreError::Fatal("Encoder not initialized".to_string()))?;
         let embedding = match active_encoder.embed_image(&thumb_image, handle) {
             Ok(emb) => emb,
-            Err(err) if err == "AI_JOB_CANCELLED" => return Err(CandidateScoreError::Cancelled),
+            Err(err) if err == "AI_JOB_CANCELLED" => {
+                return Err(CandidateScoreError::Cancelled);
+            }
             Err(_) => return Err(CandidateScoreError::Skip),
         };
         drop(thumb_image);
 
-        if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+        if let Err(err) = put_cached_embedding_with_sharpness(
+            ctx.emb_cache_dir,
+            &key,
+            &embedding,
+            Some(sharpness),
+        ) {
             crate::logging::warn!(
                 "ai",
                 "Failed to cache CLIP embedding for '{}': {}",
@@ -336,41 +422,55 @@ pub fn run_rank_best_shots_job(
     }
 
     let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
     let prompt_total = (POSITIVE_AESTHETIC_PROMPTS.len() + NEGATIVE_AESTHETIC_PROMPTS.len()).max(1);
     handle.update_progress(
         "Preparing aesthetic rubric",
         0,
         prompt_total,
-        Some("Loading CLIP text encoder…".to_string()),
+        Some("Preparing CLIP aesthetic rubric…".to_string()),
     );
 
-    let tokenizer = match ClipTokenizer::from_file(&tokenizer_path) {
-        Ok(tokenizer) => tokenizer,
-        Err(err) => {
-            handle.finish_failed(err);
-            return;
-        }
-    };
+    let prompt_bank =
+        match get_or_encode_aesthetic_prompts(&text_model_path, &tokenizer_path, || {
+            let tokenizer = load_cached_tokenizer(&tokenizer_path)?;
+            let mut text_encoder =
+                ClipTextEncoder::load_cpu(&runtime_path, &text_model_path, intra_op_threads)?;
 
-    let (positive_embeddings, negative_embeddings) = {
-        let mut text_encoder =
-            match ClipTextEncoder::load_cpu(&runtime_path, &text_model_path, intra_op_threads) {
-                Ok(encoder) => encoder,
+            let positive = match encode_prompt_group(
+                POSITIVE_AESTHETIC_PROMPTS,
+                &tokenizer,
+                &mut text_encoder,
+                &handle,
+                0,
+                prompt_total,
+            ) {
+                Ok(embeddings) => embeddings,
                 Err(err) => {
-                    handle.finish_failed(err);
-                    return;
+                    text_encoder.release(retain_session);
+                    return Err(err);
                 }
             };
 
-        let positive = match encode_prompt_group(
-            POSITIVE_AESTHETIC_PROMPTS,
-            &tokenizer,
-            &mut text_encoder,
-            &handle,
-            0,
-            prompt_total,
-        ) {
-            Ok(embeddings) => embeddings,
+            let negative = match encode_prompt_group(
+                NEGATIVE_AESTHETIC_PROMPTS,
+                &tokenizer,
+                &mut text_encoder,
+                &handle,
+                POSITIVE_AESTHETIC_PROMPTS.len(),
+                prompt_total,
+            ) {
+                Ok(embeddings) => embeddings,
+                Err(err) => {
+                    text_encoder.release(retain_session);
+                    return Err(err);
+                }
+            };
+
+            text_encoder.release(retain_session);
+            Ok((positive, negative))
+        }) {
+            Ok(bank) => bank,
             Err(err) if err == "AI_JOB_CANCELLED" => {
                 handle.finish_cancelled(Some("Best shot ranking cancelled.".to_string()));
                 return;
@@ -381,28 +481,8 @@ pub fn run_rank_best_shots_job(
             }
         };
 
-        let negative = match encode_prompt_group(
-            NEGATIVE_AESTHETIC_PROMPTS,
-            &tokenizer,
-            &mut text_encoder,
-            &handle,
-            POSITIVE_AESTHETIC_PROMPTS.len(),
-            prompt_total,
-        ) {
-            Ok(embeddings) => embeddings,
-            Err(err) if err == "AI_JOB_CANCELLED" => {
-                handle.finish_cancelled(Some("Best shot ranking cancelled.".to_string()));
-                return;
-            }
-            Err(err) => {
-                handle.finish_failed(err);
-                return;
-            }
-        };
-
-        (positive, negative)
-    };
-    drop(tokenizer);
+    let (positive_embeddings, negative_embeddings) = (&prompt_bank.0, &prompt_bank.1);
+    let expected_dim = positive_embeddings.first().map(Vec::len);
 
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
@@ -421,6 +501,9 @@ pub fn run_rank_best_shots_job(
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
+            if let Some(enc) = vision_encoder.take() {
+                enc.release(retain_session);
+            }
             handle.finish_cancelled(Some("Best shot ranking cancelled.".to_string()));
             return;
         }
@@ -429,16 +512,23 @@ pub fn run_rank_best_shots_job(
             candidate_path,
             &ctx,
             &mut vision_encoder,
-            &positive_embeddings,
-            &negative_embeddings,
+            positive_embeddings,
+            negative_embeddings,
+            expected_dim,
             &handle,
         ) {
             Ok(scored) => scored_candidates.push(scored),
             Err(CandidateScoreError::Cancelled) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_cancelled(Some("Best shot ranking cancelled.".to_string()));
                 return;
             }
             Err(CandidateScoreError::Fatal(err)) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_failed(err);
                 return;
             }
@@ -456,7 +546,9 @@ pub fn run_rank_best_shots_job(
         );
     }
 
-    drop(vision_encoder);
+    if let Some(enc) = vision_encoder.take() {
+        enc.release(retain_session);
+    }
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Best shot ranking cancelled.".to_string()));
@@ -484,6 +576,8 @@ pub fn run_rank_best_shots_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
 
     #[test]
     fn aesthetic_prompt_banks_are_balanced_and_non_empty() {
@@ -509,7 +603,7 @@ mod tests {
 
         assert!(high > 0.95 && high <= 1.0, "expected high score, got {high}");
         assert!((neutral - 0.5).abs() < 1e-5, "expected neutral 0.5, got {neutral}");
-        assert!(low >= 0.0 && low < 0.05, "expected low score, got {low}");
+        assert!((0.0..0.05).contains(&low), "expected low score, got {low}");
 
         // Edge cases fall back cleanly to 0.5
         assert_eq!(compute_aesthetic_score(&[], &pos, &neg), 0.5);
@@ -595,5 +689,102 @@ mod tests {
         let candidates = vec![("a.jpg".to_string(), 0.8, 100.0)];
         let flag = AtomicBool::new(true);
         assert!(rank_best_shot_candidates(&candidates, Some(&flag)).is_none());
+    }
+
+    #[test]
+    fn aesthetic_prompt_cache_reuses_encoded_prompts_and_invalidates_on_clear() {
+        let _lock = crate::ai::ai_cache_test_lock();
+        let dir = tempdir().unwrap();
+        let text_path = dir.path().join("text.onnx");
+        let tok_path = dir.path().join("tok.json");
+        std::fs::write(&text_path, b"text-model-v1").unwrap();
+        std::fs::write(&tok_path, b"tok-v1").unwrap();
+
+        clear_cached_aesthetic_prompts();
+        let calls = AtomicUsize::new(0);
+
+        let first = get_or_encode_aesthetic_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok((vec![vec![1.0, 0.0]], vec![vec![0.0, 1.0]]))
+        })
+        .expect("first encode");
+        let second = get_or_encode_aesthetic_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok((vec![vec![0.0, 1.0]], vec![vec![1.0, 0.0]]))
+        })
+        .expect("cached hit");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        clear_cached_aesthetic_prompts();
+        let third = get_or_encode_aesthetic_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok((vec![vec![0.0, 1.0]], vec![vec![1.0, 0.0]]))
+        })
+        .expect("re-encoded after clear");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn score_best_shot_candidate_reuses_cached_sharpness_without_redecoding_image() {
+        use crate::ai::job_manager::AiJobManager;
+        use crate::ai::AiJobKind;
+
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("not_even_a_valid_image.png");
+        // Write non-image bytes: if score_best_shot_candidate tried to decode the image/thumbnail,
+        // it would fail with Skip. With cached embedding + sharpness in v2 format, it must succeed!
+        std::fs::write(&img_path, b"not-a-valid-png").unwrap();
+
+        let source_meta = resolve_source_metadata(&img_path, None, None).unwrap();
+        let emb_cache_dir = embedding_cache_dir(dir.path());
+        put_cached_embedding_with_sharpness(
+            &emb_cache_dir,
+            &EmbeddingKey {
+                canonical_path: &img_path,
+                mtime_nanos: source_meta.modified_epoch_nanos,
+                file_size: source_meta.size_bytes,
+                model_id: DEFAULT_MODEL_ID,
+            },
+            &[1.0_f32, 0.0],
+            Some(420.5),
+        )
+        .unwrap();
+
+        let thumb_dir = dir.path().join("thumbnails");
+        let missing_model = dir.path().join("missing.onnx");
+        let ctx = EmbeddingContext {
+            thumbnail_cache_dir: &thumb_dir,
+            emb_cache_dir: &emb_cache_dir,
+            runtime_path: &missing_model,
+            model_path: &missing_model,
+            intra_op_threads: 1,
+            operation: None,
+        };
+        let manager = AiJobManager::default();
+        let handle = manager
+            .try_start_job(AiJobKind::RankBestShots, "Scoring", 1, None, None, None, None)
+            .unwrap();
+
+        let mut encoder = None;
+        let (path, aesthetic, sharpness) = score_best_shot_candidate(
+            &img_path,
+            &ctx,
+            &mut encoder,
+            &[vec![1.0, 0.0]],
+            &[vec![0.0, 1.0]],
+            Some(2),
+            &handle,
+        )
+        .ok()
+        .expect("cached embedding + sharpness should succeed without decoding disk image");
+
+        assert_eq!(path, img_path.to_string_lossy());
+        assert!(aesthetic > 0.95);
+        assert!((sharpness - 420.5).abs() < 1e-4);
+        assert!(encoder.is_none());
+        handle.finish_cancelled(None);
     }
 }

@@ -2,9 +2,13 @@
 //! U²-Net-p (`u2netp.onnx`, fixed 320x320 ImageNet-normalized RGB NCHW) via `ort`
 //! (`load-dynamic`). Writes a non-destructive transparent RGBA PNG next to the source photo.
 
+use super::clip_tokenizer::{file_fingerprint, FileFingerprint};
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{cutout_model_file_path, runtime_file_path};
-use super::similarity::ensure_ort_environment;
+use super::similarity::{
+    current_ai_cache_generation, ensure_ort_environment, return_cached_session,
+    should_retain_session_cache, take_cached_session, SessionCacheEntry,
+};
 use crate::atomic_file::build_unique_sibling_path;
 use crate::authority::{path_key, run_captured, Operation};
 use crate::image_resource_policy::{self, OperationClass};
@@ -16,7 +20,7 @@ use image::{
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const U2NETP_INPUT_SIZE: u32 = 320;
 pub const U2NETP_TENSOR_LEN: usize =
@@ -25,6 +29,20 @@ pub const U2NETP_TENSOR_LEN: usize =
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const MAX_CUTOUT_UNIQUE_ATTEMPTS: usize = 10_000;
+const MAX_CUTOUT_NATIVE_PREVIEW_DIM: u32 = 4096;
+
+static CUTOUT_ENGINE_CACHE: OnceLock<Mutex<Option<SessionCacheEntry<U2NetpCutoutEngine>>>> =
+    OnceLock::new();
+
+fn cutout_engine_cache() -> &'static Mutex<Option<SessionCacheEntry<U2NetpCutoutEngine>>> {
+    CUTOUT_ENGINE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_cached_cutout_engine() {
+    if let Ok(mut guard) = cutout_engine_cache().lock() {
+        *guard = None;
+    }
+}
 
 /// Preprocesses an image into a `[1, 3, 320, 320]` ImageNet-normalized RGB `f32` NCHW tensor
 /// matching U²-Net-p inference expectations.
@@ -162,6 +180,59 @@ pub fn next_unique_cutout_path(source_path: &Path) -> Result<PathBuf, String> {
     Err("Could not find an available filename for the subject cutout PNG.".to_string())
 }
 
+/// Non-destructive publication fallback for filesystems without hard-link support (e.g. FAT32/exFAT).
+/// Never overwrites an existing `candidate`: returns `io::ErrorKind::AlreadyExists` on collision
+/// while preserving `temp_path` so the caller can advance to the next `_cutout_N.png` suffix.
+fn publish_without_hard_link(temp_path: &Path, candidate: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let src_wide =
+            crate::atomic_file::encode_windows_api_path(temp_path).map_err(io::Error::other)?;
+        let dst_wide =
+            crate::atomic_file::encode_windows_api_path(candidate).map_err(io::Error::other)?;
+
+        // SAFETY: Both pointers are valid null-terminated UTF-16 buffers alive across the call.
+        // Passing flags=0 (without MOVEFILE_REPLACE_EXISTING) fails atomically with
+        // ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS if `candidate` exists.
+        match unsafe {
+            MoveFileExW(PCWSTR(src_wide.as_ptr()), PCWSTR(dst_wide.as_ptr()), MOVE_FILE_FLAGS(0))
+        } {
+            Ok(()) => Ok(()),
+            Err(win_err) => {
+                let hr = win_err.code();
+                if hr == ERROR_FILE_EXISTS.to_hresult() || hr == ERROR_ALREADY_EXISTS.to_hresult() {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, win_err.to_string()))
+                } else {
+                    Err(io::Error::other(win_err.to_string()))
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Atomically reserve `candidate` with O_CREAT | O_EXCL so an existing file can never
+        // be overwritten, then copy bytes from `temp_path`, sync, and remove `temp_path`.
+        let mut dst_file = OpenOptions::new().write(true).create_new(true).open(candidate)?;
+        let copy_res = (|| -> io::Result<()> {
+            let mut src_file = fs::File::open(temp_path)?;
+            io::copy(&mut src_file, &mut dst_file)?;
+            dst_file.sync_all()
+        })();
+        drop(dst_file);
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(candidate);
+            return Err(err);
+        }
+        let _ = fs::remove_file(temp_path);
+        Ok(())
+    }
+}
+
 /// Encodes `rgba` as PNG into a unique temporary sibling file and atomically publishes it to
 /// the first available `<stem>_cutout.png` (or `_cutout_N.png`) path without ever overwriting
 /// existing files or the source image.
@@ -216,19 +287,17 @@ pub fn write_rgba_png_nondestructive(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
                 // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT).
-                if candidate.exists() {
-                    continue;
-                }
-                return match fs::rename(&temp_path, &candidate) {
-                    Ok(()) => Ok(candidate),
-                    Err(rename_err) => {
+                match publish_without_hard_link(&temp_path, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
                         let _ = fs::remove_file(&temp_path);
-                        Err(format!(
-                            "Failed to save cutout PNG '{}': {rename_err}",
+                        return Err(format!(
+                            "Failed to save cutout PNG '{}': {err}",
                             candidate.display()
-                        ))
+                        ));
                     }
-                };
+                }
             }
         }
     }
@@ -237,52 +306,113 @@ pub fn write_rgba_png_nondestructive(
     Err("Could not find an available filename for the subject cutout PNG.".to_string())
 }
 
-/// Decodes a source image within LightFrame's resource policy limits and applies EXIF orientation.
+fn decode_bounded_jpeg_bytes_for_cutout(
+    bytes: &[u8],
+    operation: OperationClass,
+    container_orientation: Option<image::metadata::Orientation>,
+    context_label: &str,
+) -> Result<DynamicImage, String> {
+    image_resource_policy::validate_decoder_input_reservation(bytes.len() as u64, operation)
+        .map_err(|e| e.to_string())?;
+    let mut reader = ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let policy = image_resource_policy::PolicyLimits::for_operation(operation);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(policy.max_dimension);
+    limits.max_image_height = Some(policy.max_dimension);
+    limits.max_alloc = Some(policy.max_working_bytes);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to inspect {context_label} for cutout: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    image_resource_policy::validate_decoder_memory_with_source(
+        width,
+        height,
+        decoder.total_bytes(),
+        bytes.len() as u64,
+        operation,
+    )
+    .map_err(|e| e.to_string())?;
+    let exif_orientation =
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Failed to decode {context_label} for cutout: {e}"))?;
+    let orientation = container_orientation.unwrap_or(exif_orientation);
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// Decodes a source image within LightFrame's resource policy limits, applying EXIF
+/// orientation and supporting bounded RAW embedded previews and Windows native (WIC) formats.
 fn decode_source_image_for_cutout(source_path: &Path) -> Result<DynamicImage, String> {
     let operation = OperationClass::Crop;
 
     if crate::raw_preview::is_bounded_raw(source_path) {
         let (bytes, container_orientation) =
             crate::raw_preview::embedded_preview(source_path, operation)?;
-        image_resource_policy::validate_decoder_input_reservation(bytes.len() as u64, operation)
-            .map_err(|e| e.to_string())?;
-        let mut reader =
-            ImageReader::with_format(io::Cursor::new(&bytes), image::ImageFormat::Jpeg);
-        let policy = image_resource_policy::PolicyLimits::for_operation(operation);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(policy.max_dimension);
-        limits.max_image_height = Some(policy.max_dimension);
-        limits.max_alloc = Some(policy.max_working_bytes);
-        reader.limits(limits);
-        let mut decoder = reader
-            .into_decoder()
-            .map_err(|e| format!("Failed to inspect RAW preview for cutout: {e}"))?;
-        let (width, height) = decoder.dimensions();
-        image_resource_policy::validate_decoder_memory_with_source(
-            width,
-            height,
-            decoder.total_bytes(),
-            bytes.len() as u64,
+        return decode_bounded_jpeg_bytes_for_cutout(
+            &bytes,
             operation,
-        )
-        .map_err(|e| e.to_string())?;
-        let exif_orientation =
-            decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut image = DynamicImage::from_decoder(decoder)
-            .map_err(|e| format!("Failed to decode RAW preview for cutout: {e}"))?;
-        let orientation = if exif_orientation != image::metadata::Orientation::NoTransforms {
-            exif_orientation
-        } else {
-            container_orientation.unwrap_or(image::metadata::Orientation::NoTransforms)
-        };
-        image.apply_orientation(orientation);
-        return Ok(image);
+            container_orientation,
+            "RAW preview",
+        );
+    }
+
+    if crate::native_codecs::should_prefer_native_preview(source_path) {
+        match crate::native_codecs::generate_preview_jpeg(
+            source_path,
+            MAX_CUTOUT_NATIVE_PREVIEW_DIM,
+        ) {
+            Ok(bytes) => {
+                return decode_bounded_jpeg_bytes_for_cutout(
+                    &bytes,
+                    operation,
+                    None,
+                    "native image",
+                );
+            }
+            Err(crate::native_codecs::NativeError::Policy(policy_err)) => {
+                return Err(format!(
+                    "Source image exceeds safe cutout memory limits: {policy_err}"
+                ));
+            }
+            Err(crate::native_codecs::NativeError::Codec(_)) => {
+                // Fall through to Rust image decoder below.
+            }
+        }
     }
 
     let source = image_resource_policy::ImageSource::open(source_path, operation)
         .map_err(|e| format!("Failed to open source image for cutout: {e}"))?;
-    let mut decoder = image_resource_policy::decoder_for_source(&source, operation)
-        .map_err(|e| format!("Failed to inspect source image for cutout: {e}"))?;
+    let mut decoder = match image_resource_policy::decoder_for_source(&source, operation) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            // Only fall back to Windows native WIC for unsupported codec formats, never for
+            // policy, limits, I/O, or corrupt decoding errors.
+            if matches!(err, image::ImageError::Unsupported(_)) {
+                match crate::native_codecs::generate_preview_jpeg(
+                    source_path,
+                    MAX_CUTOUT_NATIVE_PREVIEW_DIM,
+                ) {
+                    Ok(bytes) => {
+                        return decode_bounded_jpeg_bytes_for_cutout(
+                            &bytes,
+                            operation,
+                            None,
+                            "native image",
+                        );
+                    }
+                    Err(crate::native_codecs::NativeError::Policy(policy_err)) => {
+                        return Err(format!(
+                            "Source image exceeds safe cutout memory limits: {policy_err}"
+                        ));
+                    }
+                    Err(crate::native_codecs::NativeError::Codec(_)) => {}
+                }
+            }
+            return Err(format!("Failed to inspect source image for cutout: {err}"));
+        }
+    };
     let (width, height) = decoder.dimensions();
     let decoder_bytes = decoder.total_bytes();
     image_resource_policy::validate_decoder_memory_with_source(
@@ -306,6 +436,9 @@ pub struct U2NetpCutoutEngine {
     session: ort::session::Session,
     input_name: String,
     output_index: usize,
+    fingerprint: Option<FileFingerprint>,
+    intra_op_threads: usize,
+    cache_generation: u64,
 }
 
 impl U2NetpCutoutEngine {
@@ -314,10 +447,22 @@ impl U2NetpCutoutEngine {
         model_path: &Path,
         intra_op_threads: usize,
     ) -> Result<Self, String> {
+        let threads = intra_op_threads.max(1);
+        let generation = current_ai_cache_generation();
+        let fingerprint = file_fingerprint(model_path).ok();
+
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some(cached) =
+                take_cached_session(cutout_engine_cache(), fp, threads, generation)
+            {
+                return Ok(cached);
+            }
+        }
+
         let env = ensure_ort_environment(runtime_path)?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
-            .with_intra_threads(intra_op_threads.max(1))
+            .with_intra_threads(threads)
             .map_err(|e| format!("Failed to configure ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX inter-op threads: {e}"))?
@@ -340,7 +485,26 @@ impl U2NetpCutoutEngine {
             return Err("U2-Net-p cutout model has no output tensors".to_string());
         }
 
-        Ok(Self { session, input_name, output_index: 0 })
+        Ok(Self {
+            session,
+            input_name,
+            output_index: 0,
+            fingerprint,
+            intra_op_threads: threads,
+            cache_generation: generation,
+        })
+    }
+
+    pub fn release(self, retain_in_cache: bool) {
+        if retain_in_cache {
+            if let Some(fp) = self.fingerprint.clone() {
+                let threads = self.intra_op_threads;
+                let generation = self.cache_generation;
+                return_cached_session(cutout_engine_cache(), fp, threads, generation, self);
+                return;
+            }
+        }
+        drop(self);
     }
 
     pub fn predict_matte(
@@ -459,6 +623,7 @@ pub fn run_remove_background_job(
         Some("Loading U²-Net-p CPU model…".to_string()),
     );
     let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
     let mut engine =
         match U2NetpCutoutEngine::load_cpu(&runtime_path, &model_path, intra_op_threads) {
             Ok(engine) => engine,
@@ -470,7 +635,7 @@ pub fn run_remove_background_job(
         };
 
     if handle.is_cancelled() {
-        drop(engine);
+        engine.release(retain_session);
         drop(decoded);
         handle.finish_cancelled(Some("Subject cutout cancelled.".to_string()));
         return;
@@ -485,20 +650,19 @@ pub fn run_remove_background_job(
     let matte = match engine.predict_matte(&decoded, &handle) {
         Ok(matte) => matte,
         Err(err) if err == "AI_JOB_CANCELLED" => {
-            drop(engine);
+            engine.release(retain_session);
             drop(decoded);
             handle.finish_cancelled(Some("Subject cutout cancelled.".to_string()));
             return;
         }
         Err(err) => {
-            drop(engine);
+            engine.release(retain_session);
             drop(decoded);
             handle.finish_failed(err);
             return;
         }
     };
-    // Drop ONNX Runtime session immediately once the matte is extracted.
-    drop(engine);
+    engine.release(retain_session);
 
     if handle.is_cancelled() {
         drop(matte);
@@ -744,5 +908,88 @@ mod tests {
         assert_eq!(cancel_err, "AI_JOB_CANCELLED");
         assert!(!dir.path().join("portrait_cutout.png").exists());
         handle.finish_cancelled(None);
+    }
+
+    #[test]
+    fn publish_without_hard_link_refuses_to_overwrite_existing_file_and_preserves_temp() {
+        let dir = tempdir().unwrap();
+        let temp_path = dir.path().join("temp.cutout.png");
+        let existing = dir.path().join("portrait_cutout.png");
+        let free_slot = dir.path().join("portrait_cutout_2.png");
+
+        fs::write(&temp_path, b"new-cutout-bytes").unwrap();
+        fs::write(&existing, b"existing-precious-file").unwrap();
+
+        let err = publish_without_hard_link(&temp_path, &existing)
+            .expect_err("must refuse overwriting existing file on FAT32/exFAT fallback");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-precious-file");
+        assert!(temp_path.exists(), "temp file must remain available for the next candidate slot");
+
+        publish_without_hard_link(&temp_path, &free_slot)
+            .expect("should publish cleanly to next available slot");
+        assert_eq!(fs::read(&free_slot).unwrap(), b"new-cutout-bytes");
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn decode_source_image_for_cutout_rejects_crop_policy_limit_without_wic_fallback() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("too_wide_for_crop.png");
+        let file = fs::File::create(&path).unwrap();
+        let pixels = vec![128u8; 40_000 * 16];
+        PngEncoder::new(file)
+            .write_image(&pixels, 40_000, 16, ExtendedColorType::L8)
+            .expect("encode wide png");
+
+        let err = decode_source_image_for_cutout(&path)
+            .expect_err("40000x16 PNG must be rejected by Crop resource policy");
+        assert!(
+            err.contains("limits") || err.contains("dimension") || err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_without_hard_link_handles_long_windows_paths_over_260_chars() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let mut deep_dir = dir.path().to_path_buf();
+        // Build nested directories so child file paths comfortably exceed 260 UTF-16 code units.
+        for segment in 0..8 {
+            deep_dir.push(format!("long_cutout_directory_segment_{segment:02}_abcdefghij"));
+        }
+        let deep_verbatim = PathBuf::from(format!("\\\\?\\{}", deep_dir.display()));
+        fs::create_dir_all(&deep_verbatim).expect("create long nested directory");
+
+        let temp_path = deep_dir.join("temp.cutout.png");
+        let existing = deep_dir.join("portrait_cutout.png");
+        let free_slot = deep_dir.join("portrait_cutout_2.png");
+        assert!(
+            existing.as_os_str().encode_wide().count() > 260,
+            "expected >260 UTF-16 code units, got {}",
+            existing.as_os_str().encode_wide().count()
+        );
+
+        let temp_verbatim = PathBuf::from(format!("\\\\?\\{}", temp_path.display()));
+        let existing_verbatim = PathBuf::from(format!("\\\\?\\{}", existing.display()));
+        let free_verbatim = PathBuf::from(format!("\\\\?\\{}", free_slot.display()));
+        fs::write(&temp_verbatim, b"long-path-cutout-bytes").unwrap();
+        fs::write(&existing_verbatim, b"long-path-existing-bytes").unwrap();
+
+        let err = publish_without_hard_link(&temp_path, &existing)
+            .expect_err("long-path collision must return AlreadyExists without overwriting");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing_verbatim).unwrap(), b"long-path-existing-bytes");
+        assert!(temp_verbatim.exists());
+
+        publish_without_hard_link(&temp_path, &free_slot)
+            .expect("long-path publication to free slot must succeed");
+        assert_eq!(fs::read(&free_verbatim).unwrap(), b"long-path-cutout-bytes");
+        assert!(!temp_verbatim.exists());
+
+        let _ = fs::remove_dir_all(PathBuf::from(format!("\\\\?\\{}", dir.path().display())));
     }
 }

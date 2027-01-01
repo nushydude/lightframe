@@ -58,6 +58,7 @@ struct ActiveJobControl {
 #[derive(Default)]
 struct ManagerState {
     active: Option<ActiveJobControl>,
+    maintenance_active: bool,
     history: VecDeque<AiJobSnapshot>,
     next_revision: u64,
 }
@@ -65,6 +66,21 @@ struct ManagerState {
 #[derive(Clone, Default)]
 pub struct AiJobManager {
     inner: Arc<Mutex<ManagerState>>,
+}
+
+/// Exclusive maintenance guard preventing concurrent AI job starts while destructive
+/// operations (model deletion, embedding cache clearing) are running.
+/// Automatically releases the maintenance lock when dropped.
+pub struct AiMaintenanceGuard {
+    manager: AiJobManager,
+}
+
+impl Drop for AiMaintenanceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.manager.inner.lock() {
+            state.maintenance_active = false;
+        }
+    }
 }
 
 struct ProgressThrottleState {
@@ -405,8 +421,23 @@ impl Drop for AiJobHandle {
 }
 
 impl AiJobManager {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_active_job(&self) -> bool {
         self.inner.lock().map(|state| state.active.is_some()).unwrap_or(false)
+    }
+
+    /// Acquires an exclusive maintenance lock if no AI job or maintenance operation is running.
+    /// While the returned guard is held, `try_start_job` and other maintenance calls are rejected.
+    pub fn try_begin_maintenance(&self, busy_error: &str) -> Result<AiMaintenanceGuard, String> {
+        let mut state = self.inner.lock().map_err(|_| "AI job manager lock poisoned")?;
+        if state.active.is_some() {
+            return Err(busy_error.to_string());
+        }
+        if state.maintenance_active {
+            return Err("Another AI maintenance operation is already in progress.".to_string());
+        }
+        state.maintenance_active = true;
+        Ok(AiMaintenanceGuard { manager: self.clone() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -426,6 +457,12 @@ impl AiJobManager {
 
         let snapshot = {
             let mut state = self.inner.lock().map_err(|_| "AI job manager lock poisoned")?;
+            if state.maintenance_active {
+                return Err(
+                    "AI models or cache are currently being updated. Please try again shortly."
+                        .to_string(),
+                );
+            }
             if state.active.is_some() {
                 return Err(
                     "Another AI job is already running. Cancel it or wait for it to finish."
@@ -780,5 +817,37 @@ mod tests {
         assert!(jobs[1].results.is_none());
         assert_eq!(jobs[1].status, AiJobStatus::Completed);
         assert_eq!(jobs[1].message.as_deref(), Some("First done"));
+    }
+
+    #[test]
+    fn maintenance_guard_excludes_jobs_and_concurrent_maintenance() {
+        let manager = AiJobManager::default();
+
+        // Active job blocks maintenance.
+        let job = manager
+            .try_start_job(AiJobKind::FindSimilar, "Running", 5, None, None, None, None)
+            .expect("job should start");
+        let err = manager
+            .try_begin_maintenance("Cannot delete while running")
+            .err()
+            .expect("maintenance must fail while job is active");
+        assert_eq!(err, "Cannot delete while running");
+        job.finish_completed("Done", 5, 5, None, None);
+
+        // Active maintenance blocks both job starts and second maintenance.
+        let guard = manager
+            .try_begin_maintenance("Cannot delete while running")
+            .expect("maintenance should acquire when idle");
+        assert!(manager
+            .try_start_job(AiJobKind::FindSimilar, "Running", 5, None, None, None, None)
+            .is_err());
+        assert!(manager.try_begin_maintenance("busy").is_err());
+
+        // Dropping the guard releases the lock cleanly.
+        drop(guard);
+        let next = manager
+            .try_start_job(AiJobKind::FindSimilar, "Running", 5, None, None, None, None)
+            .expect("job should start after maintenance completes");
+        next.finish_cancelled(None);
     }
 }

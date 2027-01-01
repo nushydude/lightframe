@@ -14,10 +14,67 @@ function formatAiBytes(bytes: number): string {
   return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 }
 
+function isFullyReady(status: AiStatus | null): boolean {
+  return Boolean(
+    status?.ready && status.semanticSearchReady && status.faceDetectionReady && status.cutoutReady
+  );
+}
+
+function hasAnyInstalledArtifacts(status: AiStatus | null): boolean {
+  if (!status) return false;
+  return Boolean(
+    status.ready ||
+    status.semanticSearchReady ||
+    status.faceDetectionReady ||
+    status.cutoutReady ||
+    status.modelInstalled ||
+    status.textModelInstalled ||
+    status.tokenizerInstalled ||
+    status.faceModelInstalled ||
+    status.cutoutModelInstalled ||
+    status.runtimeInstalled ||
+    status.modelSizeBytes > 0 ||
+    status.runtimeSizeBytes > 0
+  );
+}
+
+function getMissingModelLabels(status: AiStatus): string[] {
+  const missing: string[] = [];
+  if (!status.runtimeInstalled) {
+    missing.push('ONNX Runtime');
+  }
+  if (!status.modelInstalled || (status.runtimeInstalled && !status.ready)) {
+    missing.push('CLIP Vision');
+  }
+  if (
+    !status.textModelInstalled ||
+    !status.tokenizerInstalled ||
+    (status.ready && !status.semanticSearchReady)
+  ) {
+    missing.push('CLIP Text');
+  }
+  if (!status.faceModelInstalled || (status.runtimeInstalled && !status.faceDetectionReady)) {
+    missing.push('YuNet');
+  }
+  if (!status.cutoutModelInstalled || (status.runtimeInstalled && !status.cutoutReady)) {
+    missing.push('U²-Net-p');
+  }
+  return missing;
+}
+
 function getAiStatusLabel(status: AiStatus | null, loading: boolean): string {
   if (loading && !status) return 'Checking…';
-  if (status?.semanticSearchReady) return 'Ready (CPU · Vision + Text)';
-  if (status?.ready) return 'Vision ready (Text model not installed)';
+  if (!status) return 'Not installed';
+  if (isFullyReady(status)) {
+    return 'Ready (CPU · Vision + Text + Faces + Cutout)';
+  }
+  if (hasAnyInstalledArtifacts(status)) {
+    const missing = getMissingModelLabels(status);
+    if (missing.length > 0) {
+      return `Partially installed (missing ${missing.join(', ')})`;
+    }
+    return 'Partially installed';
+  }
   return 'Not installed';
 }
 
@@ -29,7 +86,7 @@ function formatDiskUsageSummary(status: AiStatus | null): string {
   return `Model ${model} · Runtime ${runtime} · Cache ${cache} (${entries} items)`;
 }
 
-function AiArtifactActionButton({
+function AiArtifactActionButtons({
   status,
   activeJob,
   onDownload,
@@ -53,27 +110,33 @@ function AiArtifactActionButton({
       </button>
     );
   }
-  if (status?.semanticSearchReady) {
-    return (
-      <button
-        type="button"
-        className="setting-button-secondary"
-        disabled={activeJob !== null}
-        onClick={onRemove}
-      >
-        Remove models
-      </button>
-    );
-  }
+
+  const fullyReady = isFullyReady(status);
+  const hasInstalled = hasAnyInstalledArtifacts(status);
+
   return (
-    <button
-      type="button"
-      className="setting-button-secondary"
-      disabled={activeJob !== null || status?.platformSupported === false}
-      onClick={onDownload}
-    >
-      {status?.ready ? 'Download text model' : 'Download models'}
-    </button>
+    <>
+      {!fullyReady && (
+        <button
+          type="button"
+          className="setting-button-secondary"
+          disabled={activeJob !== null || status?.platformSupported === false}
+          onClick={onDownload}
+        >
+          {hasInstalled ? 'Download missing models' : 'Download models'}
+        </button>
+      )}
+      {hasInstalled && (
+        <button
+          type="button"
+          className="setting-button-secondary"
+          disabled={activeJob !== null}
+          onClick={onRemove}
+        >
+          Remove models
+        </button>
+      )}
+    </>
   );
 }
 
@@ -98,9 +161,9 @@ export function AiSettingsSection() {
     <div className="settings-group" id="settings-group-ai-cpu">
       <div className="settings-group-title">AI (CPU)</div>
       <p className="setting-help">
-        Local CPU-only visual similarity and natural-language AI search (ONNX Runtime + CLIP
-        ViT-B/32 INT8). Models are downloaded on demand with SHA-256 verification and never bundled
-        in the installer.
+        Local CPU-only visual similarity, natural-language AI search, face detection, and subject
+        cutout (ONNX Runtime + CLIP ViT-B/32 INT8, YuNet, U²-Net-p). Models are downloaded on demand
+        with SHA-256 verification and never bundled in the installer.
       </p>
 
       {statusError && (
@@ -133,7 +196,7 @@ export function AiSettingsSection() {
       <div className="setting-row">
         <span className="setting-label">Local artifacts</span>
         <div className="setting-button-row">
-          <AiArtifactActionButton
+          <AiArtifactActionButtons
             status={status}
             activeJob={activeJob}
             onDownload={() => void startDownloadModel()}
