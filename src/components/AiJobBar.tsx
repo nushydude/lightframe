@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { listenToAiJobUpdates, type AiJobSnapshot } from '../services/tauriCommands';
 import { useAiStore } from '../state/aiStore';
 import { useViewerStore } from '../state/viewerStore';
@@ -123,28 +123,32 @@ function AiProgressPill({
 function useAiJobLifecycle() {
   const applyJobUpdate = useAiStore((state) => state.applyJobUpdate);
   const hydrateJobs = useAiStore((state) => state.hydrateJobs);
-  const cancelActiveSimilarityJob = useAiStore((state) => state.cancelActiveSimilarityJob);
-  const exitSimilarityMode = useAiStore((state) => state.exitSimilarityMode);
-  const exitDuplicateMode = useAiStore((state) => state.exitDuplicateMode);
-  const exitAutoTagMode = useAiStore((state) => state.exitAutoTagMode);
-  const exitBestShotMode = useAiStore((state) => state.exitBestShotMode);
-  const exitFaceMode = useAiStore((state) => state.exitFaceMode);
-  const clearSmartCropSuggestions = useAiStore((state) => state.clearSmartCropSuggestions);
+  const clearForFolderChange = useAiStore((state) => state.clearForFolderChange);
   const folderPath = useViewerStore((state) => state.folderPath);
+  const sessionId = useViewerStore((state) => state.sessionId);
+  const previousContextRef = useRef<{
+    folderPath: string | null;
+    sessionId: string | null;
+  } | null>(null);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
-    void hydrateJobs();
     void listenToAiJobUpdates((snapshot) => {
       if (!disposed) {
         applyJobUpdate(snapshot);
       }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+        void hydrateJobs();
+      })
+      .catch(() => undefined);
 
     return () => {
       disposed = true;
@@ -153,23 +157,15 @@ function useAiJobLifecycle() {
   }, [applyJobUpdate, hydrateJobs]);
 
   useEffect(() => {
-    void cancelActiveSimilarityJob();
-    exitSimilarityMode();
-    exitDuplicateMode();
-    exitAutoTagMode();
-    exitBestShotMode();
-    exitFaceMode();
-    clearSmartCropSuggestions();
-  }, [
-    cancelActiveSimilarityJob,
-    clearSmartCropSuggestions,
-    exitAutoTagMode,
-    exitBestShotMode,
-    exitDuplicateMode,
-    exitFaceMode,
-    exitSimilarityMode,
-    folderPath,
-  ]);
+    const previous = previousContextRef.current;
+    previousContextRef.current = { folderPath, sessionId };
+    if (
+      previous !== null &&
+      (previous.folderPath !== folderPath || previous.sessionId !== sessionId)
+    ) {
+      void clearForFolderChange();
+    }
+  }, [clearForFolderChange, folderPath, sessionId]);
 }
 
 export function AiJobBar() {

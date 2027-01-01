@@ -22,6 +22,21 @@ pub const TEXT_MODEL_FILE_NAME: &str = "text_model_quantized.onnx";
 pub const TOKENIZER_FILE_NAME: &str = "clip_tokenizer.json";
 pub const FACE_MODEL_FILE_NAME: &str = "face_detection_yunet_2023mar.onnx";
 pub const CUTOUT_MODEL_FILE_NAME: &str = "u2netp.onnx";
+pub const PENDING_RUNTIME_DELETE_MARKER: &str = ".onnxruntime.pending-delete";
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const EXPECTED_WIN_X64_ORT_DLL_SHA256: &str =
+    "2a24789bb06768fe41e5287ca3f35851861bc7902d2f5bf68c6bb9a4dc3c7332";
+
+static ORT_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_runtime_loaded() {
+    ORT_LOADED.store(true, Ordering::SeqCst);
+}
+
+pub fn is_runtime_loaded() -> bool {
+    ORT_LOADED.load(Ordering::SeqCst)
+}
 
 #[cfg(target_os = "windows")]
 pub const RUNTIME_LIB_FILE_NAME: &str = "onnxruntime.dll";
@@ -40,6 +55,7 @@ pub struct AiArtifactSpec {
     pub url: &'static str,
     pub target_filename: &'static str,
     pub expected_sha256: &'static str,
+    pub expected_extracted_sha256: Option<&'static str>,
     pub expected_bytes: u64,
     pub archive_member_suffix: Option<&'static str>,
 }
@@ -51,6 +67,7 @@ pub fn vision_model_spec() -> AiArtifactSpec {
         url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx",
         target_filename: MODEL_FILE_NAME,
         expected_sha256: "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
+        expected_extracted_sha256: None,
         expected_bytes: 89_117_001,
         archive_member_suffix: None,
     }
@@ -63,6 +80,7 @@ pub fn text_model_spec() -> AiArtifactSpec {
         url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model_quantized.onnx",
         target_filename: TEXT_MODEL_FILE_NAME,
         expected_sha256: "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
+        expected_extracted_sha256: None,
         expected_bytes: 64_504_507,
         archive_member_suffix: None,
     }
@@ -75,6 +93,7 @@ pub fn tokenizer_spec() -> AiArtifactSpec {
         url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/tokenizer.json",
         target_filename: TOKENIZER_FILE_NAME,
         expected_sha256: "f7f3b7af117d467b58374797691a6438d3e6b9e9cef800dfd5dced7f697a90cd",
+        expected_extracted_sha256: None,
         expected_bytes: 2_224_119,
         archive_member_suffix: None,
     }
@@ -87,6 +106,7 @@ pub fn face_model_spec() -> AiArtifactSpec {
         url: "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
         target_filename: FACE_MODEL_FILE_NAME,
         expected_sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+        expected_extracted_sha256: None,
         expected_bytes: 232_589,
         archive_member_suffix: None,
     }
@@ -99,6 +119,7 @@ pub fn cutout_model_spec() -> AiArtifactSpec {
         url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
         target_filename: CUTOUT_MODEL_FILE_NAME,
         expected_sha256: "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
+        expected_extracted_sha256: None,
         expected_bytes: 4_574_861,
         archive_member_suffix: None,
     }
@@ -113,6 +134,7 @@ pub fn runtime_library_spec() -> Option<AiArtifactSpec> {
             url: "https://github.com/microsoft/onnxruntime/releases/download/v1.21.0/onnxruntime-win-x64-1.21.0.zip",
             target_filename: RUNTIME_LIB_FILE_NAME,
             expected_sha256: "5c07bb2805cd666dda75fa9bfa60e75f2f90d478b952298dd9d55c00740d81bf",
+            expected_extracted_sha256: Some(EXPECTED_WIN_X64_ORT_DLL_SHA256),
             expected_bytes: 28_500_000,
             archive_member_suffix: Some("/lib/onnxruntime.dll"),
         })
@@ -121,6 +143,10 @@ pub fn runtime_library_spec() -> Option<AiArtifactSpec> {
     {
         None
     }
+}
+
+pub fn expected_runtime_lib_sha256() -> Option<&'static str> {
+    runtime_library_spec().and_then(|spec| spec.expected_extracted_sha256)
 }
 
 pub fn ai_models_dir(app_cache_dir: &Path) -> PathBuf {
@@ -151,14 +177,55 @@ pub fn runtime_file_path(app_cache_dir: &Path) -> PathBuf {
     ai_models_dir(app_cache_dir).join(RUNTIME_LIB_FILE_NAME)
 }
 
+pub fn pending_runtime_delete_marker_path(app_cache_dir: &Path) -> PathBuf {
+    ai_models_dir(app_cache_dir).join(PENDING_RUNTIME_DELETE_MARKER)
+}
+
 fn is_non_empty_file(path: &Path) -> bool {
     fs::metadata(path).ok().is_some_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
+fn is_runtime_active_on_disk(app_cache_dir: &Path) -> bool {
+    !pending_runtime_delete_marker_path(app_cache_dir).exists()
+        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+}
+
+/// Cleans up a previously locked ONNX Runtime DLL that was marked pending-delete on an earlier run.
+/// Must only unlink when ONNX Runtime has not yet been loaded into the current process.
+pub fn cleanup_pending_runtime_deletion(app_cache_dir: &Path) {
+    cleanup_pending_runtime_deletion_if_unloaded(app_cache_dir, is_runtime_loaded());
+}
+
+fn cleanup_pending_runtime_deletion_if_unloaded(app_cache_dir: &Path, runtime_loaded: bool) {
+    if runtime_loaded {
+        return;
+    }
+    let marker = pending_runtime_delete_marker_path(app_cache_dir);
+    if !marker.exists() {
+        return;
+    }
+    let runtime_path = runtime_file_path(app_cache_dir);
+    match fs::remove_file(&runtime_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&marker);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&marker);
+        }
+        Err(err) => {
+            crate::logging::warn!(
+                "ai",
+                "Deferred ONNX Runtime cleanup still blocked for '{}': {}",
+                crate::logging::redact_path(&runtime_path),
+                err
+            );
+        }
+    }
+}
+
 /// Fast readiness check inspecting only the vision model and runtime files without walking caches.
 pub fn is_ai_ready(app_cache_dir: &Path) -> bool {
-    is_non_empty_file(&model_file_path(app_cache_dir))
-        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+    is_non_empty_file(&model_file_path(app_cache_dir)) && is_runtime_active_on_disk(app_cache_dir)
 }
 
 /// Fast readiness check for natural-language semantic search (vision + text + tokenizer + runtime).
@@ -171,22 +238,28 @@ pub fn is_semantic_search_ready(app_cache_dir: &Path) -> bool {
 /// Fast readiness check for CPU face detection (YuNet model + ONNX Runtime).
 pub fn is_face_detection_ready(app_cache_dir: &Path) -> bool {
     is_non_empty_file(&face_model_file_path(app_cache_dir))
-        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+        && is_runtime_active_on_disk(app_cache_dir)
 }
 
 /// Fast readiness check for CPU subject cutout (U2-Net-p model + ONNX Runtime).
 pub fn is_cutout_ready(app_cache_dir: &Path) -> bool {
     is_non_empty_file(&cutout_model_file_path(app_cache_dir))
-        && is_non_empty_file(&runtime_file_path(app_cache_dir))
+        && is_runtime_active_on_disk(app_cache_dir)
 }
 
 pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
+    get_ai_status_with_runtime_loaded(app_cache_dir, is_runtime_loaded())
+}
+
+fn get_ai_status_with_runtime_loaded(app_cache_dir: &Path, runtime_loaded: bool) -> AiStatus {
+    cleanup_pending_runtime_deletion_if_unloaded(app_cache_dir, runtime_loaded);
     let model_path = model_file_path(app_cache_dir);
     let text_model_path = text_model_file_path(app_cache_dir);
     let tokenizer_path = tokenizer_file_path(app_cache_dir);
     let face_model_path = face_model_file_path(app_cache_dir);
     let cutout_model_path = cutout_model_file_path(app_cache_dir);
     let runtime_path = runtime_file_path(app_cache_dir);
+    let runtime_pending_delete = pending_runtime_delete_marker_path(app_cache_dir).exists();
 
     let vision_size_bytes =
         fs::metadata(&model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
@@ -198,8 +271,11 @@ pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
         fs::metadata(&face_model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
     let cutout_size_bytes =
         fs::metadata(&cutout_model_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
-    let runtime_size_bytes =
-        fs::metadata(&runtime_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    let runtime_size_bytes = if runtime_pending_delete {
+        0
+    } else {
+        fs::metadata(&runtime_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
+    };
 
     let model_installed = vision_size_bytes > 0;
     let text_model_installed = text_size_bytes > 0;
@@ -259,13 +335,11 @@ pub fn get_ai_status(app_cache_dir: &Path) -> AiStatus {
     }
 }
 
-pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("Failed to open '{}' for hashing: {e}", path.display()))?;
+fn compute_reader_sha256<R: Read>(reader: &mut R, path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let read = file
+        let read = reader
             .read(&mut buf)
             .map_err(|e| format!("Failed to read '{}' for hashing: {e}", path.display()))?;
         if read == 0 {
@@ -281,6 +355,12 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open '{}' for hashing: {e}", path.display()))?;
+    compute_reader_sha256(&mut file, path)
+}
+
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
     let actual = compute_file_sha256(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
@@ -292,6 +372,125 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Str
         ));
     }
     Ok(actual)
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opens `runtime_path` read-only with non-writing share locks on Windows, verifies that neither
+/// its parent directory nor the file itself is a symlink/reparse point, and verifies its SHA-256
+/// directly from the opened file handle. Keeping the returned `File` alive across `ort::init_from`
+/// prevents TOCTOU replacement on Windows between hash verification and `LoadLibrary`.
+pub fn open_verified_runtime_library_with_expected(
+    runtime_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<File, String> {
+    if let Some(parent) = runtime_path.parent() {
+        let parent_meta = fs::symlink_metadata(parent).map_err(|_| {
+            format!(
+                "ONNX Runtime directory '{}' is missing. Download AI models in Settings.",
+                parent.display()
+            )
+        })?;
+        if is_reparse_or_symlink(&parent_meta) || !parent_meta.is_dir() {
+            return Err(format!(
+                "Refusing to load ONNX Runtime library '{}': parent directory symlinks and reparse points are not permitted.",
+                runtime_path.display()
+            ));
+        }
+    }
+
+    let link_meta = fs::symlink_metadata(runtime_path).map_err(|_| {
+        format!(
+            "ONNX Runtime library '{}' is missing. Download AI models in Settings.",
+            runtime_path.display()
+        )
+    })?;
+    if is_reparse_or_symlink(&link_meta) {
+        return Err(format!(
+            "Refusing to load ONNX Runtime library '{}': symlinks and reparse points are not permitted.",
+            runtime_path.display()
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.share_mode(FILE_SHARE_READ);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = options.open(runtime_path).map_err(|err| {
+        format!("Failed to open ONNX Runtime library '{}': {err}", runtime_path.display())
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        format!("Failed to inspect ONNX Runtime library '{}': {err}", runtime_path.display())
+    })?;
+
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "Refusing to load ONNX Runtime library '{}': symlinks and reparse points are not permitted.",
+            runtime_path.display()
+        ));
+    }
+
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "ONNX Runtime library '{}' is missing or empty. Delete and re-download AI models in Settings.",
+            runtime_path.display()
+        ));
+    }
+
+    if let Some(expected) = expected_sha256 {
+        let actual = compute_reader_sha256(&mut file, runtime_path)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!(
+                "ONNX Runtime library integrity check failed (SHA-256 verification failed for '{}': expected {}, got {}). Delete and re-download AI models in Settings.",
+                runtime_path.display(),
+                expected.trim(),
+                actual
+            ));
+        }
+    }
+
+    Ok(file)
+}
+
+/// Opens and verifies the ONNX Runtime shared library against the pinned release SHA-256,
+/// returning the open read-locked `File` guard to hold across `LoadLibrary`.
+pub fn open_verified_runtime_library(runtime_path: &Path) -> Result<File, String> {
+    open_verified_runtime_library_with_expected(runtime_path, expected_runtime_lib_sha256())
+}
+
+/// Verifies that `runtime_path` is a regular non-symlink file and, when `expected_sha256`
+/// is pinned for the current platform, that its SHA-256 digest matches.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_runtime_library_integrity_with_expected(
+    runtime_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    open_verified_runtime_library_with_expected(runtime_path, expected_sha256).map(|_| ())
+}
+
+/// Verifies the ONNX Runtime shared library against the pinned release SHA-256.
+pub fn verify_runtime_library_integrity(runtime_path: &Path) -> Result<(), String> {
+    open_verified_runtime_library(runtime_path).map(|_| ())
 }
 
 fn create_temp_sibling(destination: &Path, label: &str) -> Result<(PathBuf, File), String> {
@@ -328,6 +527,7 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
     reader: &mut R,
     destination: &Path,
     expected_sha256: &str,
+    expected_extracted_sha256: Option<&str>,
     archive_member_suffix: Option<&str>,
     cancel_flag: &AtomicBool,
     mut on_progress: impl FnMut(u64),
@@ -369,8 +569,13 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
     }
 
     if let Some(member_suffix) = archive_member_suffix {
-        let extract_res =
-            extract_zip_member_atomically(&download_temp, member_suffix, destination, cancel_flag);
+        let extract_res = extract_zip_member_atomically(
+            &download_temp,
+            member_suffix,
+            expected_extracted_sha256,
+            destination,
+            cancel_flag,
+        );
         let _ = fs::remove_file(&download_temp);
         extract_res?;
     } else {
@@ -383,6 +588,7 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
 pub fn extract_zip_member_atomically(
     zip_path: &Path,
     member_suffix: &str,
+    expected_extracted_sha256: Option<&str>,
     destination: &Path,
     cancel_flag: &AtomicBool,
 ) -> Result<u64, String> {
@@ -443,6 +649,13 @@ pub fn extract_zip_member_atomically(
         return Err(err);
     }
 
+    if let Some(expected_member_sha256) = expected_extracted_sha256 {
+        if let Err(err) = verify_file_sha256(&extract_temp, expected_member_sha256) {
+            let _ = fs::remove_file(&extract_temp);
+            return Err(err);
+        }
+    }
+
     finalize_atomic(&extract_temp, destination)?;
     Ok(written)
 }
@@ -477,6 +690,7 @@ fn download_single_artifact(
         &mut reader,
         destination,
         spec.expected_sha256,
+        spec.expected_extracted_sha256,
         spec.archive_member_suffix,
         &cancel_flag,
         |artifact_bytes| {
@@ -503,6 +717,16 @@ fn download_single_artifact(
 
 /// Downloads any missing AI model / tokenizer / ONNX Runtime artifacts with progress & SHA-256 verification.
 pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
+    // If a previous delete deferred unlinking a locked runtime DLL in this process,
+    // and that DLL is still intact and verified on disk, clear the pending-delete marker
+    // so we reuse it instead of attempting to overwrite a loaded DLL.
+    let pending_marker = pending_runtime_delete_marker_path(app_cache_dir);
+    if pending_marker.exists()
+        && verify_runtime_library_integrity(&runtime_file_path(app_cache_dir)).is_ok()
+    {
+        let _ = fs::remove_file(&pending_marker);
+    }
+
     let status = get_ai_status(app_cache_dir);
     let vision_spec = vision_model_spec();
     let text_spec = text_model_spec();
@@ -565,6 +789,9 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
 
         match download_single_artifact(&spec, &destination, &handle, completed_bytes, total_bytes) {
             Ok(bytes) => {
+                if destination == runtime_file_path(app_cache_dir) {
+                    let _ = fs::remove_file(pending_runtime_delete_marker_path(app_cache_dir));
+                }
                 completed_bytes = completed_bytes.saturating_add(bytes);
                 handle.update_progress(
                     format!("Verified {}", spec.display_name),
@@ -593,24 +820,79 @@ pub fn download_missing_artifacts(app_cache_dir: &Path, handle: AiJobHandle) {
     );
 }
 
-pub fn delete_ai_models(app_cache_dir: &Path) -> Result<AiStatus, String> {
+fn is_locked_file_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn delete_ai_models_with_runtime_remover(
+    app_cache_dir: &Path,
+    remove_runtime: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<AiStatus, String> {
     let dir = ai_models_dir(app_cache_dir);
     if dir.exists() {
+        // Delete all model & tokenizer files first so they are always reclaimed even if
+        // onnxruntime.dll is currently loaded in this process.
         for path in [
             model_file_path(app_cache_dir),
             text_model_file_path(app_cache_dir),
             tokenizer_file_path(app_cache_dir),
             face_model_file_path(app_cache_dir),
             cutout_model_file_path(app_cache_dir),
-            runtime_file_path(app_cache_dir),
         ] {
-            if path.exists() {
+            if fs::symlink_metadata(&path).is_ok() {
                 fs::remove_file(&path)
                     .map_err(|e| format!("Failed to remove '{}': {e}", path.display()))?;
             }
         }
+
+        let runtime_path = runtime_file_path(app_cache_dir);
+        let marker_path = pending_runtime_delete_marker_path(app_cache_dir);
+        if fs::symlink_metadata(&runtime_path).is_ok() {
+            match remove_runtime(&runtime_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&marker_path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let _ = fs::remove_file(&marker_path);
+                }
+                Err(err) if is_locked_file_error(&err) => {
+                    fs::write(&marker_path, b"pending-delete\n").map_err(|marker_err| {
+                        format!(
+                            "ONNX Runtime library '{}' is locked and failed to record pending-delete marker '{}': {marker_err}",
+                            runtime_path.display(),
+                            marker_path.display()
+                        )
+                    })?;
+                    crate::logging::warn!(
+                        "ai",
+                        "ONNX Runtime library '{}' is locked by the running process; marked for deletion on next launch ({})",
+                        crate::logging::redact_path(&runtime_path),
+                        err
+                    );
+                }
+                Err(err) => {
+                    return Err(format!("Failed to remove '{}': {err}", runtime_path.display()));
+                }
+            }
+        } else {
+            let _ = fs::remove_file(&marker_path);
+        }
     }
     Ok(get_ai_status(app_cache_dir))
+}
+
+pub fn delete_ai_models(app_cache_dir: &Path) -> Result<AiStatus, String> {
+    delete_ai_models_with_runtime_remover(app_cache_dir, |path| fs::remove_file(path))
 }
 
 #[cfg(test)]
@@ -642,6 +924,7 @@ mod tests {
             &dest,
             &expected,
             None,
+            None,
             &cancel,
             |_| {},
         )
@@ -665,6 +948,7 @@ mod tests {
             &dest,
             "0000000000000000000000000000000000000000000000000000000000000000",
             None,
+            None,
             &cancel,
             |_| {},
         );
@@ -685,6 +969,7 @@ mod tests {
             &mut cursor,
             &dest,
             &expected,
+            None,
             None,
             &cancel,
             |_| {},
@@ -707,6 +992,7 @@ mod tests {
         }
 
         let expected = hex_sha256(&zip_bytes);
+        let expected_dll = hex_sha256(b"fake-dll-binary");
         let dest = runtime_file_path(dir.path());
         let cancel = AtomicBool::new(false);
         let mut cursor = Cursor::new(zip_bytes);
@@ -715,6 +1001,7 @@ mod tests {
             &mut cursor,
             &dest,
             &expected,
+            Some(&expected_dll),
             Some("/lib/onnxruntime.dll"),
             &cancel,
             |_| {},
@@ -775,5 +1062,222 @@ mod tests {
         assert!(!after_delete.tokenizer_installed);
         assert!(!after_delete.face_model_installed);
         assert!(!after_delete.cutout_model_installed);
+    }
+
+    #[test]
+    fn extract_zip_member_rejects_extracted_sha256_mismatch() {
+        let dir = tempdir().unwrap();
+        let mut zip_bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("onnxruntime-win-x64-1.21.0/lib/onnxruntime.dll", options).unwrap();
+            writer.write_all(b"tampered-dll-binary").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let expected_zip = hex_sha256(&zip_bytes);
+        let dest = runtime_file_path(dir.path());
+        let cancel = AtomicBool::new(false);
+        let mut cursor = Cursor::new(zip_bytes);
+
+        let err = stream_verify_and_install_from_reader(
+            &mut cursor,
+            &dest,
+            &expected_zip,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            Some("/lib/onnxruntime.dll"),
+            &cancel,
+            |_| {},
+        )
+        .expect_err("extracted DLL hash mismatch must fail");
+        assert!(err.contains("SHA-256 verification failed"));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn verify_runtime_library_integrity_accepts_valid_and_rejects_tampered_or_missing() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(ai_models_dir(dir.path())).unwrap();
+        let runtime_path = runtime_file_path(dir.path());
+
+        // Missing file fails.
+        assert!(verify_runtime_library_integrity_with_expected(&runtime_path, None).is_err());
+
+        // Valid payload with matching hash passes.
+        let payload = b"valid-onnx-runtime-library-bytes";
+        fs::write(&runtime_path, payload).unwrap();
+        let expected = hex_sha256(payload);
+        verify_runtime_library_integrity_with_expected(&runtime_path, Some(&expected))
+            .expect("matching SHA-256 should pass");
+
+        // Tampered byte fails.
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xFF;
+        fs::write(&runtime_path, &tampered).unwrap();
+        let err = verify_runtime_library_integrity_with_expected(&runtime_path, Some(&expected))
+            .expect_err("tampered DLL must fail");
+        assert!(err.contains("integrity check failed"));
+    }
+
+    #[test]
+    fn verify_runtime_library_integrity_rejects_symlink() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(ai_models_dir(dir.path())).unwrap();
+        let real_file = dir.path().join("other.dll");
+        let payload = b"real-dll-bytes";
+        fs::write(&real_file, payload).unwrap();
+        let expected = hex_sha256(payload);
+        let link_path = runtime_file_path(dir.path());
+
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&real_file, &link_path);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&real_file, &link_path);
+
+        match link_res {
+            Ok(()) => {
+                let err =
+                    verify_runtime_library_integrity_with_expected(&link_path, Some(&expected))
+                        .expect_err("symlinked runtime DLL must be rejected");
+                assert!(err.contains("symlinks and reparse points are not permitted"));
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                // Non-elevated Windows environments without Developer Mode cannot create file
+                // symlinks (ERROR_PRIVILEGE_NOT_HELD = 1314). Exercise the reparse-point check
+                // using a directory junction, which requires no elevated privileges on Windows.
+                #[cfg(windows)]
+                {
+                    let target_dir = dir.path().join("target_dir");
+                    fs::create_dir_all(&target_dir).unwrap();
+                    let status = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            &link_path.to_string_lossy(),
+                            &target_dir.to_string_lossy(),
+                        ])
+                        .status();
+                    if status.is_ok_and(|s| s.success()) {
+                        let err = verify_runtime_library_integrity_with_expected(
+                            &link_path,
+                            Some(&expected),
+                        )
+                        .expect_err("reparse point runtime path must be rejected");
+                        assert!(err.contains("symlinks and reparse points are not permitted"));
+                    }
+                }
+            }
+            Err(err) => panic!("unexpected symlink creation error: {err}"),
+        }
+    }
+
+    #[test]
+    fn delete_ai_models_handles_locked_runtime_gracefully_and_cleans_up_later() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(ai_models_dir(dir.path())).unwrap();
+        fs::write(model_file_path(dir.path()), b"vision").unwrap();
+        fs::write(text_model_file_path(dir.path()), b"text").unwrap();
+        fs::write(tokenizer_file_path(dir.path()), b"{}").unwrap();
+        fs::write(face_model_file_path(dir.path()), b"face").unwrap();
+        fs::write(cutout_model_file_path(dir.path()), b"cutout").unwrap();
+        fs::write(runtime_file_path(dir.path()), b"locked-dll").unwrap();
+
+        // Simulate Windows ERROR_ACCESS_DENIED when onnxruntime.dll is loaded in-process.
+        // Note: in this test ORT_LOADED is false, so `delete_ai_models_with_runtime_remover`
+        // calls `get_ai_status`, which calls `cleanup_pending_runtime_deletion`. To verify both
+        // the pending-delete state while loaded AND cleanup when unloaded, test the marker
+        // directly when simulating a locked DLL first.
+        let status = delete_ai_models_with_runtime_remover(dir.path(), |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "sharing violation"))
+        })
+        .expect("locked runtime DLL should not abort model deletion");
+
+        // All 5 model/tokenizer files must be removed regardless of runtime DLL lock.
+        assert!(!model_file_path(dir.path()).exists());
+        assert!(!text_model_file_path(dir.path()).exists());
+        assert!(!tokenizer_file_path(dir.path()).exists());
+        assert!(!face_model_file_path(dir.path()).exists());
+        assert!(!cutout_model_file_path(dir.path()).exists());
+        assert!(!status.ready);
+        assert!(!status.model_installed);
+        assert!(!status.runtime_installed);
+
+        // Simulate a pending-delete marker left behind from a previous session where ORT was loaded.
+        fs::write(runtime_file_path(dir.path()), b"leftover-dll").unwrap();
+        fs::write(pending_runtime_delete_marker_path(dir.path()), b"pending-delete\n").unwrap();
+        assert!(!is_runtime_active_on_disk(dir.path()));
+
+        // Next launch (ORT_LOADED == false): cleanup removes both the leftover DLL and marker.
+        cleanup_pending_runtime_deletion(dir.path());
+        assert!(!runtime_file_path(dir.path()).exists());
+        assert!(!pending_runtime_delete_marker_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn get_ai_status_excludes_pending_delete_runtime_while_loaded_and_reuses_on_redownload() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(ai_models_dir(dir.path())).unwrap();
+        let runtime_payload = b"verified-in-process-dll";
+        let runtime_path = runtime_file_path(dir.path());
+        fs::write(&runtime_path, runtime_payload).unwrap();
+        fs::write(pending_runtime_delete_marker_path(dir.path()), b"pending-delete\n").unwrap();
+
+        // Simulate ORT already loaded in this process: cleanup must NOT unlink the DLL,
+        // and status must report runtime_installed=false, ready=false, runtime_size_bytes=0,
+        // and total_disk_usage_bytes excluding the locked DLL.
+        let status = get_ai_status_with_runtime_loaded(dir.path(), true);
+        assert!(!status.runtime_installed);
+        assert!(!status.ready);
+        assert_eq!(status.runtime_size_bytes, 0);
+        assert_eq!(status.total_disk_usage_bytes, 0);
+        assert!(runtime_path.exists());
+        assert!(pending_runtime_delete_marker_path(dir.path()).exists());
+
+        // Simulating same-session re-download: verifying the intact DLL succeeds and removing the
+        // marker makes the runtime immediately active again without overwriting the locked file.
+        let expected = hex_sha256(runtime_payload);
+        verify_runtime_library_integrity_with_expected(&runtime_path, Some(&expected))
+            .expect("locked DLL should still pass integrity check");
+        fs::remove_file(pending_runtime_delete_marker_path(dir.path())).unwrap();
+        let restored = get_ai_status_with_runtime_loaded(dir.path(), true);
+        assert!(restored.runtime_installed);
+        assert_eq!(restored.runtime_size_bytes, runtime_payload.len() as u64);
+    }
+
+    #[test]
+    fn verify_runtime_library_integrity_rejects_symlinked_parent_directory() {
+        let dir = tempdir().unwrap();
+        let real_models_dir = dir.path().join("real-models");
+        fs::create_dir_all(&real_models_dir).unwrap();
+        let payload = b"dll-in-real-dir";
+        let expected = hex_sha256(payload);
+        fs::write(real_models_dir.join(RUNTIME_LIB_FILE_NAME), payload).unwrap();
+
+        let link_models_dir = ai_models_dir(dir.path());
+        #[cfg(unix)]
+        let link_ok = std::os::unix::fs::symlink(&real_models_dir, &link_models_dir).is_ok();
+        #[cfg(windows)]
+        let link_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_models_dir.to_string_lossy(),
+                &real_models_dir.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+
+        assert!(link_ok, "expected symlink/junction creation to succeed for ai-models parent");
+        let runtime_path = runtime_file_path(dir.path());
+        let err = verify_runtime_library_integrity_with_expected(&runtime_path, Some(&expected))
+            .expect_err("symlinked/junctioned ai-models parent directory must be rejected");
+        assert!(err.contains("parent directory symlinks and reparse points are not permitted"));
     }
 }

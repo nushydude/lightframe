@@ -17,10 +17,29 @@ use super::semantic_search::{normalize_semantic_query, run_semantic_search_job};
 use super::similarity::run_find_similar_job;
 use super::smart_crop::run_suggest_smart_crops_job;
 use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
-use crate::authority::{main_only, Authority};
+use crate::authority::{main_only, Authority, Operation};
 use crate::commands::read_settings_sync;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+
+fn build_session_operation(
+    authority: &Authority,
+    window_label: &str,
+    session_id: &str,
+    image_ids: Vec<String>,
+    write: bool,
+) -> Operation {
+    Operation {
+        authority: authority.clone(),
+        window: window_label.to_string(),
+        session_id: session_id.to_string(),
+        image_ids,
+        write,
+        sidecars: false,
+        destination: None,
+        editor: None,
+    }
+}
 
 fn resolve_candidate_paths(
     authority: &Authority,
@@ -78,6 +97,7 @@ pub async fn download_ai_model(
         AiJobKind::DownloadModel,
         "Preparing download",
         100,
+        None,
         None,
         None,
         Some(app.clone()),
@@ -164,10 +184,19 @@ pub async fn find_similar_images(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation = build_session_operation(
+        authority.inner(),
+        window.label(),
+        &session_id,
+        vec![target_image_id],
+        false,
+    );
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::FindSimilar,
         "Preparing similarity scan",
         candidate_paths.len().max(1),
+        Some(session_id),
         Some(target_path.to_string_lossy().into_owned()),
         None,
         Some(app.clone()),
@@ -183,6 +212,7 @@ pub async fn find_similar_images(
                 target_path,
                 candidate_paths,
                 &performance_mode,
+                Some(operation),
                 handle,
             );
         })
@@ -219,10 +249,14 @@ pub async fn search_images_by_text(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation =
+        build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::SemanticSearch,
         "Encoding query",
         candidate_paths.len().max(1),
+        Some(session_id),
         None,
         Some(normalized_query.clone()),
         Some(app.clone()),
@@ -238,6 +272,7 @@ pub async fn search_images_by_text(
                 normalized_query,
                 candidate_paths,
                 &performance_mode,
+                Some(operation),
                 handle,
             );
         })
@@ -258,10 +293,19 @@ pub async fn extract_text_from_image(
     main_only(window.label())?;
     let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
 
+    let operation = build_session_operation(
+        authority.inner(),
+        window.label(),
+        &session_id,
+        vec![target_image_id],
+        false,
+    );
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::ExtractText,
         "Preparing text extraction",
         1,
+        Some(session_id),
         Some(target_path.to_string_lossy().into_owned()),
         None,
         Some(app.clone()),
@@ -272,7 +316,7 @@ pub async fn extract_text_from_image(
         .name("lightframe-ai-ocr".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_extract_text_job(target_path, handle);
+            run_extract_text_job(target_path, Some(operation), handle);
         })
         .map_err(|e| format!("Failed to spawn AI OCR thread: {e}"))?;
 
@@ -306,10 +350,14 @@ pub async fn find_duplicate_clusters(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation =
+        build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::FindDuplicates,
         "Preparing duplicate scan",
         candidate_paths.len().max(1),
+        Some(session_id),
         None,
         None,
         Some(app.clone()),
@@ -325,6 +373,7 @@ pub async fn find_duplicate_clusters(
                 candidate_paths,
                 threshold,
                 &performance_mode,
+                Some(operation),
                 handle,
             );
         })
@@ -359,10 +408,14 @@ pub async fn auto_tag_images(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation =
+        build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::AutoTag,
         "Encoding category labels",
         candidate_paths.len().max(1),
+        Some(session_id),
         None,
         None,
         Some(app.clone()),
@@ -373,7 +426,13 @@ pub async fn auto_tag_images(
         .name("lightframe-ai-autotag".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_auto_tag_job(&cache_dir, candidate_paths, &performance_mode, handle);
+            run_auto_tag_job(
+                &cache_dir,
+                candidate_paths,
+                &performance_mode,
+                Some(operation),
+                handle,
+            );
         })
         .map_err(|e| format!("Failed to spawn AI auto-tagging thread: {e}"))?;
 
@@ -406,10 +465,14 @@ pub async fn rank_best_shots(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation =
+        build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::RankBestShots,
         "Preparing aesthetic rubric",
         candidate_paths.len().max(1),
+        Some(session_id),
         None,
         None,
         Some(app.clone()),
@@ -420,7 +483,13 @@ pub async fn rank_best_shots(
         .name("lightframe-ai-best-shots".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_rank_best_shots_job(&cache_dir, candidate_paths, &performance_mode, handle);
+            run_rank_best_shots_job(
+                &cache_dir,
+                candidate_paths,
+                &performance_mode,
+                Some(operation),
+                handle,
+            );
         })
         .map_err(|e| format!("Failed to spawn AI best shot ranking thread: {e}"))?;
 
@@ -453,10 +522,14 @@ pub async fn detect_faces(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation =
+        build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::DetectFaces,
         "Preparing face detection",
         candidate_paths.len().max(1),
+        Some(session_id),
         None,
         None,
         Some(app.clone()),
@@ -467,7 +540,13 @@ pub async fn detect_faces(
         .name("lightframe-ai-faces".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_detect_faces_job(&cache_dir, candidate_paths, &performance_mode, handle);
+            run_detect_faces_job(
+                &cache_dir,
+                candidate_paths,
+                &performance_mode,
+                Some(operation),
+                handle,
+            );
         })
         .map_err(|e| format!("Failed to spawn AI face detection thread: {e}"))?;
 
@@ -494,10 +573,19 @@ pub async fn suggest_smart_crops(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation = build_session_operation(
+        authority.inner(),
+        window.label(),
+        &session_id,
+        vec![target_image_id],
+        false,
+    );
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::SuggestSmartCrops,
         "Analyzing composition",
         1,
+        Some(session_id),
         Some(target_path.to_string_lossy().into_owned()),
         None,
         Some(app.clone()),
@@ -508,7 +596,13 @@ pub async fn suggest_smart_crops(
         .name("lightframe-ai-smart-crop".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_suggest_smart_crops_job(&cache_dir, target_path, &performance_mode, handle);
+            run_suggest_smart_crops_job(
+                &cache_dir,
+                target_path,
+                &performance_mode,
+                Some(operation),
+                handle,
+            );
         })
         .map_err(|e| format!("Failed to spawn AI smart crop thread: {e}"))?;
 
@@ -540,10 +634,19 @@ pub async fn remove_image_background(
         .map(|s| s.performance_mode)
         .unwrap_or_else(|_| "balanced".to_string());
 
+    let operation = build_session_operation(
+        authority.inner(),
+        window.label(),
+        &session_id,
+        vec![target_image_id],
+        true,
+    );
+
     let handle = ai_jobs.try_start_job(
         AiJobKind::RemoveBackground,
         "Preparing subject cutout",
         4,
+        Some(session_id),
         Some(target_path.to_string_lossy().into_owned()),
         None,
         Some(app.clone()),
@@ -554,7 +657,13 @@ pub async fn remove_image_background(
         .name("lightframe-ai-cutout".to_string())
         .spawn(move || {
             set_current_thread_below_normal();
-            run_remove_background_job(&cache_dir, target_path, &performance_mode, handle);
+            run_remove_background_job(
+                &cache_dir,
+                target_path,
+                &performance_mode,
+                Some(operation),
+                handle,
+            );
         })
         .map_err(|e| format!("Failed to spawn AI subject cutout thread: {e}"))?;
 

@@ -7,8 +7,12 @@ use super::embedding_cache::{
     embedding_cache_dir, get_cached_embedding, put_cached_embedding, EmbeddingKey,
 };
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
-use super::model_manager::{model_file_path, runtime_file_path, DEFAULT_MODEL_ID};
+use super::model_manager::{
+    mark_runtime_loaded, model_file_path, open_verified_runtime_library, runtime_file_path,
+    DEFAULT_MODEL_ID,
+};
 use super::SimilarityMatch;
+use crate::authority::{run_captured, Operation};
 use crate::thumbnails::{
     get_or_create_thumbnail_with_generation, resolve_source_metadata, CacheGeneration,
 };
@@ -103,10 +107,13 @@ pub(crate) fn ensure_ort_environment(
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }
-    let env = ort::init_from(runtime_path)
-        .map_err(|e| {
-            format!("Failed to load ONNX Runtime library '{}': {e}", runtime_path.display())
-        })?
+    let _verified_runtime_guard = open_verified_runtime_library(runtime_path)?;
+    let builder = ort::init_from(runtime_path).map_err(|e| {
+        format!("Failed to load ONNX Runtime library '{}': {e}", runtime_path.display())
+    })?;
+    mark_runtime_loaded();
+    drop(_verified_runtime_guard);
+    let env = builder
         .with_name("lightframe-cpu-ai")
         .build()
         .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))?;
@@ -230,6 +237,14 @@ pub(crate) struct EmbeddingContext<'a> {
     pub(crate) runtime_path: &'a Path,
     pub(crate) model_path: &'a Path,
     pub(crate) intra_op_threads: usize,
+    pub(crate) operation: Option<&'a Operation>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EmbeddingError {
+    Cancelled,
+    Fatal(String),
+    PerImage(String),
 }
 
 pub(crate) fn get_or_compute_embedding(
@@ -237,12 +252,20 @@ pub(crate) fn get_or_compute_embedding(
     ctx: &EmbeddingContext<'_>,
     encoder: &mut Option<ClipVisionEncoder>,
     handle: &AiJobHandle,
-) -> Result<Vec<f32>, String> {
+) -> Result<Vec<f32>, EmbeddingError> {
     if handle.is_cancelled() {
-        return Err("AI_JOB_CANCELLED".to_string());
+        return Err(EmbeddingError::Cancelled);
     }
 
-    let source_meta = resolve_source_metadata(image_path, None, None)?;
+    let source_meta =
+        run_captured(ctx.operation.cloned(), || resolve_source_metadata(image_path, None, None))
+            .map_err(|err| {
+                if err.starts_with("AUTHORITY_") {
+                    EmbeddingError::Fatal(err)
+                } else {
+                    EmbeddingError::PerImage(err)
+                }
+            })?;
     let key = EmbeddingKey {
         canonical_path: image_path,
         mtime_nanos: source_meta.modified_epoch_nanos,
@@ -255,16 +278,29 @@ pub(crate) fn get_or_compute_embedding(
     }
 
     if encoder.is_none() {
-        *encoder = Some(ClipVisionEncoder::load_cpu(
-            ctx.runtime_path,
-            ctx.model_path,
-            ctx.intra_op_threads,
-        )?);
+        let loaded =
+            ClipVisionEncoder::load_cpu(ctx.runtime_path, ctx.model_path, ctx.intra_op_threads)
+                .map_err(EmbeddingError::Fatal)?;
+        *encoder = Some(loaded);
     }
 
-    let thumb_image = load_bounded_thumbnail(image_path, ctx.thumbnail_cache_dir)?;
-    let active_encoder = encoder.as_mut().ok_or_else(|| "Encoder not initialized".to_string())?;
-    let embedding = active_encoder.embed_image(&thumb_image, handle)?;
+    let thumb_image = run_captured(ctx.operation.cloned(), || {
+        load_bounded_thumbnail(image_path, ctx.thumbnail_cache_dir)
+    })
+    .map_err(|err| {
+        if err.starts_with("AUTHORITY_") {
+            EmbeddingError::Fatal(err)
+        } else {
+            EmbeddingError::PerImage(err)
+        }
+    })?;
+    let active_encoder =
+        encoder.as_mut().ok_or_else(|| EmbeddingError::Fatal("Encoder not initialized".into()))?;
+    let embedding = match active_encoder.embed_image(&thumb_image, handle) {
+        Ok(embedding) => embedding,
+        Err(err) if err == "AI_JOB_CANCELLED" => return Err(EmbeddingError::Cancelled),
+        Err(err) => return Err(EmbeddingError::PerImage(err)),
+    };
     if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
         crate::logging::warn!(
             "ai",
@@ -282,6 +318,7 @@ pub fn run_find_similar_job(
     target_path: PathBuf,
     candidate_paths: Vec<PathBuf>,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -299,6 +336,7 @@ pub fn run_find_similar_job(
         runtime_path: &runtime_path,
         model_path: &model_path,
         intra_op_threads: recommended_intra_op_threads(performance_mode),
+        operation: operation.as_ref(),
     };
     let total = candidate_paths.len().max(1);
     let mut encoder: Option<ClipVisionEncoder> = None;
@@ -313,11 +351,11 @@ pub fn run_find_similar_job(
     let target_embedding = match get_or_compute_embedding(&target_path, &ctx, &mut encoder, &handle)
     {
         Ok(emb) => emb,
-        Err(err) if err == "AI_JOB_CANCELLED" => {
+        Err(EmbeddingError::Cancelled) => {
             handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
             return;
         }
-        Err(err) => {
+        Err(EmbeddingError::Fatal(err) | EmbeddingError::PerImage(err)) => {
             handle.finish_failed(err);
             return;
         }
@@ -354,11 +392,15 @@ pub fn run_find_similar_job(
                     score: cosine_similarity(&target_embedding, &emb),
                 });
             }
-            Err(err) if err == "AI_JOB_CANCELLED" => {
+            Err(EmbeddingError::Cancelled) => {
                 handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
                 return;
             }
-            Err(_) => {
+            Err(EmbeddingError::Fatal(err)) => {
+                handle.finish_failed(err);
+                return;
+            }
+            Err(EmbeddingError::PerImage(_)) => {
                 // Skip unreadable/non-raster individual files so one broken image doesn't abort the folder scan.
             }
         }
@@ -443,5 +485,77 @@ mod tests {
         assert_eq!(paths, vec!["d.jpg", "a.jpg", "c.jpg", "b.jpg"]);
         assert!((ranked[0].score - 1.0).abs() < 1e-6);
         assert!((ranked[3].score - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fatal_encoder_load_error_fails_fast_without_retrying_every_candidate() {
+        use crate::ai::job_manager::AiJobManager;
+        use crate::ai::model_manager::ai_models_dir;
+        use crate::ai::{AiJobKind, AiJobStatus};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(ai_models_dir(&cache_dir)).unwrap();
+        // Write invalid runtime & vision model files so ClipVisionEncoder::load_cpu fails fatally.
+        std::fs::write(runtime_file_path(&cache_dir), b"corrupt-runtime-dll").unwrap();
+        std::fs::write(model_file_path(&cache_dir), b"corrupt-vision-model").unwrap();
+
+        let target = dir.path().join("target.png");
+        let cand_a = dir.path().join("cand_a.png");
+        let cand_b = dir.path().join("cand_b.png");
+        let cand_c = dir.path().join("cand_c.png");
+        for path in [&target, &cand_a, &cand_b, &cand_c] {
+            RgbImage::new(4, 4).save(path).unwrap();
+        }
+
+        // Pre-populate embedding cache for `target` so the scan enters the candidate loop.
+        let target_meta = resolve_source_metadata(&target, None, None).unwrap();
+        let emb_cache = embedding_cache_dir(&cache_dir);
+        put_cached_embedding(
+            &emb_cache,
+            &EmbeddingKey {
+                canonical_path: &target,
+                mtime_nanos: target_meta.modified_epoch_nanos,
+                file_size: target_meta.size_bytes,
+                model_id: DEFAULT_MODEL_ID,
+            },
+            &[1.0_f32, 0.0, 0.0],
+        )
+        .unwrap();
+
+        let manager = AiJobManager::default();
+        let handle = manager
+            .try_start_job(
+                AiJobKind::FindSimilar,
+                "Preparing similarity scan",
+                4,
+                Some("sess-1".into()),
+                Some(target.to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .expect("job should start");
+
+        run_find_similar_job(
+            &cache_dir,
+            target.clone(),
+            vec![target, cand_a, cand_b, cand_c],
+            "balanced",
+            None,
+            handle,
+        );
+
+        let jobs = manager.list_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, AiJobStatus::Failed);
+        assert!(jobs[0].error.is_some());
+        // Target matched at index 0 (completed=1), then cand_a failed fatally at index 1
+        // without advancing through cand_b and cand_c.
+        assert!(
+            jobs[0].completed < 4,
+            "expected fail-fast before scanning all candidates, got completed={}",
+            jobs[0].completed
+        );
     }
 }
