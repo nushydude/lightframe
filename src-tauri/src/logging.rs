@@ -522,10 +522,13 @@ fn match_sensitive_span(text: &str, start: usize) -> Option<(usize, String)> {
         return Some((end, "[redacted-path]".to_string()));
     }
 
-    // Asset URLs
+    // Asset and media protocol URLs
     if rest.starts_with("asset://")
         || rest.starts_with("http://asset.localhost")
         || rest.starts_with("https://asset.localhost")
+        || rest.starts_with("lightframe-media://")
+        || rest.starts_with("http://lightframe-media.localhost")
+        || rest.starts_with("https://lightframe-media.localhost")
     {
         let end = scan_token_end(text, start, quoted_delim);
         return Some((end, "[redacted-asset]".to_string()));
@@ -615,6 +618,7 @@ fn starts_path_or_url_at(text: &str, pos: usize) -> bool {
         return true;
     }
     if rest.starts_with("asset://")
+        || rest.starts_with("lightframe-media://")
         || rest.starts_with("http://")
         || rest.starts_with("https://")
         || rest.starts_with("\\\\")
@@ -1364,11 +1368,13 @@ mod tests {
 
     #[test]
     fn redact_text_preserves_non_path_https_urls_and_scrubs_asset_urls() {
-        let text = "Update from https://github.com/nushydude/lightframe failed for asset://localhost/C%3A/Users/alice/img.png";
+        let text = "Update from https://github.com/nushydude/lightframe failed for asset://localhost/C%3A/Users/alice/img.png and lightframe-media://localhost/session/s1/image/i1 and http://lightframe-media.localhost/generated/previews/a.jpg?v=1";
         let scrubbed = redact_text(text);
         assert!(scrubbed.contains("https://github.com/nushydude/lightframe"));
         assert!(!scrubbed.contains("alice"));
-        assert!(scrubbed.contains("[redacted-asset]"));
+        assert!(!scrubbed.contains("lightframe-media"));
+        assert!(!scrubbed.contains("session/s1"));
+        assert_eq!(scrubbed.matches("[redacted-asset]").count(), 3);
     }
 
     #[test]

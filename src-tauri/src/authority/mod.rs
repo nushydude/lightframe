@@ -612,6 +612,21 @@ impl Authority {
         validate_root(&root)?;
         validate_image(&root, &paths[0])
     }
+    /// Runs `work` on a validated read-only session image path while holding the
+    /// `operation` read lease so session revocation cannot race the file read.
+    pub(crate) fn with_authorized_image<T>(
+        &self,
+        window: &str,
+        session_id: &str,
+        image_id: &str,
+        work: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let (root, paths) = self.resolve_images(window, session_id, &[image_id.into()], false)?;
+        validate_root(&root)?;
+        let path = validate_source(&root, &paths[0])?;
+        work(&path)
+    }
     /// O(1) read-only single-image lookup for synchronized projector updates, avoiding
     /// cloning and sorting the entire folder catalog for every window sync.
     pub fn session_image(
@@ -1240,7 +1255,7 @@ fn scan(session: &mut Session, selected: Option<&Path>) -> Result<Snapshot, Stri
 }
 // Windows directory enumeration already supplies metadata. Reparse points
 // (including junctions, not just symlinks) must take the canonical fallback.
-fn ordinary_entry(metadata: &fs::Metadata) -> bool {
+pub(crate) fn ordinary_entry(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

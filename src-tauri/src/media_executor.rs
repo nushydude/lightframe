@@ -485,8 +485,14 @@ pub fn cancel_media_request(executor: tauri::State<'_, MediaExecutor>, request_i
     executor.cancel(&request_id)
 }
 #[tauri::command]
-pub fn configure_media_executor(executor: tauri::State<'_, MediaExecutor>, capacity: usize) {
+pub fn configure_media_executor(
+    window: tauri::WebviewWindow,
+    executor: tauri::State<'_, MediaExecutor>,
+    capacity: usize,
+) -> Result<(), String> {
+    crate::authority::main_only(window.label())?;
     executor.configure(capacity);
+    Ok(())
 }
 #[tauri::command]
 pub fn get_media_executor_stats(executor: tauri::State<'_, MediaExecutor>) -> ExecutorStats {

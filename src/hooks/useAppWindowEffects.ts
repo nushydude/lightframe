@@ -288,12 +288,17 @@ export function useAppWindowTitle({
   }, [appWindow, currentImagePath, folderPath, isMainWindow, isProjectorWindow]);
 }
 
-export function usePerformanceCacheConfiguration(performanceMode: PerformanceMode) {
+export function usePerformanceCacheConfiguration(
+  performanceMode: PerformanceMode,
+  isMainWindow = true
+) {
   useEffect(() => {
     const profile = getPerformanceModeProfile(performanceMode);
-    void configureNativeMedia(profile.nativeMediaCapacity).catch((error) => {
-      console.warn('Failed to configure native media capacity:', error);
-    });
+    if (isMainWindow) {
+      void configureNativeMedia(profile.nativeMediaCapacity).catch((error) => {
+        console.warn('Failed to configure native media capacity:', error);
+      });
+    }
     configureImageAssetCache({
       previewCacheBudgetBytes: profile.previewCacheBudgetBytes,
       fullAssetCacheBudgetBytes: profile.fullAssetCacheBudgetBytes,
@@ -301,7 +306,7 @@ export function usePerformanceCacheConfiguration(performanceMode: PerformanceMod
       maxRetainedPreviewImages: profile.maxRetainedPreviewImages,
     });
     configureThumbnailCache({ cacheBudgetBytes: profile.thumbnailCacheBudgetBytes });
-  }, [performanceMode]);
+  }, [isMainWindow, performanceMode]);
 }
 
 export function useThemePreference(theme: Parameters<typeof applyThemePreference>[0]) {
@@ -363,7 +368,9 @@ export function useIdleMemoryTrim({
       trimIdleImageAssetCache(keepPath);
       trimIdleThumbnailCache();
       window.dispatchEvent(new CustomEvent('lightframe:idle-memory-trim'));
-      void trimIdleMediaCaches().catch(() => undefined);
+      if (isMainWindow) {
+        void trimIdleMediaCaches().catch(() => undefined);
+      }
       applyMemoryTarget('low');
     };
 
@@ -434,5 +441,5 @@ export function useIdleMemoryTrim({
         window.removeEventListener(eventName, handleUserActivity);
       }
     };
-  }, [isEnabled]);
+  }, [isEnabled, isMainWindow]);
 }

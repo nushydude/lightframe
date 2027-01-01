@@ -5,7 +5,7 @@ import { useToastStore } from '../state/toastStore';
 // Mock Tauri Core APIs
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
-  convertFileSrc: vi.fn((path: string) => `asset://localhost/${path}`),
+  convertFileSrc: vi.fn((path: string, protocol = 'asset') => `${protocol}://localhost/${path}`),
   Resource: class MockResource {
     rid: number;
 

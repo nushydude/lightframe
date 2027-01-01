@@ -1174,9 +1174,11 @@ fn codec_health_status(
 #[tauri::command]
 pub async fn get_codec_health(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     executor: tauri::State<'_, MediaExecutor>,
     request: Option<MediaRequest>,
 ) -> Result<CodecHealthReport, String> {
+    crate::authority::main_only(window.label())?;
     let app_cache_dir =
         app.path().app_cache_dir().map_err(|e| format!("Failed to get app cache dir: {}", e))?;
     executor
@@ -1211,8 +1213,10 @@ pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, 
 }
 
 #[tauri::command]
-pub fn trim_idle_media_caches() {
+pub fn trim_idle_media_caches(window: tauri::WebviewWindow) -> Result<(), String> {
+    crate::authority::main_only(window.label())?;
     thumbnails::trim_tile_source_cache();
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
