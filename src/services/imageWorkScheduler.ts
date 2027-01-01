@@ -123,28 +123,61 @@ function createPrioritySnapshot(): Record<ImageWorkPriority, number> {
   };
 }
 
-function compareJobs(left: ImageWorkJob<unknown>, right: ImageWorkJob<unknown>): number {
-  const priorityOrder: Record<ImageWorkPriority, number> = {
-    [IMAGE_WORK_PRIORITY.currentPreview]: 0,
-    [IMAGE_WORK_PRIORITY.currentFull]: 1,
-    [IMAGE_WORK_PRIORITY.currentMetadata]: 2,
-    [IMAGE_WORK_PRIORITY.foregroundThumbnail]: 3,
-    [IMAGE_WORK_PRIORITY.adjacentDirectional]: 5,
-    [IMAGE_WORK_PRIORITY.visibleThumbnail]: 4,
-    [IMAGE_WORK_PRIORITY.backgroundPreload]: 6,
+const PRIORITY_ORDER_LIST: readonly ImageWorkPriority[] = [
+  IMAGE_WORK_PRIORITY.currentPreview,
+  IMAGE_WORK_PRIORITY.currentFull,
+  IMAGE_WORK_PRIORITY.currentMetadata,
+  IMAGE_WORK_PRIORITY.foregroundThumbnail,
+  IMAGE_WORK_PRIORITY.visibleThumbnail,
+  IMAGE_WORK_PRIORITY.adjacentDirectional,
+  IMAGE_WORK_PRIORITY.backgroundPreload,
+];
+
+const PRIORITY_RANK: Record<ImageWorkPriority, number> = {
+  [IMAGE_WORK_PRIORITY.currentPreview]: 0,
+  [IMAGE_WORK_PRIORITY.currentFull]: 1,
+  [IMAGE_WORK_PRIORITY.currentMetadata]: 2,
+  [IMAGE_WORK_PRIORITY.foregroundThumbnail]: 3,
+  [IMAGE_WORK_PRIORITY.visibleThumbnail]: 4,
+  [IMAGE_WORK_PRIORITY.adjacentDirectional]: 5,
+  [IMAGE_WORK_PRIORITY.backgroundPreload]: 6,
+};
+
+function createPriorityBuckets(): Record<ImageWorkPriority, Array<ImageWorkJob<unknown>>> {
+  return {
+    [IMAGE_WORK_PRIORITY.currentPreview]: [],
+    [IMAGE_WORK_PRIORITY.currentMetadata]: [],
+    [IMAGE_WORK_PRIORITY.currentFull]: [],
+    [IMAGE_WORK_PRIORITY.foregroundThumbnail]: [],
+    [IMAGE_WORK_PRIORITY.visibleThumbnail]: [],
+    [IMAGE_WORK_PRIORITY.adjacentDirectional]: [],
+    [IMAGE_WORK_PRIORITY.backgroundPreload]: [],
   };
+}
 
-  const priorityDelta = priorityOrder[left.priority] - priorityOrder[right.priority];
-  if (priorityDelta !== 0) {
-    return priorityDelta;
+function insertBySequence(bucket: Array<ImageWorkJob<unknown>>, job: ImageWorkJob<unknown>): void {
+  const last = bucket[bucket.length - 1];
+  if (!last || last.sequence <= job.sequence) {
+    bucket.push(job);
+    return;
   }
-
-  return left.sequence - right.sequence;
+  let low = 0;
+  let high = bucket.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (bucket[mid]!.sequence <= job.sequence) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  bucket.splice(low, 0, job);
 }
 
 export function createImageWorkScheduler(options: SchedulerOptions = {}) {
   const listeners = new Set<ImageWorkListener>();
-  const queuedJobs: Array<ImageWorkJob<unknown>> = [];
+  const queuedByPriority = createPriorityBuckets();
+  let queuedCount = 0;
   const jobsByKey = new Map<string, ImageWorkJob<unknown>>();
   // A job can be removed from jobsByKey as soon as its last consumer cancels, but native work
   // may still be executing. Keep that physical work in capacity accounting until run settles.
@@ -179,7 +212,7 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
 
     const inFlight = runningJobs.size;
     return {
-      queueDepth: queuedJobs.length,
+      queueDepth: queuedCount,
       inFlight,
       canceledInFlight,
       droppedQueued,
@@ -210,20 +243,29 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
   }
 
   function hasQueuedInteractiveWork(): boolean {
-    return queuedJobs.some((job) => priorityBucket(job.priority) === 'interactive');
+    return (
+      queuedByPriority[IMAGE_WORK_PRIORITY.currentPreview].length > 0 ||
+      queuedByPriority[IMAGE_WORK_PRIORITY.currentFull].length > 0 ||
+      queuedByPriority[IMAGE_WORK_PRIORITY.currentMetadata].length > 0
+    );
   }
 
   function hasRunningInteractiveWork(): boolean {
-    return Array.from(runningJobs).some((job) => priorityBucket(job.priority) === 'interactive');
+    for (const job of runningJobs) {
+      if (priorityBucket(job.priority) === 'interactive') {
+        return true;
+      }
+    }
+    return false;
   }
 
-  function canStart(job: ImageWorkJob<unknown>): boolean {
+  function canStartPriority(priority: ImageWorkPriority): boolean {
     const runningTotal = runningJobs.size;
     if (runningTotal >= maxConcurrent) {
       return false;
     }
 
-    const bucket = priorityBucket(job.priority);
+    const bucket = priorityBucket(priority);
     if (bucket === 'interactive') {
       return countRunning('interactive') < maxInteractiveConcurrent;
     }
@@ -246,13 +288,29 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
     );
   }
 
+  function enqueueQueuedJob(job: ImageWorkJob<unknown>): void {
+    insertBySequence(queuedByPriority[job.priority], job);
+    queuedCount += 1;
+  }
+
   function removeQueuedJob(job: ImageWorkJob<unknown>): boolean {
-    const index = queuedJobs.indexOf(job);
+    const bucket = queuedByPriority[job.priority];
+    const index = bucket.indexOf(job);
     if (index < 0) {
       return false;
     }
-    queuedJobs.splice(index, 1);
+    bucket.splice(index, 1);
+    queuedCount -= 1;
     return true;
+  }
+
+  function nextStartablePriority(): ImageWorkPriority | null {
+    for (const priority of PRIORITY_ORDER_LIST) {
+      if (queuedByPriority[priority].length > 0 && canStartPriority(priority)) {
+        return priority;
+      }
+    }
+    return null;
   }
 
   function settleJob<T>(
@@ -278,21 +336,21 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
   }
 
   function pump(): void {
-    queuedJobs.sort(compareJobs);
-
-    while (queuedJobs.length > 0) {
-      const nextIndex = queuedJobs.findIndex((job) => canStart(job));
-      if (nextIndex < 0) {
+    while (queuedCount > 0) {
+      const nextPriority = nextStartablePriority();
+      if (!nextPriority) {
         return;
       }
 
-      const [job] = queuedJobs.splice(nextIndex, 1);
-      if (!job || job.consumers.size === 0) {
-        if (job) {
-          job.settled = true;
-          if (jobsByKey.get(job.key) === job) {
-            jobsByKey.delete(job.key);
-          }
+      const job = queuedByPriority[nextPriority].shift();
+      if (!job) {
+        continue;
+      }
+      queuedCount -= 1;
+      if (job.consumers.size === 0) {
+        job.settled = true;
+        if (jobsByKey.get(job.key) === job) {
+          jobsByKey.delete(job.key);
         }
         notify();
         continue;
@@ -323,7 +381,13 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
   }
 
   function promoteJob(job: ImageWorkJob<unknown>, priority: ImageWorkPriority): void {
-    if (compareJobs({ ...job, priority }, job) < 0) {
+    if (PRIORITY_RANK[priority] >= PRIORITY_RANK[job.priority]) {
+      return;
+    }
+    if (job.state === 'queued' && removeQueuedJob(job)) {
+      job.priority = priority;
+      enqueueQueuedJob(job);
+    } else {
       job.priority = priority;
     }
   }
@@ -357,7 +421,7 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
     if (!existing) {
       nextSequence += 1;
       jobsByKey.set(job.key, job as ImageWorkJob<unknown>);
-      queuedJobs.push(job as ImageWorkJob<unknown>);
+      enqueueQueuedJob(job as ImageWorkJob<unknown>);
     } else {
       promoteJob(job as ImageWorkJob<unknown>, options.priority);
     }
@@ -513,7 +577,10 @@ export function createImageWorkScheduler(options: SchedulerOptions = {}) {
       job.controller.abort();
       settleJob(job, (consumer) => consumer.reject(createAbortError()));
     }
-    queuedJobs.length = 0;
+    for (const priority of PRIORITY_ORDER_LIST) {
+      queuedByPriority[priority].length = 0;
+    }
+    queuedCount = 0;
     jobsByKey.clear();
     runningJobs.clear();
     nextSequence = 0;

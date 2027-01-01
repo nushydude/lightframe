@@ -26,7 +26,12 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ['**/src-tauri/**', '**/.worktrees/**', '**/.agent/runtime/**'],
+      ignored: [
+        '**/src-tauri/**',
+        '**/.worktrees/**',
+        '**/.agent/runtime/**',
+        '**/.agent/scratch/**',
+      ],
     },
   },
   build: {
@@ -37,6 +42,12 @@ export default defineConfig(async () => ({
     environment: 'jsdom',
     setupFiles: './src/test/setup.ts',
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
-    exclude: ['**/node_modules/**', '**/.worktrees/**', '**/.agent/runtime/**', '**/src-tauri/**'],
+    exclude: [
+      '**/node_modules/**',
+      '**/.worktrees/**',
+      '**/.agent/runtime/**',
+      '**/.agent/scratch/**',
+      '**/src-tauri/**',
+    ],
   },
 }));

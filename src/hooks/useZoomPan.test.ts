@@ -247,4 +247,107 @@ describe('useZoomPan', () => {
     });
     expect(result.current.isDragging).toBe(false);
   });
+
+  it('clears dragging when mouseup or pointerup occurs outside the element', () => {
+    act(() => {
+      useViewerStore.getState().setZoomLevel(2);
+    });
+
+    const { result } = renderHook(() => useZoomPan(containerRef));
+
+    act(() => {
+      result.current.handleMouseDown({
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        preventDefault: vi.fn(),
+      } as any);
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new MouseEvent('mouseup'));
+    });
+    expect(result.current.isDragging).toBe(false);
+
+    act(() => {
+      result.current.handleMouseDown({
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        preventDefault: vi.fn(),
+      } as any);
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new Event('pointerup'));
+    });
+    expect(result.current.isDragging).toBe(false);
+  });
+
+  it('handles native non-passive wheel zoom on containerRef without double-zooming via handleWheel', () => {
+    act(() => {
+      useSettingsStore.setState({
+        settings: { ...useSettingsStore.getState().settings, mouseWheelBehavior: 'zoom' },
+      });
+    });
+
+    const { result } = renderHook(() => useZoomPan(containerRef));
+    const nativeWheel = new WheelEvent('wheel', { deltaY: -100, cancelable: true });
+
+    act(() => {
+      containerRef.current.dispatchEvent(nativeWheel);
+    });
+
+    expect(nativeWheel.defaultPrevented).toBe(true);
+    const levelAfterNative = useViewerStore.getState().zoomLevel;
+    expect(levelAfterNative).toBeGreaterThan(1);
+
+    // Passing a React-like synthetic wrapper around the same native event must not double-zoom.
+    act(() => {
+      result.current.handleWheel({
+        nativeEvent: nativeWheel,
+        deltaY: -100,
+        deltaX: 0,
+        cancelable: true,
+        preventDefault: vi.fn(),
+      } as any);
+    });
+
+    expect(useViewerStore.getState().zoomLevel).toBe(levelAfterNative);
+  });
+
+  it('compounds rapid same-frame wheel events accurately without re-attaching the native wheel listener', () => {
+    act(() => {
+      useSettingsStore.setState({
+        settings: { ...useSettingsStore.getState().settings, mouseWheelBehavior: 'zoom' },
+      });
+    });
+
+    const addListenerSpy = vi.spyOn(containerRef.current, 'addEventListener');
+    const removeListenerSpy = vi.spyOn(containerRef.current, 'removeEventListener');
+
+    renderHook(() => useZoomPan(containerRef));
+
+    const wheelAddsBefore = addListenerSpy.mock.calls.filter(([type]) => type === 'wheel').length;
+    expect(wheelAddsBefore).toBe(1);
+
+    // Fire 3 rapid wheel zoom-in events in the same React batch.
+    act(() => {
+      containerRef.current.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -100, cancelable: true })
+      );
+      containerRef.current.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -100, cancelable: true })
+      );
+      containerRef.current.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -100, cancelable: true })
+      );
+    });
+
+    expect(useViewerStore.getState().zoomLevel).toBeCloseTo(1.1 ** 3, 5);
+    expect(addListenerSpy.mock.calls.filter(([type]) => type === 'wheel')).toHaveLength(1);
+    expect(removeListenerSpy.mock.calls.filter(([type]) => type === 'wheel')).toHaveLength(0);
+  });
 });

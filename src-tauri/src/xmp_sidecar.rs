@@ -33,6 +33,78 @@ fn validate_existing_sidecar(canonical_root: &Path, candidate: &Path) -> Result<
     Ok(())
 }
 
+fn candidate_sidecar_paths(
+    canonical_parent: &Path,
+    image_path: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let file_name = image_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Image file name is invalid".to_string())?;
+    let stem = image_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Image file stem is invalid".to_string())?;
+
+    let mut candidates = Vec::with_capacity(4);
+    for name in [
+        format!("{file_name}.xmp"),
+        format!("{file_name}.XMP"),
+        format!("{stem}.xmp"),
+        format!("{stem}.XMP"),
+    ] {
+        let path = canonical_parent.join(name);
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    Ok(candidates)
+}
+
+pub(crate) fn resolve_existing_sidecar_for_read(
+    image_path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(parent) = image_path.parent() else {
+        return Ok(None);
+    };
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Failed to inspect image directory: {error}")),
+    };
+    if is_reparse_or_symlink(&parent_meta) {
+        return Err("Image directory symlink or reparse point is not allowed".to_string());
+    }
+    let canonical_parent = dunce::canonicalize(parent)
+        .map_err(|error| format!("Failed to resolve image directory: {error}"))?;
+    if !canonical_parent.is_dir() {
+        return Ok(None);
+    }
+
+    for candidate in candidate_sidecar_paths(&canonical_parent, image_path)? {
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err("XMP sidecar symlink or reparse point is not allowed".to_string());
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let resolved = dunce::canonicalize(&candidate)
+                    .map_err(|error| format!("Failed to resolve XMP sidecar path: {error}"))?;
+                if !contained(&canonical_parent, &resolved) || !resolved.is_file() {
+                    return Err("XMP sidecar path escapes authorized folder".to_string());
+                }
+                return Ok(Some(resolved));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Failed to inspect XMP sidecar: {error}")),
+        }
+    }
+
+    Ok(None)
+}
+
 fn resolve_target_sidecar_path(
     canonical_root: &Path,
     image_path: &Path,
@@ -50,20 +122,15 @@ fn resolve_target_sidecar_path(
         return Err("Image directory escapes authorized folder".to_string());
     }
 
-    let file_name = image_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "Image file name is invalid".to_string())?;
-    let stem = image_path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "Image file stem is invalid".to_string())?;
-
-    let full_name_xmp = canonical_parent.join(format!("{file_name}.xmp"));
-    let stem_xmp = canonical_parent.join(format!("{stem}.xmp"));
-
-    let target =
-        if fs::symlink_metadata(&full_name_xmp).is_ok() { full_name_xmp } else { stem_xmp };
+    let candidates = candidate_sidecar_paths(&canonical_parent, image_path)?;
+    let target = candidates
+        .iter()
+        .find(|candidate| fs::symlink_metadata(candidate).is_ok())
+        .cloned()
+        .unwrap_or_else(|| {
+            let stem = image_path.file_stem().and_then(|value| value.to_str()).unwrap_or_default();
+            canonical_parent.join(format!("{stem}.xmp"))
+        });
 
     if fs::symlink_metadata(&target).is_ok() {
         validate_existing_sidecar(canonical_root, &target)?;
@@ -85,40 +152,297 @@ fn read_bounded_xmp(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| format!("XMP sidecar is not valid UTF-8: {error}"))
 }
 
-fn find_attr_span(tag: &str, attr_name: &str) -> Option<(usize, usize, String)> {
-    let bytes = tag.as_bytes();
-    let name_bytes = attr_name.as_bytes();
-    let mut i = 0;
-    while i + name_bytes.len() < bytes.len() {
-        if bytes[i..].starts_with(name_bytes) {
-            let boundary_before = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if boundary_before {
-                let mut j = i + name_bytes.len();
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'=' {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                        let quote = bytes[j];
-                        let val_start = j + 1;
-                        if let Some(rel_end) = bytes[val_start..].iter().position(|&b| b == quote) {
-                            let val_end = val_start + rel_end;
-                            let attr_start =
-                                if i > 0 && bytes[i - 1].is_ascii_whitespace() { i - 1 } else { i };
-                            let value = tag[val_start..val_end].to_string();
-                            return Some((attr_start, val_end + 1, value));
-                        }
-                    }
+fn find_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    let mut i = 1;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) => {
+                if byte == q {
+                    quote = None;
                 }
             }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some(i),
+                _ => {}
+            },
         }
         i += 1;
     }
     None
+}
+
+fn find_attr_span(tag: &str, attr_name: &str) -> Option<(usize, usize, String)> {
+    let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        let val_start = i + 1;
+        let rel_end = bytes[val_start..].iter().position(|&b| b == quote)?;
+        let val_end = val_start + rel_end;
+        if name == attr_name {
+            let attr_start = if ws_start < name_start { name_start - 1 } else { name_start };
+            let value = tag[val_start..val_end].to_string();
+            return Some((attr_start, val_end + 1, value));
+        }
+        i = val_end + 1;
+    }
+    None
+}
+
+fn find_open_tag_and_ancestors<'a>(
+    content: &'a str,
+    target_tag: &str,
+) -> Option<(usize, usize, Vec<&'a str>)> {
+    let bytes = content.as_bytes();
+    let mut ancestors: Vec<(String, &'a str)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel_lt) = content[i..].find('<') else {
+            break;
+        };
+        let pos = i + rel_lt;
+        let rest = &content[pos..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after.find("-->")?;
+            i = pos + 4 + end + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            i = pos + 9 + end + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            let end = after.find("?>")?;
+            i = pos + 2 + end + 2;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let end = find_tag_end(rest)?;
+            i = pos + end + 1;
+            continue;
+        }
+        let end = find_tag_end(rest)?;
+        let tag_slice = &content[pos..pos + end + 1];
+        if rest.starts_with("</") {
+            let close_name = tag_slice[2..tag_slice.len() - 1].trim();
+            if let Some(idx) = ancestors.iter().rposition(|(name, _)| name == close_name) {
+                ancestors.truncate(idx);
+            }
+            i = pos + end + 1;
+            continue;
+        }
+        let name_bytes = &tag_slice.as_bytes()[1..];
+        let name_len = name_bytes
+            .iter()
+            .position(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            .unwrap_or(name_bytes.len());
+        let name = &tag_slice[1..1 + name_len];
+        if name == target_tag {
+            return Some((
+                pos,
+                pos + end + 1,
+                ancestors.into_iter().map(|(_, slice)| slice).collect(),
+            ));
+        }
+        if !tag_slice.ends_with("/>") {
+            ancestors.push((name.to_string(), tag_slice));
+        }
+        i = pos + end + 1;
+    }
+    None
+}
+
+fn find_matching_close_tag(content: &str, body_start: usize, tag_name: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = body_start;
+    while i < content.len() {
+        let Some(rel_lt) = content[i..].find('<') else {
+            break;
+        };
+        let pos = i + rel_lt;
+        let rest = &content[pos..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after.find("-->")?;
+            i = pos + 4 + end + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            i = pos + 9 + end + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            let end = after.find("?>")?;
+            i = pos + 2 + end + 2;
+            continue;
+        }
+        let end = find_tag_end(rest)?;
+        let tag_slice = &content[pos..pos + end + 1];
+        if rest.starts_with("</") {
+            let close_name = tag_slice[2..tag_slice.len() - 1].trim();
+            if close_name == tag_name {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+        } else if !rest.starts_with("<!") && !tag_slice.ends_with("/>") {
+            let name_bytes = &tag_slice.as_bytes()[1..];
+            let name_len = name_bytes
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                .unwrap_or(name_bytes.len());
+            if &tag_slice[1..1 + name_len] == tag_name {
+                depth += 1;
+            }
+        }
+        i = pos + end + 1;
+    }
+    None
+}
+
+fn remove_child_elements(body: &str, tag_name: &str, expected_value: Option<&str>) -> String {
+    let mut result = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < body.len() {
+        let Some(rel_lt) = body[i..].find('<') else {
+            break;
+        };
+        let pos = i + rel_lt;
+        let rest = &body[pos..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            if let Some(end) = after.find("-->") {
+                i = pos + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end) = after.find("]]>") {
+                i = pos + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            if let Some(end) = after.find("?>") {
+                i = pos + 2 + end + 2;
+                continue;
+            }
+            break;
+        }
+        let Some(end) = find_tag_end(rest) else {
+            break;
+        };
+        let tag_slice = &body[pos..pos + end + 1];
+        if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            i = pos + end + 1;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            i = pos + end + 1;
+            continue;
+        }
+        let name_bytes = &tag_slice.as_bytes()[1..];
+        let name_len = name_bytes
+            .iter()
+            .position(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            .unwrap_or(name_bytes.len());
+        if depth == 0 && &tag_slice[1..1 + name_len] == tag_name {
+            let (elem_end, inner_text) = if tag_slice.ends_with("/>") {
+                (pos + end + 1, "")
+            } else if let Some(close_pos) = find_matching_close_tag(body, pos + end + 1, tag_name) {
+                let close_end = find_tag_end(&body[close_pos..])
+                    .map(|offset| close_pos + offset + 1)
+                    .unwrap_or(body.len());
+                (close_end, body[pos + end + 1..close_pos].trim())
+            } else {
+                i = pos + end + 1;
+                continue;
+            };
+            let should_remove = match expected_value {
+                Some(expected) => inner_text == expected,
+                None => true,
+            };
+            if should_remove {
+                let mut remove_start = pos;
+                let prefix = &body[cursor..pos];
+                if let Some(last_nl) = prefix.rfind('\n') {
+                    if prefix[last_nl + 1..].bytes().all(|b| b == b' ' || b == b'\t') {
+                        remove_start = cursor + last_nl + 1;
+                    }
+                } else if cursor == 0 && prefix.bytes().all(|b| b == b' ' || b == b'\t') {
+                    remove_start = 0;
+                }
+                let mut remove_end = elem_end;
+                if body[remove_end..].starts_with("\r\n") {
+                    remove_end += 2;
+                } else if body[remove_end..].starts_with('\n') {
+                    remove_end += 1;
+                }
+                result.push_str(&body[cursor..remove_start]);
+                cursor = remove_end;
+                i = remove_end;
+                continue;
+            }
+            i = elem_end;
+            continue;
+        }
+        if !tag_slice.ends_with("/>") {
+            depth += 1;
+        }
+        i = pos + end + 1;
+    }
+    result.push_str(&body[cursor..]);
+    result
 }
 
 fn upsert_tag_attribute(tag: &str, attr_name: &str, attr_value: &str) -> String {
@@ -173,20 +497,18 @@ pub(crate) fn upsert_xmp_document(
     let Some(content) = existing.filter(|text| !text.trim().is_empty()) else {
         return Ok(build_minimal_xmp(clamped_rating, favorite));
     };
-    let Some(desc_start) = content.find("<rdf:Description") else {
+    let Some((desc_start, desc_end, ancestors)) =
+        find_open_tag_and_ancestors(content, "rdf:Description")
+    else {
         return Err(
             "Existing XMP sidecar does not contain a supported rdf:Description element".to_string()
         );
     };
-    let Some(rel_end) = content[desc_start..].find('>') else {
-        return Err(
-            "Existing XMP sidecar does not contain a supported rdf:Description element".to_string()
-        );
-    };
-    let desc_end = desc_start + rel_end + 1;
     let mut tag = content[desc_start..desc_end].to_string();
 
-    if !content.contains("xmlns:xmp=") {
+    let has_xmp_namespace = find_attr_span(&tag, "xmlns:xmp").is_some()
+        || ancestors.iter().any(|ancestor| find_attr_span(ancestor, "xmlns:xmp").is_some());
+    if !has_xmp_namespace {
         tag = upsert_tag_attribute(&tag, "xmlns:xmp", XMP_NAMESPACE);
     }
     tag = upsert_tag_attribute(&tag, "xmp:Rating", &clamped_rating.to_string());
@@ -199,6 +521,20 @@ pub(crate) fn upsert_xmp_document(
     let mut updated = String::with_capacity(content.len() + 64);
     updated.push_str(&content[..desc_start]);
     updated.push_str(&tag);
+    if !tag.ends_with("/>") {
+        if let Some(close_start) = find_matching_close_tag(content, desc_end, "rdf:Description") {
+            let body = &content[desc_end..close_start];
+            let body = remove_child_elements(body, "xmp:Rating", None);
+            let body = if favorite {
+                remove_child_elements(&body, "xmp:Label", None)
+            } else {
+                remove_child_elements(&body, "xmp:Label", Some("Favorite"))
+            };
+            updated.push_str(&body);
+            updated.push_str(&content[close_start..]);
+            return Ok(updated);
+        }
+    }
     updated.push_str(&content[desc_end..]);
     Ok(updated)
 }
@@ -334,5 +670,150 @@ mod tests {
         let err = upsert_xmp_curation_sidecar(root.path(), &photo, 5, true).unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
         assert_eq!(fs::read_to_string(&secret).unwrap(), "original");
+
+        let read_err = resolve_existing_sidecar_for_read(&photo).unwrap_err();
+        assert!(read_err.contains("symlink"), "unexpected read error: {read_err}");
+    }
+
+    #[test]
+    fn xmp_sidecar_handles_gt_inside_quoted_attributes() {
+        let input = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+      xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+      dc:description="a > b"
+      dc:title='x > y'
+      xmp:Rating="1"/>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        let updated = upsert_xmp_document(Some(input), 5, true).unwrap();
+        assert!(updated.contains("dc:description=\"a > b\""), "got:\n{updated}");
+        assert!(updated.contains("dc:title='x > y'"), "got:\n{updated}");
+        assert!(updated.contains("xmp:Rating=\"5\""), "got:\n{updated}");
+        assert!(updated.contains("xmp:Label=\"Favorite\""), "got:\n{updated}");
+        assert!(!updated.contains("xmp:Rating=\"1\""), "got:\n{updated}");
+    }
+
+    #[test]
+    fn xmp_sidecar_removes_conflicting_child_rating_and_label_elements() {
+        let input = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <xmp:Rating>2</xmp:Rating>
+      <xmp:Label>Favorite</xmp:Label>
+      <dc:subject>studio</dc:subject>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        let updated = upsert_xmp_document(Some(input), 4, false).unwrap();
+        assert!(updated.contains("xmp:Rating=\"4\""), "got:\n{updated}");
+        assert!(!updated.contains("<xmp:Rating>"), "got:\n{updated}");
+        assert!(!updated.contains("<xmp:Label>"), "got:\n{updated}");
+        assert!(updated.contains("<dc:subject>studio</dc:subject>"), "got:\n{updated}");
+
+        // Non-Favorite child label is preserved when favorite == false, removed when favorite == true.
+        let custom_label = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <xmp:Rating>1</xmp:Rating>
+      <xmp:Label>Red</xmp:Label>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+        let kept = upsert_xmp_document(Some(custom_label), 3, false).unwrap();
+        assert!(kept.contains("<xmp:Label>Red</xmp:Label>"), "got:\n{kept}");
+        assert!(!kept.contains("<xmp:Rating>"), "got:\n{kept}");
+
+        let replaced = upsert_xmp_document(Some(custom_label), 3, true).unwrap();
+        assert!(replaced.contains("xmp:Label=\"Favorite\""), "got:\n{replaced}");
+        assert!(!replaced.contains("<xmp:Label>"), "got:\n{replaced}");
+    }
+
+    #[test]
+    fn xmp_sidecar_scopes_xmlns_xmp_to_target_description_and_ancestors() {
+        // xmlns:xmp only in a comment and in a later sibling rdf:Description -> must add to target!
+        let sibling_only = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <!-- xmlns:xmp="http://ns.adobe.com/xap/1.0/" -->
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""/>
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"/>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+        let updated = upsert_xmp_document(Some(sibling_only), 4, false).unwrap();
+        let first_desc_end = updated.find("/>").unwrap();
+        let first_desc = &updated[updated.find("<rdf:Description").unwrap()..=first_desc_end + 1];
+        assert!(
+            first_desc.contains("xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""),
+            "expected xmlns:xmp on target description, got:\n{first_desc}"
+        );
+
+        // xmlns:xmp on enclosing rdf:RDF -> should not duplicate on rdf:Description.
+        let ancestor_ns = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+    <rdf:Description rdf:about=""/>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+        let updated_anc = upsert_xmp_document(Some(ancestor_ns), 4, false).unwrap();
+        assert_eq!(updated_anc.matches("xmlns:xmp=").count(), 1, "got:\n{updated_anc}");
+    }
+
+    #[test]
+    fn xmp_sidecar_ignores_attr_name_inside_other_attribute_value() {
+        let input = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" dc:description="note xmp:Rating='1' end" xmp:Rating="2"/>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+        let updated = upsert_xmp_document(Some(input), 5, false).unwrap();
+        assert!(updated.contains("dc:description=\"note xmp:Rating='1' end\""), "got:\n{updated}");
+        assert!(updated.contains("xmp:Rating=\"5\""), "got:\n{updated}");
+        assert!(!updated.contains("xmp:Rating=\"2\""), "got:\n{updated}");
+    }
+
+    #[test]
+    fn xmp_sidecar_reader_matches_writer_precedence() {
+        let dir = tempdir().unwrap();
+        let photo = dir.path().join("shot.jpg");
+        fs::write(&photo, b"jpg").unwrap();
+        let stem_xmp = dir.path().join("shot.xmp");
+        let full_xmp = dir.path().join("shot.jpg.xmp");
+        fs::write(&stem_xmp, "<x:xmpmeta/>").unwrap();
+        fs::write(&full_xmp, "<x:xmpmeta/>").unwrap();
+
+        let resolved = resolve_existing_sidecar_for_read(&photo).unwrap().unwrap();
+        assert_eq!(resolved.file_name().and_then(|v| v.to_str()), Some("shot.jpg.xmp"));
+    }
+
+    #[test]
+    fn xmp_sidecar_preserves_nested_pantry_rating_while_removing_direct_child() {
+        let input = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">
+      <xmp:Rating>1</xmp:Rating>
+      <xmpMM:Pantry>
+        <rdf:Bag>
+          <rdf:li rdf:parseType="Resource">
+            <xmp:Rating>3</xmp:Rating>
+            <xmp:Label>Favorite</xmp:Label>
+          </rdf:li>
+        </rdf:Bag>
+      </xmpMM:Pantry>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        let updated = upsert_xmp_document(Some(input), 5, false).unwrap();
+        assert!(updated.contains("xmp:Rating=\"5\""), "got:\n{updated}");
+        assert!(!updated.contains("<xmp:Rating>1</xmp:Rating>"), "got:\n{updated}");
+        assert!(
+            updated.contains("<xmp:Rating>3</xmp:Rating>"),
+            "nested pantry rating must be preserved, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("<xmp:Label>Favorite</xmp:Label>"),
+            "nested pantry label must be preserved, got:\n{updated}"
+        );
     }
 }

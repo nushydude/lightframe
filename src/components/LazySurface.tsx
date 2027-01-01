@@ -61,15 +61,44 @@ class SurfaceErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 }
 
+const lazySurfaceCache = new WeakMap<
+  SurfaceLoader<never>,
+  ComponentType<Record<string, unknown>>
+>();
+
+function getOrCreateLazySurface<Props>(
+  loader: SurfaceLoader<Props>
+): ComponentType<Record<string, unknown>> {
+  const key = loader as unknown as SurfaceLoader<never>;
+  const cached = lazySurfaceCache.get(key);
+  if (cached) {
+    return cached;
+  }
+
+  const created = lazy(() =>
+    loader().catch((error) => {
+      lazySurfaceCache.delete(key);
+      throw error;
+    })
+  ) as unknown as ComponentType<Record<string, unknown>>;
+  lazySurfaceCache.set(key, created);
+  return created;
+}
+
 export function LazySurface<Props>({ label, loader, props, fallback }: LazySurfaceProps<Props>) {
   const [retryVersion, setRetryVersion] = useState(0);
-  const Surface = useMemo(() => {
-    const currentLoader = retryVersion === 0 ? loader : () => loader();
-    return lazy(currentLoader);
+  const SurfaceComponent = useMemo(() => {
+    void retryVersion;
+    return getOrCreateLazySurface(loader);
   }, [loader, retryVersion]);
-  const SurfaceComponent = Surface as unknown as ComponentType<Record<string, unknown>>;
+
+  const handleRetry = () => {
+    lazySurfaceCache.delete(loader as unknown as SurfaceLoader<never>);
+    setRetryVersion((version) => version + 1);
+  };
+
   return (
-    <SurfaceErrorBoundary label={label} onRetry={() => setRetryVersion((version) => version + 1)}>
+    <SurfaceErrorBoundary key={`${label}:${retryVersion}`} label={label} onRetry={handleRetry}>
       <SuspenseFallback fallback={fallback}>
         {createElement(SurfaceComponent, props as Record<string, unknown>)}
       </SuspenseFallback>

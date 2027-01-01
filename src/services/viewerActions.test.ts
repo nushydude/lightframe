@@ -18,6 +18,12 @@ import { useToastStore } from '../state/toastStore';
 import { useViewerStore } from '../state/viewerStore';
 import type { ImageFile } from '../types/image';
 import { grantDestination, restoreLastTrashedImageSession } from './folderSession';
+import { invalidateThumbnail } from './thumbnailCache';
+
+vi.mock(import('./thumbnailCache'), async (original) => ({
+  ...(await original()),
+  invalidateThumbnail: vi.fn(),
+}));
 
 vi.mock(import('./folderSession'), async (original) => ({
   ...(await original()),
@@ -785,6 +791,7 @@ describe('viewerActions', () => {
 
     expect(restored).toBe(true);
     expect(restoreLastTrashedImageSession).toHaveBeenCalledWith('session-1');
+    expect(invalidateThumbnail).toHaveBeenCalledWith('c:/images/restored.jpg');
     expect(useViewerStore.getState().currentImagePath).toBe('c:/images/restored.jpg');
     expect(useToastStore.getState().toasts).toContainEqual(
       expect.objectContaining({

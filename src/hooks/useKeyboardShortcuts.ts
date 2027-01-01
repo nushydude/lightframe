@@ -10,6 +10,28 @@ import {
   type KeyboardHandlers,
 } from '../services/keyboardShortcutDispatcher';
 
+const MODAL_DIALOG_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]';
+const CONTENT_EDITABLE_SELECTOR =
+  '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  return (
+    target.tagName === 'INPUT' ||
+    target.tagName === 'TEXTAREA' ||
+    target.tagName === 'SELECT' ||
+    target.isContentEditable ||
+    Boolean(target.closest(CONTENT_EDITABLE_SELECTOR))
+  );
+}
+
+function hasActiveModalDialog(): boolean {
+  return Boolean(document.querySelector(MODAL_DIALOG_SELECTOR));
+}
+
 /** Hook for handling all keyboard shortcuts */
 export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
   const viewerState = useViewerStore(
@@ -66,14 +88,14 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
 
   const handleKeyDown = useCallback(
     // fallow-ignore-next-line complexity -- keyboard command dispatch boundary
-    async (e: KeyboardEvent) => {
-      // Don't handle shortcuts when typing in inputs
-      const target = e.target as HTMLElement;
-      if (
-        target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT'
-      ) {
+    (e: KeyboardEvent) => {
+      // Don't handle shortcuts when typing in inputs or contentEditable elements
+      if (isEditableShortcutTarget(e.target)) {
+        return;
+      }
+
+      const modalDialogActive = hasActiveModalDialog();
+      if (modalDialogActive && !showSettings && !showCommandPalette) {
         return;
       }
 
@@ -97,7 +119,7 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
       )
         return;
 
-      if (showSettings || showCommandPalette) {
+      if (showSettings || showCommandPalette || modalDialogActive) {
         return;
       }
 

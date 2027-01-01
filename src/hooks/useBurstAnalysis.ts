@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { getThumbnailMetricsBatch, type ThumbnailMetricsResult } from '../services/tauriCommands';
 import { groupBurstImages, type BurstGroupingResult } from '../services/burstCulling';
 import { useBurstAnalysisStore } from '../state/burstAnalysisStore';
@@ -24,6 +24,7 @@ export function useBurstAnalysisRunner(runnerEnabled = true): void {
   const setAnalyzing = useBurstAnalysisStore((state) => state.setAnalyzing);
   const folderPath = useViewerStore((state) => state.folderPath);
   const images = useViewerStore((state) => state.images);
+  const activeRunIdRef = useRef(0);
 
   useEffect(() => {
     if (!runnerEnabled) return;
@@ -31,37 +32,48 @@ export function useBurstAnalysisRunner(runnerEnabled = true): void {
   }, [folderPath, runnerEnabled, syncFolder]);
 
   useEffect(() => {
+    const runId = ++activeRunIdRef.current;
+
     if (!runnerEnabled || !enabled || !folderPath || images.length < 2) {
       setAnalyzing(false);
       return;
     }
 
     let cancelled = false;
+    const pendingFlush: ThumbnailMetricsResult[] = [];
+    const flushPending = () => {
+      if (pendingFlush.length > 0) {
+        mergeMetrics(folderPath, pendingFlush.splice(0, pendingFlush.length));
+      }
+    };
+
     const run = async () => {
       const existing = useBurstAnalysisStore.getState().metricsByPath;
       const missingPaths = images.map((image) => image.path).filter((path) => !(path in existing));
-      if (missingPaths.length === 0) return;
+      if (missingPaths.length === 0) {
+        if (activeRunIdRef.current === runId) {
+          setAnalyzing(false);
+        }
+        return;
+      }
 
       setAnalyzing(true);
-      const pendingFlush: ThumbnailMetricsResult[] = [];
       try {
         for (let offset = 0; offset < missingPaths.length; offset += METRICS_BATCH_SIZE) {
-          if (cancelled) return;
+          if (cancelled) break;
           const batch = missingPaths.slice(offset, offset + METRICS_BATCH_SIZE);
           const results = await getThumbnailMetricsBatch(batch);
-          if (cancelled) return;
           pendingFlush.push(...results);
+          if (cancelled) break;
           if (pendingFlush.length >= METRICS_FLUSH_SIZE) {
-            mergeMetrics(folderPath, pendingFlush.splice(0, pendingFlush.length));
+            flushPending();
           }
-        }
-        if (!cancelled && pendingFlush.length > 0) {
-          mergeMetrics(folderPath, pendingFlush);
         }
       } catch (error) {
         console.warn('Burst analysis batch failed:', error);
       } finally {
-        if (!cancelled) {
+        flushPending();
+        if (activeRunIdRef.current === runId) {
           setAnalyzing(false);
         }
       }
@@ -70,6 +82,8 @@ export function useBurstAnalysisRunner(runnerEnabled = true): void {
     void run();
     return () => {
       cancelled = true;
+      flushPending();
+      setAnalyzing(false);
     };
   }, [enabled, folderPath, images, mergeMetrics, runnerEnabled, setAnalyzing]);
 }

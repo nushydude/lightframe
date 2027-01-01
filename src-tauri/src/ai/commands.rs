@@ -18,7 +18,7 @@ use super::similarity::run_find_similar_job;
 use super::smart_crop::run_suggest_smart_crops_job;
 use super::{AiJobKind, AiJobSnapshot, AiJobStartResponse, AiStatus};
 use crate::authority::{main_only, Authority, Operation};
-use crate::commands::read_settings_sync;
+use crate::commands::cached_performance_mode;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
@@ -180,9 +180,7 @@ pub async fn find_similar_images(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation = build_session_operation(
         authority.inner(),
@@ -245,9 +243,7 @@ pub async fn search_images_by_text(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation =
         build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
@@ -346,9 +342,7 @@ pub async fn find_duplicate_clusters(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
     let threshold = clamp_duplicate_threshold(min_similarity);
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation =
         build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
@@ -404,9 +398,7 @@ pub async fn auto_tag_images(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation =
         build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
@@ -461,9 +453,7 @@ pub async fn rank_best_shots(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation =
         build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
@@ -518,9 +508,7 @@ pub async fn detect_faces(
     let candidate_paths =
         resolve_candidate_paths(&authority, window.label(), &session_id, candidate_image_ids)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation =
         build_session_operation(authority.inner(), window.label(), &session_id, Vec::new(), false);
@@ -569,9 +557,7 @@ pub async fn suggest_smart_crops(
         .map_err(|e| format!("Failed to resolve app cache directory: {e}"))?;
     let target_path = authority.image(window.label(), &session_id, &target_image_id, false)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation = build_session_operation(
         authority.inner(),
@@ -630,9 +616,7 @@ pub async fn remove_image_background(
 
     let target_path = authority.image(window.label(), &session_id, &target_image_id, true)?;
 
-    let performance_mode = read_settings_sync(&app)
-        .map(|s| s.performance_mode)
-        .unwrap_or_else(|_| "balanced".to_string());
+    let performance_mode = cached_performance_mode(&app);
 
     let operation = build_session_operation(
         authority.inner(),

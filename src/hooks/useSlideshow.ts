@@ -119,7 +119,6 @@ export function useSlideshow() {
   const isSlideshowPaused = useViewerStore((state) => state.isSlideshowPaused);
   const images = useViewerStore((state) => state.images);
   const currentIndex = useViewerStore((state) => state.currentIndex);
-  const isFullscreen = useViewerStore((state) => state.isFullscreen);
   const startSlideshow = useViewerStore((state) => state.startSlideshow);
   const stopSlideshow = useViewerStore((state) => state.stopSlideshow);
   const toggleSlideshowPause = useViewerStore((state) => state.toggleSlideshowPause);
@@ -144,61 +143,74 @@ export function useSlideshow() {
   const isShuffleOrderReadyRef = useRef(false);
   const currentIndexRef = useRef(currentIndex);
   const previousImagePathsRef = useRef(images.map((image) => image.path));
-  const inhibitionRevisionRef = useRef(0);
   const inhibitionQueueRef = useRef(Promise.resolve());
-  const effectiveRunningRef = useRef<boolean | null>(null);
+  const desiredInhibitionRef = useRef(false);
+  const inhibitionHeldRef = useRef(false);
+  const isMountedRef = useRef(true);
 
-  useEffect(() => {
-    const effectiveRunning = isSlideshowActive && !isSlideshowPaused;
-    const previousEffectiveRunning = effectiveRunningRef.current;
-    effectiveRunningRef.current = effectiveRunning;
-    if (previousEffectiveRunning === null && !effectiveRunning) {
-      return;
-    }
-    if (previousEffectiveRunning === effectiveRunning) {
-      return;
-    }
-    const revision = ++inhibitionRevisionRef.current;
-
+  const enqueueInhibitionReconcile = useCallback((context: string) => {
     inhibitionQueueRef.current = inhibitionQueueRef.current.then(async () => {
-      if (revision !== inhibitionRevisionRef.current) {
+      const desired = desiredInhibitionRef.current;
+      if (desired === inhibitionHeldRef.current) {
         return;
       }
 
       try {
-        if (effectiveRunning) {
+        if (desired) {
           await acquireSlideshowDisplayInhibition();
+          inhibitionHeldRef.current = true;
         } else {
           await releaseSlideshowDisplayInhibition();
+          inhibitionHeldRef.current = false;
         }
       } catch (error) {
         console.warn(
-          `Failed to ${effectiveRunning ? 'acquire' : 'release'} slideshow display inhibition:`,
+          `Failed to ${desired ? 'acquire' : 'release'} slideshow display inhibition${context}:`,
           error
         );
       }
     });
-  }, [isSlideshowActive, isSlideshowPaused]);
-
-  useEffect(() => {
-    return () => {
-      if (!effectiveRunningRef.current) {
-        return;
-      }
-
-      inhibitionQueueRef.current = inhibitionQueueRef.current.then(async () => {
-        try {
-          await releaseSlideshowDisplayInhibition();
-        } catch (error) {
-          console.warn('Failed to release slideshow display inhibition on unmount:', error);
-        }
-      });
-    };
   }, []);
 
   useEffect(() => {
+    const effectiveRunning = isSlideshowActive && !isSlideshowPaused && images.length > 1;
+    if (desiredInhibitionRef.current === effectiveRunning) {
+      return;
+    }
+    desiredInhibitionRef.current = effectiveRunning;
+    enqueueInhibitionReconcile('');
+  }, [enqueueInhibitionReconcile, images.length, isSlideshowActive, isSlideshowPaused]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      desiredInhibitionRef.current = false;
+      enqueueInhibitionReconcile(' on unmount');
+    };
+  }, [enqueueInhibitionReconcile]);
+
+  useEffect(() => {
     currentIndexRef.current = currentIndex;
-  }, [currentIndex]);
+    if (!isSlideshowActive || !shuffleSlideshow || !isShuffleOrderReadyRef.current) {
+      return;
+    }
+
+    const order = shuffleOrderRef.current;
+    const expectedIndex =
+      slideshowDirection === 'reverse' && shuffleIndexRef.current === order.length
+        ? order[0]
+        : order[shuffleIndexRef.current];
+    if (expectedIndex === currentIndex) {
+      return;
+    }
+
+    const matchingPos = order.indexOf(currentIndex);
+    if (matchingPos >= 0) {
+      shuffleIndexRef.current =
+        slideshowDirection === 'reverse' && matchingPos === 0 ? order.length : matchingPos;
+    }
+  }, [currentIndex, isSlideshowActive, shuffleSlideshow, slideshowDirection]);
 
   const exitFullscreenForStop = useCallback(async () => {
     if (!useViewerStore.getState().isFullscreen) {
@@ -218,6 +230,12 @@ export function useSlideshow() {
     stopSlideshow();
     await exitFullscreenForStop();
   }, [exitFullscreenForStop, stopSlideshow]);
+
+  useEffect(() => {
+    if (isSlideshowActive && images.length <= 1) {
+      void stopAndRestoreWindow();
+    }
+  }, [images.length, isSlideshowActive, stopAndRestoreWindow]);
 
   /** Generate a shuffled order of indices */
   const generateShuffleOrder = useCallback(
@@ -395,10 +413,15 @@ export function useSlideshow() {
     startSlideshow();
 
     // Auto-fullscreen if setting is enabled
-    if (autoFullscreenOnSlideshow && !isFullscreen) {
+    if (autoFullscreenOnSlideshow && !useViewerStore.getState().isFullscreen) {
       try {
         const appWindow = getCurrentWindow();
         await appWindow.setFullscreen(true);
+        if (!isMountedRef.current || !useViewerStore.getState().isSlideshowActive) {
+          await appWindow.setFullscreen(false);
+          setFullscreen(false);
+          return;
+        }
         setFullscreen(true);
       } catch (err) {
         console.error('Failed to enter fullscreen:', err);
@@ -407,7 +430,6 @@ export function useSlideshow() {
   }, [
     images,
     currentIndex,
-    isFullscreen,
     autoFullscreenOnSlideshow,
     shuffleSlideshow,
     slideshowDirection,

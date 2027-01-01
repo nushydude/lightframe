@@ -31,13 +31,13 @@ export function useWindowPersistence({
     let unlistenMoved: (() => void) | undefined;
     let unlistenResized: (() => void) | undefined;
 
-    const persistWindowBounds = async () => {
+    const persistWindowBounds = async (allowWhenUnmounted = false) => {
       try {
         settingsRef.current = useSettingsStore.getState().settings;
         if (!settingsRef.current.rememberWindowBounds) return;
 
         await persistWindowBoundsSafely({
-          isUnmounted: () => isUnmounted,
+          isUnmounted: () => (allowWhenUnmounted ? false : isUnmounted),
           isSettingsLoaded: settingsLoadedRef.current,
           isMainWindow: true,
           settings: settingsRef.current,
@@ -57,12 +57,21 @@ export function useWindowPersistence({
           },
           readDisplayKey: async () => displayKeyFromMonitor(await currentMonitor()),
           updateSettings: async (partial) => {
-            if (!isUnmounted) await updateSettings(partial);
+            if (allowWhenUnmounted || !isUnmounted) await updateSettings(partial);
           },
         });
       } catch (error) {
         console.error('Failed to persist window bounds:', error);
       }
+    };
+
+    const flushPendingBounds = (allowWhenUnmounted = false) => {
+      if (!saveBoundsTimerRef.current) {
+        return;
+      }
+      clearTimeout(saveBoundsTimerRef.current);
+      saveBoundsTimerRef.current = null;
+      void persistWindowBounds(allowWhenUnmounted);
     };
 
     const scheduleWindowBoundsPersist = () => {
@@ -72,6 +81,13 @@ export function useWindowPersistence({
         void persistWindowBounds();
       }, 500);
     };
+
+    const handleBeforeUnload = () => {
+      flushPendingBounds(true);
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
 
     appWindow
       .onMoved(scheduleWindowBoundsPersist)
@@ -91,10 +107,9 @@ export function useWindowPersistence({
 
     return () => {
       isUnmounted = true;
-      if (saveBoundsTimerRef.current) {
-        clearTimeout(saveBoundsTimerRef.current);
-        saveBoundsTimerRef.current = null;
-      }
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
+      flushPendingBounds(true);
       unlistenMoved?.();
       unlistenResized?.();
     };

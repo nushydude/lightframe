@@ -37,7 +37,7 @@ describe('LazySurface', () => {
     vi.restoreAllMocks();
   });
 
-  it('opens and closes repeatedly without reusing a failed surface state', async () => {
+  it('reuses cached React.lazy per loader across remounts while evicting failed loaders', async () => {
     const loader = vi.fn().mockResolvedValue({ default: LoadedSurface });
     const first = render(<LazySurface label="Contact sheet" loader={loader} props={{}} />);
     expect(await screen.findByText('loaded surface')).toBeInTheDocument();
@@ -45,6 +45,39 @@ describe('LazySurface', () => {
 
     render(<LazySurface label="Contact sheet" loader={loader} props={{}} />);
     expect(await screen.findByText('loaded surface')).toBeInTheDocument();
-    expect(loader).toHaveBeenCalledTimes(2);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const flakyLoader = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient chunk error'))
+      .mockResolvedValue({ default: LoadedSurface });
+    const failed = render(<LazySurface label="Flaky" loader={flakyLoader} props={{}} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load Flaky.');
+    failed.unmount();
+
+    render(<LazySurface label="Flaky" loader={flakyLoader} props={{}} />);
+    expect(await screen.findByText('loaded surface')).toBeInTheDocument();
+    expect(flakyLoader).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it('catches render errors thrown by a loaded surface via error boundary fallback', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    function ThrowingSurface(): never {
+      throw new Error('render boom');
+    }
+    const loader = vi.fn().mockResolvedValue({ default: ThrowingSurface });
+    render(<LazySurface label="Broken surface" loader={loader} props={{}} />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load Broken surface.');
+    expect(getClientLogEntries()).toEqual([
+      expect.objectContaining({
+        level: 'error',
+        source: 'LazySurface:Broken surface',
+        message: 'render boom',
+      }),
+    ]);
+    vi.restoreAllMocks();
   });
 });

@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS } from '../types/settings';
 vi.mock('../services/tauriCommands', () => ({
   readSettings: vi.fn(),
   writeSettings: vi.fn().mockResolvedValue(undefined),
+  writeMarkedSelections: vi.fn().mockResolvedValue(undefined),
   setWebviewMemoryUsageTarget: vi.fn().mockResolvedValue(undefined),
   trimIdleMediaCaches: vi.fn().mockResolvedValue(undefined),
   updateRecentFoldersJumpList: vi.fn().mockResolvedValue([]),
