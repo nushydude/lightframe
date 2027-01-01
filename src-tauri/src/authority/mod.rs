@@ -24,6 +24,22 @@ const MAX_GRANTS: usize = 64;
 const MAX_DELETED_UNDO_ENTRIES: usize = 16;
 const MAX_CAPTION_SEARCH_FILES: usize = 2_000;
 const MAX_CAPTION_FILE_BYTES: u64 = 16 * 1024;
+pub(crate) const MAX_DELTA_CHANGES: usize = 1_024;
+pub(crate) const MAX_IPC_IMAGE_BATCH: usize = 100_000;
+pub(crate) const MAX_CAPTION_QUERY_BYTES: usize = 4_096;
+
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -180,10 +196,23 @@ enum GrantKind {
     Output(String),
     Editor,
 }
+impl GrantKind {
+    /// Returns `true` only for reusable grant kinds (`Directory` and `Editor`).
+    /// Single-use `Output` grants are never deduplicated so overlapping exports
+    /// targeting the same file (or differing case on Windows) keep independent
+    /// `grant_id`s and `consume_output_grant` calls cannot revoke a sibling export.
+    fn deduplicates_with(&self, other: &GrantKind) -> bool {
+        matches!(
+            (self, other),
+            (GrantKind::Directory, GrantKind::Directory) | (GrantKind::Editor, GrantKind::Editor)
+        )
+    }
+}
 struct Grant {
     path: PathBuf,
     kind: GrantKind,
     created: Instant,
+    sequence: u64,
     fingerprint: Option<(u64, Option<std::time::SystemTime>)>,
     lifetime: Duration,
 }
@@ -197,6 +226,7 @@ pub struct GrantSnapshot {
 pub struct Authority {
     inner: Arc<Mutex<Registry>>,
     operation: Arc<RwLock<()>>,
+    restore_lock: Arc<Mutex<()>>,
     open_generation: Arc<AtomicU64>,
     native_busy: Arc<AtomicBool>,
 }
@@ -210,6 +240,7 @@ impl Drop for NativeDialogGuard {
 struct Registry {
     session: Option<Session>,
     grants: HashMap<String, Grant>,
+    grant_sequence: u64,
     pending_drop: Option<NativeDrop>,
     startup_taken: bool,
 }
@@ -227,6 +258,9 @@ impl Authority {
         image_ids: &[String],
         write: bool,
     ) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        if image_ids.len() > MAX_IPC_IMAGE_BATCH {
+            return Err(error("BATCH_LIMIT"));
+        }
         let mut registry = self.lock()?;
         let session = active_identity(&mut registry, window, session_id, write)?;
         let paths = image_ids
@@ -240,6 +274,28 @@ impl Authority {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok((session.root.clone(), paths))
+    }
+    /// Looks up a read-only `Operation` for `path` in the currently active main
+    /// session, if one is already open and contains `path` (pure in-memory lookup).
+    pub(crate) fn current_session_operation_for_path(&self, path: &Path) -> Option<Operation> {
+        let target_key = path_key(path);
+        let registry = self.inner.lock().ok()?;
+        let session = registry.session.as_ref().filter(|s| s.created.elapsed() < s.lifetime)?;
+        let image_id = session
+            .images
+            .iter()
+            .find(|(_, record)| path_key(&record.path) == target_key)
+            .map(|(image_id, _)| image_id.clone())?;
+        Some(Operation {
+            authority: self.clone(),
+            window: "main".into(),
+            session_id: session.id.clone(),
+            image_ids: vec![image_id],
+            write: false,
+            sidecars: false,
+            destination: None,
+            editor: None,
+        })
     }
     pub fn write_approved_output(
         &self,
@@ -367,8 +423,13 @@ impl Authority {
         if !refresh {
             let mut result = {
                 let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
-                let mut registry = self.lock()?;
-                collect_snapshot(active(&mut registry, window, session_id, false)?)
+                let (root, snap) = {
+                    let mut registry = self.lock()?;
+                    let session = active_identity(&mut registry, window, session_id, false)?;
+                    (session.root.clone(), collect_snapshot(session))
+                };
+                validate_root(&root)?;
+                snap
             };
             sort_snapshot(&mut result);
             return Ok(result);
@@ -381,36 +442,41 @@ impl Authority {
     }
     fn begin_refresh(&self, window: &str, session_id: &str) -> Result<Session, String> {
         let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
-        let mut registry = self.lock()?;
-        let session = active(&mut registry, window, session_id, true)?;
-        session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
-        session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
-        Ok(Session {
-            id: session.id.clone(),
-            root: session.root.clone(),
-            images: HashMap::new(),
-            created: session.created,
-            used: session.used,
-            selected: session.selected.clone(),
-            complete: session.complete,
-            lifetime: session.lifetime,
-            open_generation: session.open_generation,
-            refresh_generation: session.refresh_generation,
-            refresh_ticket: session.refresh_ticket,
-            prior_image_ids: Some(
-                session
-                    .images
-                    .iter()
-                    .map(|(id, record)| (path_key(&record.path), id.clone()))
-                    .collect(),
-            ),
-            deleted_undo_stack: Vec::new(),
-        })
+        let candidate = {
+            let mut registry = self.lock()?;
+            let session = active_identity(&mut registry, window, session_id, true)?;
+            session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
+            session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
+            Session {
+                id: session.id.clone(),
+                root: session.root.clone(),
+                images: HashMap::new(),
+                created: session.created,
+                used: session.used,
+                selected: session.selected.clone(),
+                complete: session.complete,
+                lifetime: session.lifetime,
+                open_generation: session.open_generation,
+                refresh_generation: session.refresh_generation,
+                refresh_ticket: session.refresh_ticket,
+                prior_image_ids: Some(
+                    session
+                        .images
+                        .iter()
+                        .map(|(id, record)| (path_key(&record.path), id.clone()))
+                        .collect(),
+                ),
+                deleted_undo_stack: Vec::new(),
+            }
+        };
+        validate_root(&candidate.root)?;
+        Ok(candidate)
     }
     fn commit_refresh(&self, window: &str, candidate: Session) -> Result<(), String> {
         let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+        validate_root(&candidate.root)?;
         let mut registry = self.lock()?;
-        let session = active(&mut registry, window, &candidate.id, true)?;
+        let session = active_identity(&mut registry, window, &candidate.id, true)?;
         if session.refresh_ticket != candidate.refresh_ticket
             || self.open_generation.load(Ordering::SeqCst) != candidate.refresh_generation
         {
@@ -428,13 +494,20 @@ impl Authority {
         changes: &[FolderDeltaChange],
     ) -> Result<Snapshot, String> {
         main_only(window)?;
+        if changes.len() > MAX_DELTA_CHANGES {
+            return Err(error("BATCH_LIMIT"));
+        }
         let (root, refresh_ticket, refresh_generation) = {
             let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
-            let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, true)?;
-            session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
-            session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
-            (session.root.clone(), session.refresh_ticket, session.refresh_generation)
+            let (root, refresh_ticket, refresh_generation) = {
+                let mut registry = self.lock()?;
+                let session = active_identity(&mut registry, window, session_id, true)?;
+                session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
+                session.refresh_generation = self.open_generation.load(Ordering::SeqCst);
+                (session.root.clone(), session.refresh_ticket, session.refresh_generation)
+            };
+            validate_root(&root)?;
+            (root, refresh_ticket, refresh_generation)
         };
 
         let root_key = path_key(&root);
@@ -474,8 +547,9 @@ impl Authority {
 
         let mut result = {
             let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
+            validate_root(&root)?;
             let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, true)?;
+            let session = active_identity(&mut registry, window, session_id, true)?;
             if session.refresh_ticket != refresh_ticket
                 || self.open_generation.load(Ordering::SeqCst) != refresh_generation
             {
@@ -547,7 +621,8 @@ impl Authority {
         main_only(window)?;
         let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
         let mut registry = self.lock()?;
-        let closed_generation = active(&mut registry, window, session_id, true)?.open_generation;
+        let closed_generation =
+            active_identity(&mut registry, window, session_id, true)?.open_generation;
         registry.session = None;
         registry.grants.clear();
         if !discard_only
@@ -638,7 +713,7 @@ impl Authority {
         let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         let (root, image) = {
             let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, false)?;
+            let session = active_identity(&mut registry, window, session_id, false)?;
             let record = session.images.get(image_id).ok_or_else(|| error("IMAGE_DENIED"))?;
             (
                 session.root.clone(),
@@ -661,10 +736,13 @@ impl Authority {
         image_ids: Option<&[String]>,
     ) -> Result<Vec<PathBuf>, String> {
         main_only(window)?;
+        if image_ids.is_some_and(|ids| ids.len() > MAX_IPC_IMAGE_BATCH) {
+            return Err(error("BATCH_LIMIT"));
+        }
         let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         let (root, stored_paths) = {
             let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, false)?;
+            let session = active_identity(&mut registry, window, session_id, false)?;
             let paths: Vec<PathBuf> = match image_ids {
                 Some(ids) if !ids.is_empty() => ids
                     .iter()
@@ -684,8 +762,12 @@ impl Authority {
         Ok(resolved)
     }
     pub fn root(&self, window: &str, session_id: &str) -> Result<PathBuf, String> {
-        let mut registry = self.lock()?;
-        Ok(active(&mut registry, window, session_id, true)?.root.clone())
+        let root = {
+            let mut registry = self.lock()?;
+            active_identity(&mut registry, window, session_id, true)?.root.clone()
+        };
+        validate_root(&root)?;
+        Ok(root)
     }
     pub fn record_deleted_image(
         &self,
@@ -712,39 +794,66 @@ impl Authority {
         window: &str,
         session_id: &str,
     ) -> Result<Option<RestoredImageSnapshot>, String> {
+        self.restore_last_deleted_with(window, session_id, restore_from_recycle_bin)
+    }
+    fn restore_last_deleted_with<F>(
+        &self,
+        window: &str,
+        session_id: &str,
+        restore_fn: F,
+    ) -> Result<Option<RestoredImageSnapshot>, String>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
         main_only(window)?;
-        let (entry, root, root_key, open_generation) = {
+        let _restore_guard = self.restore_lock.lock().map_err(|_| error("UNAVAILABLE"))?;
+
+        // Run Recycle Bin inspection/restore inside the operation read lease, and
+        // peek without popping so destination collisions or failed restores never
+        // discard the undo stack entry.
+        let (entry, restored, metadata, open_generation) = {
             let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
-            let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, true)?;
-            let Some(entry) = session.deleted_undo_stack.pop() else {
-                return Ok(None);
+            let (entry, root, open_generation) = {
+                let mut registry = self.lock()?;
+                let session = active_identity(&mut registry, window, session_id, true)?;
+                let Some(entry) = session.deleted_undo_stack.last().cloned() else {
+                    return Ok(None);
+                };
+                (entry, session.root.clone(), session.open_generation)
             };
-            let root = session.root.clone();
+
+            validate_root(&root)?;
             let root_key = path_key(&root);
-            (entry, root, root_key, session.open_generation)
+            let raw_target = entry.original_path.to_string_lossy().into_owned();
+            verify_missing_direct_child_key(&root_key, &raw_target)?;
+            if fs::symlink_metadata(&entry.original_path).is_ok() {
+                return Err("A file already exists at the original path".to_string());
+            }
+
+            restore_fn(&entry.original_path)?;
+
+            let restored = canonical(&entry.original_path)?;
+            if !is_direct_child_of_root(&root, &root_key, &restored) {
+                return Err(error("PATH_DENIED"));
+            }
+            let metadata = image_file_from_path(&restored).ok_or_else(|| error("NOT_IMAGE"))?;
+            (entry, restored, metadata, open_generation)
         };
 
-        let raw_target = entry.original_path.to_string_lossy().into_owned();
-        verify_missing_direct_child_key(&root_key, &raw_target)?;
-        if fs::symlink_metadata(&entry.original_path).is_ok() {
-            return Err("A file already exists at the original path".to_string());
-        }
-
-        restore_from_recycle_bin(&entry.original_path)?;
-
-        let restored = canonical(&entry.original_path)?;
-        if !is_direct_child_of_root(&root, &root_key, &restored) {
-            return Err(error("PATH_DENIED"));
-        }
-        let metadata = image_file_from_path(&restored).ok_or_else(|| error("NOT_IMAGE"))?;
-
-        let snap = {
+        let mut snap = {
             let _operation = self.operation.write().map_err(|_| error("UNAVAILABLE"))?;
             let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, true)?;
+            let session = active_identity(&mut registry, window, session_id, true)?;
             if session.open_generation != open_generation {
                 return Err(error("OPEN_SUPERSEDED"));
+            }
+            let entry_key = path_key(&entry.original_path);
+            if let Some(index) = session
+                .deleted_undo_stack
+                .iter()
+                .rposition(|item| path_key(&item.original_path) == entry_key)
+            {
+                session.deleted_undo_stack.remove(index);
             }
             let restored_key = path_key(&restored);
             session.images.retain(|_, record| path_key(&record.path) != restored_key);
@@ -755,8 +864,9 @@ impl Authority {
             );
             session.selected = Some(fresh_id);
             session.refresh_ticket = session.refresh_ticket.wrapping_add(1);
-            snapshot(session)?
+            collect_snapshot(session)
         };
+        sort_snapshot(&mut snap);
 
         Ok(Some(RestoredImageSnapshot {
             snapshot: snap,
@@ -769,6 +879,9 @@ impl Authority {
         session_id: &str,
         query: &str,
     ) -> Result<Vec<String>, String> {
+        if query.len() > MAX_CAPTION_QUERY_BYTES {
+            return Err(error("QUERY_TOO_LONG"));
+        }
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(Vec::new());
@@ -777,7 +890,7 @@ impl Authority {
         let _operation = self.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         let (root, image_paths) = {
             let mut registry = self.lock()?;
-            let session = active(&mut registry, window, session_id, false)?;
+            let session = active_identity(&mut registry, window, session_id, false)?;
             let mut paths =
                 session.images.values().map(|record| record.path.clone()).collect::<Vec<_>>();
             paths.sort_by_key(|a| path_key(a));
@@ -787,40 +900,51 @@ impl Authority {
 
         validate_root(&root)?;
 
+        #[cfg(windows)]
+        const CAPTION_EXTENSIONS: &[&str] = &["txt", "caption"];
+        #[cfg(not(windows))]
+        const CAPTION_EXTENSIONS: &[&str] = &["txt", "caption", "TXT", "CAPTION"];
+
         let mut matches = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for image_path in image_paths {
-            let sidecar = image_path.with_extension("txt");
-            let Ok(meta) = fs::symlink_metadata(&sidecar) else {
-                continue;
-            };
-            if !ordinary_entry(&meta) || !meta.is_file() || meta.len() > MAX_CAPTION_FILE_BYTES {
-                continue;
-            }
-            let Ok(resolved) = canonical(&sidecar) else {
-                continue;
-            };
-            if !contained(&root, &resolved) || !resolved.is_file() {
-                continue;
-            }
-            let Ok(file) = fs::File::open(&resolved) else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            if std::io::Read::read_to_end(
-                &mut std::io::Read::take(file, MAX_CAPTION_FILE_BYTES + 1),
-                &mut bytes,
-            )
-            .is_err()
-            {
-                continue;
-            }
-            if bytes.len() as u64 > MAX_CAPTION_FILE_BYTES {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes).to_lowercase();
-            if text.contains(&needle) && seen.insert(path_key(&image_path)) {
-                matches.push(image_path.to_string_lossy().into_owned());
+            for ext in CAPTION_EXTENSIONS {
+                let sidecar = image_path.with_extension(ext);
+                let Ok(meta) = fs::symlink_metadata(&sidecar) else {
+                    continue;
+                };
+                if !ordinary_entry_at_path(&sidecar, &meta)
+                    || !meta.is_file()
+                    || meta.len() > MAX_CAPTION_FILE_BYTES
+                {
+                    continue;
+                }
+                let Ok(resolved) = canonical(&sidecar) else {
+                    continue;
+                };
+                if !contained(&root, &resolved) || !resolved.is_file() {
+                    continue;
+                }
+                let Ok(file) = fs::File::open(&resolved) else {
+                    continue;
+                };
+                let mut bytes = Vec::new();
+                if std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, MAX_CAPTION_FILE_BYTES + 1),
+                    &mut bytes,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                if bytes.len() as u64 > MAX_CAPTION_FILE_BYTES {
+                    continue;
+                }
+                let text = decode_caption_bytes(&bytes).to_lowercase();
+                if text.contains(&needle) && seen.insert(path_key(&image_path)) {
+                    matches.push(image_path.to_string_lossy().into_owned());
+                    break;
+                }
             }
         }
         matches.sort();
@@ -930,12 +1054,6 @@ impl Authority {
         self.grant(path, GrantKind::Editor)
     }
     fn grant(&self, path: PathBuf, kind: GrantKind) -> Result<GrantSnapshot, String> {
-        let mut registry = self.lock()?;
-        registry.grants.retain(|_, grant| grant.created.elapsed() < grant.lifetime);
-        if registry.grants.len() >= MAX_GRANTS {
-            return Err(error("GRANT_LIMIT"));
-        }
-        let grant_id = id();
         let display = match &kind {
             GrantKind::Output(name) => path.join(name),
             _ => path.clone(),
@@ -945,9 +1063,60 @@ impl Authority {
         } else {
             None
         };
+        let target_key = path_key(&path);
+        let now = Instant::now();
+
+        let mut registry = self.lock()?;
+        registry.grants.retain(|_, grant| grant.created.elapsed() < grant.lifetime);
+
+        // Deduplicate reusable active grants (Directory / Editor) targeting the
+        // same path so repeated quick-destination/editor approvals reuse the slot
+        // instead of exhausting MAX_GRANTS. Single-use Output grants always mint
+        // a distinct grant_id; abandoned outputs remain bounded by MAX_GRANTS
+        // oldest-sequence eviction below.
+        let existing_id = if matches!(kind, GrantKind::Output(_)) {
+            None
+        } else {
+            registry
+                .grants
+                .iter()
+                .find(|(_, grant)| {
+                    path_key(&grant.path) == target_key && grant.kind.deduplicates_with(&kind)
+                })
+                .map(|(grant_id, _)| grant_id.clone())
+        };
+        if let Some(grant_id) = existing_id {
+            registry.grant_sequence = registry.grant_sequence.wrapping_add(1);
+            let next_seq = registry.grant_sequence;
+            if let Some(existing) = registry.grants.get_mut(&grant_id) {
+                existing.path = path;
+                existing.kind = kind;
+                existing.created = now;
+                existing.sequence = next_seq;
+                existing.fingerprint = fingerprint;
+                existing.lifetime = LIFETIME;
+            }
+            return Ok(GrantSnapshot { grant_id, path: display.to_string_lossy().into_owned() });
+        }
+
+        while registry.grants.len() >= MAX_GRANTS {
+            let Some(oldest_id) = registry
+                .grants
+                .iter()
+                .min_by_key(|(_, grant)| grant.sequence)
+                .map(|(grant_id, _)| grant_id.clone())
+            else {
+                break;
+            };
+            registry.grants.remove(&oldest_id);
+        }
+
+        registry.grant_sequence = registry.grant_sequence.wrapping_add(1);
+        let sequence = registry.grant_sequence;
+        let grant_id = id();
         registry.grants.insert(
             grant_id.clone(),
-            Grant { path, kind, created: Instant::now(), fingerprint, lifetime: LIFETIME },
+            Grant { path, kind, created: now, sequence, fingerprint, lifetime: LIFETIME },
         );
         Ok(GrantSnapshot { grant_id, path: display.to_string_lossy().into_owned() })
     }
@@ -959,17 +1128,20 @@ impl Authority {
         image: bool,
     ) -> Result<PathBuf, String> {
         main_only(window)?;
-        let registry = self.lock()?;
-        let grant = registry
-            .grants
-            .get(grant_id)
-            .filter(|g| g.created.elapsed() < g.lifetime)
-            .ok_or_else(|| error("GRANT_DENIED"))?;
-        let parent = directory(&grant.path)?;
-        if path_key(&parent) != path_key(&grant.path) {
+        let (grant_path, grant_kind) = {
+            let registry = self.lock()?;
+            let grant = registry
+                .grants
+                .get(grant_id)
+                .filter(|g| g.created.elapsed() < g.lifetime)
+                .ok_or_else(|| error("GRANT_DENIED"))?;
+            (grant.path.clone(), grant.kind.clone())
+        };
+        let parent = directory(&grant_path)?;
+        if path_key(&parent) != path_key(&grant_path) {
             return Err(error("DESTINATION_CHANGED"));
         }
-        let name = match (&grant.kind, file_name) {
+        let name = match (&grant_kind, file_name) {
             (GrantKind::Directory, None) => return Ok(parent),
             (GrantKind::Directory, Some(name)) => valid_name(name, image)?,
             (GrantKind::Output(approved), Some(name)) if approved == name => {
@@ -988,18 +1160,21 @@ impl Authority {
     }
     pub fn editor(&self, window: &str, grant_id: &str) -> Result<PathBuf, String> {
         main_only(window)?;
-        let registry = self.lock()?;
-        let grant = registry
-            .grants
-            .get(grant_id)
-            .filter(|g| matches!(g.kind, GrantKind::Editor) && g.created.elapsed() < g.lifetime)
-            .ok_or_else(|| error("EDITOR_DENIED"))?;
-        let current = canonical(&grant.path)?;
-        if path_key(&current) != path_key(&grant.path) || !current.is_file() {
+        let (grant_path, grant_fingerprint) = {
+            let registry = self.lock()?;
+            let grant = registry
+                .grants
+                .get(grant_id)
+                .filter(|g| matches!(g.kind, GrantKind::Editor) && g.created.elapsed() < g.lifetime)
+                .ok_or_else(|| error("EDITOR_DENIED"))?;
+            (grant.path.clone(), grant.fingerprint)
+        };
+        let current = canonical(&grant_path)?;
+        if path_key(&current) != path_key(&grant_path) || !current.is_file() {
             return Err(error("EDITOR_CHANGED"));
         }
         let metadata = fs::metadata(&current).map_err(|_| error("EDITOR_CHANGED"))?;
-        if grant.fingerprint != Some((metadata.len(), metadata.modified().ok())) {
+        if grant_fingerprint != Some((metadata.len(), metadata.modified().ok())) {
             return Err(error("EDITOR_CHANGED"));
         }
         Ok(current)
@@ -1039,24 +1214,39 @@ pub struct Operation {
     pub destination: Option<(String, Option<String>, bool)>,
     pub editor: Option<String>,
 }
+pub(crate) struct ValidatedOperation {
+    pub(crate) root: PathBuf,
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) destination: Option<PathBuf>,
+    pub(crate) editor: Option<PathBuf>,
+}
 impl Operation {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_resolved().map(|_| ())
+    }
+    fn validate_resolved(&self) -> Result<ValidatedOperation, String> {
         let (root, paths) = self.resolve()?;
         validate_root(&root)?;
+        let mut validated_paths = Vec::with_capacity(paths.len());
         for path in paths {
-            if self.sidecars {
-                validate_image(&root, &path)?;
+            let current = if self.sidecars {
+                validate_image(&root, &path)?
             } else {
-                validate_source(&root, &path)?;
-            }
+                validate_source(&root, &path)?
+            };
+            validated_paths.push(current);
         }
-        if let Some((grant, name, image)) = &self.destination {
-            self.authority.destination(&self.window, grant, name.as_deref(), *image)?;
-        }
-        if let Some(grant) = &self.editor {
-            self.authority.editor(&self.window, grant)?;
-        }
-        Ok(())
+        let destination = if let Some((grant, name, image)) = &self.destination {
+            Some(self.authority.destination(&self.window, grant, name.as_deref(), *image)?)
+        } else {
+            None
+        };
+        let editor = if let Some(grant) = &self.editor {
+            Some(self.authority.editor(&self.window, grant)?)
+        } else {
+            None
+        };
+        Ok(ValidatedOperation { root, paths: validated_paths, destination, editor })
     }
     fn resolve(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
         self.authority.resolve_images(&self.window, &self.session_id, &self.image_ids, self.write)
@@ -1068,7 +1258,27 @@ impl Operation {
         let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         let (root, paths) = self.resolve()?;
         validate_root(&root)?;
-        let path = validate_source(&root, &paths[0])?;
+        let stored = &paths[0];
+        let root_key = path_key(&root);
+        // Fast path: root was just canonicalized/verified unchanged. When the
+        // direct child is an ordinary file (not a symlink or redirecting reparse
+        // point), stat it directly via symlink_metadata without a redundant
+        // per-file canonicalize syscall. The worker still validates full source
+        // identity under operation.read() before decoding.
+        if stored.parent().is_some_and(|parent| path_key(parent) == root_key) {
+            if let Ok(metadata) = fs::symlink_metadata(stored) {
+                if ordinary_entry_at_path(stored, &metadata)
+                    && metadata.is_file()
+                    && is_supported_image_path(stored)
+                {
+                    return Ok((
+                        metadata.len(),
+                        metadata.modified().ok().map(|time| format!("{time:?}")),
+                    ));
+                }
+            }
+        }
+        let path = validate_source(&root, stored)?;
         let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
         Ok((metadata.len(), metadata.modified().ok().map(|time| format!("{time:?}"))))
     }
@@ -1088,6 +1298,14 @@ impl Operation {
         let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
         self.validate()?;
         work()
+    }
+    pub(crate) fn run_validated<T>(
+        &self,
+        work: impl FnOnce(ValidatedOperation) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.authority.operation.read().map_err(|_| error("UNAVAILABLE"))?;
+        let validated = self.validate_resolved()?;
+        work(validated)
     }
 }
 tokio::task_local! { static CURRENT_OPERATION: Operation; }
@@ -1127,16 +1345,6 @@ fn valid_name(name: &str, image: bool) -> Result<String, String> {
         return Err(error("NOT_IMAGE"));
     }
     Ok(name.to_owned())
-}
-fn active<'a>(
-    registry: &'a mut Registry,
-    window: &str,
-    id: &str,
-    write: bool,
-) -> Result<&'a mut Session, String> {
-    let session = active_identity(registry, window, id, write)?;
-    validate_root(&session.root)?;
-    Ok(session)
 }
 fn validate_root(root: &Path) -> Result<(), String> {
     if path_key(&directory(root).map_err(|_| error("ROOT_CHANGED"))?) != path_key(root) {
@@ -1253,8 +1461,80 @@ fn scan(session: &mut Session, selected: Option<&Path>) -> Result<Snapshot, Stri
     session.complete = true;
     snapshot(session)
 }
-// Windows directory enumeration already supplies metadata. Reparse points
-// (including junctions, not just symlinks) must take the canonical fallback.
+/// Decodes caption sidecar bytes supporting UTF-8 (with optional BOM) and
+/// UTF-16 LE/BE BOM encodings.
+pub(crate) fn decode_caption_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Returns `true` only for known non-redirecting Windows cloud placeholder
+/// reparse tags (OneDrive Files On-Demand `IO_REPARSE_TAG_CLOUD*` and legacy
+/// `IO_REPARSE_TAG_ONEDRIVE`). Strictly rejects symlinks, mount points/junctions,
+/// any name-surrogate reparse tag, and unknown reparse tags (fail-closed).
+#[cfg(any(windows, test))]
+pub(crate) fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
+    if tag == IO_REPARSE_TAG_SYMLINK
+        || tag == IO_REPARSE_TAG_MOUNT_POINT
+        || (tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+    {
+        return false;
+    }
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+#[cfg(windows)]
+fn read_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Zero desired access + FILE_FLAG_OPEN_REPARSE_POINT queries metadata only
+    // without hydrating OneDrive Files On-Demand cloud placeholders.
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .ok()?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .is_ok();
+    ok.then_some(info.ReparseTag)
+}
+
+/// Strict metadata-only reparse check for local cache buckets (where cloud
+/// placeholders are never expected).
 pub(crate) fn ordinary_entry(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -1266,10 +1546,32 @@ pub(crate) fn ordinary_entry(metadata: &fs::Metadata) -> bool {
         !metadata.file_type().is_symlink()
     }
 }
+
+// Windows directory enumeration already supplies metadata. Redirecting reparse
+// points (symlinks, junctions, unknown tags) must take the canonical fallback,
+// while non-redirecting OneDrive Files On-Demand cloud placeholders remain
+// ordinary entries so legitimate cloud photos and captions are not skipped.
+pub(crate) fn ordinary_entry_at_path(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        if ordinary_entry(metadata) {
+            return true;
+        }
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+        read_reparse_tag(path).is_some_and(is_allowed_cloud_reparse_tag)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        ordinary_entry(metadata)
+    }
+}
 fn live_entry(entry: &fs::DirEntry, root_key: &Path) -> Option<(PathBuf, ImageFile)> {
     let path = entry.path();
     let metadata = entry.metadata().ok()?;
-    if ordinary_entry(&metadata) {
+    if ordinary_entry_at_path(&path, &metadata) {
         let image = image_file_from_metadata(&path, &metadata)?;
         return Some((path, image));
     }

@@ -9,6 +9,7 @@ mod imp {
     use std::path::Path;
 
     use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -38,14 +39,57 @@ mod imp {
     pub fn update_recent_folders_jump_list(
         recent_folders: Vec<RecentFolder>,
     ) -> Result<Vec<String>, String> {
-        let _com = ComApartment::new()?;
-        let executable_path = std::env::current_exe()
-            .map_err(|error| format!("failed to resolve LightFrame executable: {error}"))?;
+        run_on_sta_thread(move || update_recent_folders_jump_list_sta(recent_folders))
+    }
+
+    fn run_on_sta_thread<T, F>(work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let handle = std::thread::Builder::new()
+            .name("lightframe-jump-list-sta".to_string())
+            .spawn(move || {
+                let _com = ComApartment::new()?;
+                work()
+            })
+            .map_err(|error| format!("failed to spawn Jump List STA thread: {error}"))?;
+
+        handle.join().map_err(|_| "Jump List STA worker thread panicked".to_string())?
+    }
+
+    fn delete_jump_list(
+        destination_list: &ICustomDestinationList,
+        app_id: &[u16],
+    ) -> Result<(), String> {
+        let result = unsafe { destination_list.DeleteList(PCWSTR(app_id.as_ptr())) };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || error.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("failed to clear Windows Jump List: {error}")),
+        }
+    }
+
+    fn update_recent_folders_jump_list_sta(
+        recent_folders: Vec<RecentFolder>,
+    ) -> Result<Vec<String>, String> {
         let destination_list: ICustomDestinationList =
             unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| format!("failed to create Windows Jump List: {error}"))?;
 
         let app_id = wide_string(APP_USER_MODEL_ID);
+        if recent_folders.is_empty() {
+            delete_jump_list(&destination_list, &app_id)?;
+            return Ok(Vec::new());
+        }
+
+        let executable_path = std::env::current_exe()
+            .map_err(|error| format!("failed to resolve LightFrame executable: {error}"))?;
         unsafe {
             destination_list
                 .SetAppID(PCWSTR(app_id.as_ptr()))
@@ -56,22 +100,19 @@ mod imp {
         let removed_destinations: IObjectArray =
             unsafe { destination_list.BeginList(&mut minimum_slots) }
                 .map_err(|error| format!("failed to begin Windows Jump List update: {error}"))?;
+        let transaction = JumpListTransaction::new(&destination_list);
+
         let removed_paths = removed_folder_paths(&removed_destinations)?;
         let removed_keys: HashSet<String> =
             removed_paths.iter().map(|path| normalize_path(path)).collect();
+        let filtered_folders = dedupe_and_filter_recent_folders(recent_folders, &removed_keys);
 
         let collection: IObjectCollection =
             unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| format!("failed to create Jump List item collection: {error}"))?;
-        let mut added_count = 0;
+        let mut added_count = 0usize;
 
-        for folder in recent_folders {
-            if !Path::new(&folder.path).is_dir()
-                || removed_keys.contains(&normalize_path(&folder.path))
-            {
-                continue;
-            }
-
+        for folder in filtered_folders {
             let shell_link: IShellLinkW =
                 unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|error| format!("failed to create Jump List folder link: {error}"))?;
@@ -115,20 +156,94 @@ mod imp {
             added_count += 1;
         }
 
-        unsafe {
-            if added_count > 0 {
+        if added_count > 0 {
+            let category_wide = wide_string(CATEGORY_NAME);
+            unsafe {
                 destination_list
-                    .AppendCategory(PCWSTR(wide_string(CATEGORY_NAME).as_ptr()), &collection)
+                    .AppendCategory(PCWSTR(category_wide.as_ptr()), &collection)
                     .map_err(|error| {
                         format!("failed to append Recent Folders Jump List category: {error}")
                     })?;
             }
-            destination_list
-                .CommitList()
-                .map_err(|error| format!("failed to commit Windows Jump List: {error}"))?;
+            transaction.commit()?;
+        } else {
+            // Commit first so Windows acknowledges any user-removed items, then remove the
+            // custom Jump List entirely so no stale entries remain pinned.
+            transaction.commit()?;
+            delete_jump_list(&destination_list, &app_id)?;
         }
 
         Ok(removed_paths)
+    }
+
+    fn dedupe_and_filter_recent_folders(
+        recent_folders: Vec<RecentFolder>,
+        removed_keys: &HashSet<String>,
+    ) -> Vec<RecentFolder> {
+        dedupe_and_filter_recent_folders_with(recent_folders, removed_keys, |path| {
+            Path::new(path).is_dir()
+        })
+    }
+
+    fn dedupe_and_filter_recent_folders_with(
+        recent_folders: Vec<RecentFolder>,
+        removed_keys: &HashSet<String>,
+        mut is_dir: impl FnMut(&str) -> bool,
+    ) -> Vec<RecentFolder> {
+        let mut seen = HashSet::new();
+        recent_folders
+            .into_iter()
+            .filter(|folder| {
+                let key = normalize_path(&folder.path);
+                !removed_keys.contains(&key) && seen.insert(key) && is_dir(&folder.path)
+            })
+            .collect()
+    }
+
+    struct AbortOnDropGuard<F: FnOnce()> {
+        on_abort: Option<F>,
+    }
+
+    impl<F: FnOnce()> AbortOnDropGuard<F> {
+        fn new(on_abort: F) -> Self {
+            Self { on_abort: Some(on_abort) }
+        }
+
+        fn disarm(&mut self) {
+            self.on_abort = None;
+        }
+    }
+
+    impl<F: FnOnce()> Drop for AbortOnDropGuard<F> {
+        fn drop(&mut self) {
+            if let Some(on_abort) = self.on_abort.take() {
+                on_abort();
+            }
+        }
+    }
+
+    struct JumpListTransaction<'a> {
+        list: &'a ICustomDestinationList,
+        guard: AbortOnDropGuard<Box<dyn FnOnce() + 'a>>,
+    }
+
+    impl<'a> JumpListTransaction<'a> {
+        fn new(list: &'a ICustomDestinationList) -> Self {
+            let abort: Box<dyn FnOnce() + 'a> = Box::new(move || unsafe {
+                let _ = list.AbortList();
+            });
+            Self { list, guard: AbortOnDropGuard::new(abort) }
+        }
+
+        fn commit(mut self) -> Result<(), String> {
+            unsafe {
+                self.list
+                    .CommitList()
+                    .map_err(|error| format!("failed to commit Windows Jump List: {error}"))?;
+            }
+            self.guard.disarm();
+            Ok(())
+        }
     }
 
     fn removed_folder_paths(removed_destinations: &IObjectArray) -> Result<Vec<String>, String> {
@@ -213,7 +328,18 @@ mod imp {
     }
 
     fn normalize_path(path: &str) -> String {
-        path.replace('/', "\\").to_ascii_lowercase()
+        let normalized = path.replace('/', "\\");
+        let trimmed = normalized.trim_end_matches('\\');
+        let result = if (trimmed.len() == 2 && trimmed.ends_with(':'))
+            || (trimmed.len() == 6 && trimmed.starts_with(r"\\?\") && trimmed.ends_with(':'))
+        {
+            format!("{trimmed}\\")
+        } else if trimmed.is_empty() && !normalized.is_empty() {
+            "\\".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        result.to_lowercase()
     }
 
     fn wide_string<T: AsRef<OsStr>>(value: T) -> Vec<u16> {
@@ -247,6 +373,9 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
         #[test]
         fn parses_folder_jump_list_argument() {
@@ -280,6 +409,71 @@ mod imp {
         #[test]
         fn normalizes_windows_path_case_and_slashes() {
             assert_eq!(normalize_path("C:/Images"), normalize_path(r"c:\images"));
+            assert_eq!(normalize_path(r"C:\Images\"), normalize_path("c:/images"));
+            assert_eq!(normalize_path(r"C:\"), normalize_path("c:/"));
+            assert_eq!(normalize_path(r"C:\\"), normalize_path(r"c:\"));
+        }
+
+        #[test]
+        fn normalizes_and_deduplicates_unicode_case_variants() {
+            assert_eq!(normalize_path(r"C:\Photos\Été"), normalize_path("c:/photos/été"));
+            assert_eq!(normalize_path(r"C:\Bilder\Übung"), normalize_path(r"c:\bilder\übung"));
+            assert_eq!(normalize_path(r"C:\Фото"), normalize_path(r"c:\фото"));
+
+            let removed = HashSet::from([normalize_path(r"C:\Bilder\Übung")]);
+            let folders = vec![
+                RecentFolder {
+                    path: r"C:\Photos\Été".to_string(),
+                    label: "Été".to_string(),
+                    opened_at: 3,
+                },
+                RecentFolder {
+                    path: "c:/photos/été/".to_string(),
+                    label: "été".to_string(),
+                    opened_at: 2,
+                },
+                RecentFolder {
+                    path: r"c:\bilder\übung".to_string(),
+                    label: "übung".to_string(),
+                    opened_at: 1,
+                },
+            ];
+
+            let kept = dedupe_and_filter_recent_folders_with(folders, &removed, |_| true);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].path, r"C:\Photos\Été");
+        }
+
+        #[test]
+        fn abort_on_drop_guard_aborts_on_error_and_skips_when_disarmed() {
+            let aborted = Arc::new(AtomicBool::new(false));
+            {
+                let flag = Arc::clone(&aborted);
+                let _guard = AbortOnDropGuard::new(move || flag.store(true, Ordering::SeqCst));
+            }
+            assert!(aborted.load(Ordering::SeqCst));
+
+            let committed_aborted = Arc::new(AtomicBool::new(false));
+            {
+                let flag = Arc::clone(&committed_aborted);
+                let mut guard = AbortOnDropGuard::new(move || flag.store(true, Ordering::SeqCst));
+                guard.disarm();
+            }
+            assert!(!committed_aborted.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn sta_worker_succeeds_even_when_caller_thread_is_mta() {
+            let handle = std::thread::spawn(|| {
+                let mta_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let result = run_on_sta_thread(|| Ok(123usize));
+                if mta_init.is_ok() {
+                    unsafe { CoUninitialize() };
+                }
+                result
+            });
+
+            assert_eq!(handle.join().unwrap().unwrap(), 123);
         }
     }
 }

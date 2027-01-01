@@ -15,7 +15,7 @@ mod imp {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, STGM_READWRITE,
+        COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE,
     };
     use windows::Win32::UI::Shell::{
         IShellLinkW, SHChangeNotify, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
@@ -195,35 +195,53 @@ mod imp {
         paths
             .into_iter()
             .filter(|path| path.is_file())
-            .filter(|path| seen.insert(path.to_string_lossy().to_ascii_lowercase()))
+            .filter(|path| seen.insert(path.to_string_lossy().to_lowercase()))
             .collect()
     }
 
     fn repair_shortcut_icon(shortcut_path: &Path, exe_path: &Path) -> Result<bool, String> {
+        let shortcut_wide = path_to_wide(shortcut_path);
+
+        // Inspect read-only first so non-admin users never fail with E_ACCESSDENIED on healthy
+        // per-machine shortcuts under PROGRAMDATA.
+        {
+            let read_shell_link: IShellLinkW =
+                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(
+                    |error| format!("failed to create shell link COM object: {}", error),
+                )?;
+            let read_persist_file: IPersistFile = read_shell_link
+                .cast()
+                .map_err(|error| format!("failed to access shortcut file: {}", error))?;
+
+            unsafe {
+                read_persist_file
+                    .Load(PCWSTR(shortcut_wide.as_ptr()), STGM_READ)
+                    .map_err(|error| format!("failed to load shortcut: {}", error))?;
+            }
+
+            let target_path = get_shortcut_target_path(&read_shell_link)
+                .map_err(|error| format!("failed to read shortcut target: {}", error))?;
+            if !shortcut_targets_current_exe(&target_path, exe_path) {
+                return Ok(false);
+            }
+
+            let icon_location = get_shortcut_icon_location(&read_shell_link)
+                .map_err(|error| format!("failed to read shortcut icon: {}", error))?;
+            if !should_repair_icon_location(&icon_location.path, icon_location.index, exe_path) {
+                return Ok(false);
+            }
+        }
+
         let shell_link: IShellLinkW =
             unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| format!("failed to create shell link COM object: {}", error))?;
         let persist_file: IPersistFile = shell_link
             .cast()
             .map_err(|error| format!("failed to access shortcut file: {}", error))?;
-
-        let shortcut_wide = path_to_wide(shortcut_path);
         unsafe {
             persist_file
                 .Load(PCWSTR(shortcut_wide.as_ptr()), STGM_READWRITE)
-                .map_err(|error| format!("failed to load shortcut: {}", error))?;
-        }
-
-        let target_path = get_shortcut_target_path(&shell_link)
-            .map_err(|error| format!("failed to read shortcut target: {}", error))?;
-        if !shortcut_targets_current_exe(&target_path, exe_path) {
-            return Ok(false);
-        }
-
-        let icon_location = get_shortcut_icon_location(&shell_link)
-            .map_err(|error| format!("failed to read shortcut icon: {}", error))?;
-        if !should_repair_icon_location(&icon_location.path, icon_location.index, exe_path) {
-            return Ok(false);
+                .map_err(|error| format!("failed to open shortcut for repair: {}", error))?;
         }
 
         let exe_wide = path_to_wide(exe_path);
@@ -307,7 +325,7 @@ mod imp {
     }
 
     fn normalize_path_for_compare(path: &Path) -> String {
-        path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+        path.to_string_lossy().replace('/', "\\").to_lowercase()
     }
 
     fn path_to_wide(path: &Path) -> Vec<u16> {
@@ -458,6 +476,42 @@ mod imp {
             assert!(shortcut_repair_sentinel_matches(&cache_dir, "1.2.3", &exe_path));
             assert!(!shortcut_repair_sentinel_matches(&cache_dir, "1.2.4", &exe_path));
             assert!(!shortcut_repair_sentinel_matches(&cache_dir, "1.2.3", &moved_exe_path));
+        }
+
+        #[test]
+        fn healthy_readonly_shortcut_is_skipped_without_write_open() {
+            let _com = ComApartment::new().unwrap();
+            let dir = tempdir().unwrap();
+            let exe_path = dir.path().join(APP_EXE_NAME);
+            let shortcut_path = dir.path().join(SHORTCUT_NAME);
+            std::fs::write(&exe_path, b"exe").unwrap();
+
+            let shell_link: IShellLinkW =
+                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            let persist_file: IPersistFile = shell_link.cast().unwrap();
+            let exe_wide = path_to_wide(&exe_path);
+            let shortcut_wide = path_to_wide(&shortcut_path);
+            unsafe {
+                shell_link.SetPath(PCWSTR(exe_wide.as_ptr())).unwrap();
+                shell_link.SetIconLocation(PCWSTR(exe_wide.as_ptr()), 0).unwrap();
+                persist_file.Save(PCWSTR(shortcut_wide.as_ptr()), true).unwrap();
+            }
+            drop(persist_file);
+            drop(shell_link);
+
+            let mut perms = fs::metadata(&shortcut_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&shortcut_path, perms).unwrap();
+
+            let result = repair_shortcut_icon(&shortcut_path, &exe_path);
+
+            // Restore writable permissions so tempdir cleanup succeeds on Windows.
+            let mut writable = fs::metadata(&shortcut_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(&shortcut_path, writable).unwrap();
+
+            assert!(!result.unwrap());
         }
     }
 }

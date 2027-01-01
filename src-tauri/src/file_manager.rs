@@ -1,6 +1,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(any(windows, test))]
+use std::sync::Mutex;
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
@@ -8,13 +12,122 @@ use tauri_plugin_opener::OpenerExt;
 #[cfg(any(windows, test))]
 const LIGHTCOMMANDER_EXE_NAMES: [&str; 2] =
     ["LightCommander.exe", "lightcommander-windows-x64.exe"];
+#[cfg(any(windows, test))]
+const LIGHTCOMMANDER_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug)]
+struct CachedLightCommanderDetection {
+    exe: Option<PathBuf>,
+    checked_at: Instant,
+}
+
+#[cfg(any(windows, test))]
+struct LightCommanderCache {
+    entry: Mutex<Option<CachedLightCommanderDetection>>,
+}
+
+#[cfg(any(windows, test))]
+impl LightCommanderCache {
+    const fn new() -> Self {
+        Self { entry: Mutex::new(None) }
+    }
+
+    fn get_or_detect<Detect, Exists>(
+        &self,
+        ttl: Duration,
+        now: Instant,
+        detect: Detect,
+        exists: Exists,
+    ) -> Option<PathBuf>
+    where
+        Detect: FnOnce() -> Option<PathBuf>,
+        Exists: Fn(&Path) -> bool,
+    {
+        let cached = self.entry.lock().ok().and_then(|guard| guard.clone());
+        if let Some(cached) = cached {
+            if now.saturating_duration_since(cached.checked_at) < ttl {
+                match cached.exe {
+                    Some(path) if exists(&path) => return Some(path),
+                    Some(_) => {
+                        // Cached executable disappeared from disk; fall through
+                        // and re-detect outside the lock.
+                    }
+                    None => return None,
+                }
+            }
+        }
+
+        // Run potentially slow registry/PATH discovery outside the cache lock.
+        let detected = detect();
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = Some(CachedLightCommanderDetection { exe: detected.clone(), checked_at: now });
+        }
+        detected
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(windows)]
+static LIGHTCOMMANDER_CACHE: LightCommanderCache = LightCommanderCache::new();
+
+/// Detect LightCommander using a bounded TTL cache so repeated Reveal actions do
+/// not rescan the Uninstall registry hives or `%PATH%`, while invalidating if a
+/// previously cached executable disappears from disk.
+pub fn detect_lightcommander_exe_cached() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        LIGHTCOMMANDER_CACHE.get_or_detect(
+            LIGHTCOMMANDER_CACHE_TTL,
+            Instant::now(),
+            detect_lightcommander_exe,
+            |path| path.is_file(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn invalidate_lightcommander_cache() {
+    #[cfg(windows)]
+    {
+        LIGHTCOMMANDER_CACHE.invalidate();
+    }
+}
 
 /// Reveal a file or open a folder using LightCommander when installed on Windows,
 /// automatically falling back to the OS file manager (`tauri_plugin_opener`).
 pub fn reveal_item(app: &AppHandle, target_path: &Path) -> Result<(), String> {
-    reveal_item_with(target_path, detect_lightcommander_exe, launch_lightcommander, |path| {
-        fallback_reveal_in_os(app, path)
-    })
+    let detected = detect_lightcommander_exe_cached();
+    reveal_item_with_detected(app, target_path, detected.as_deref())
+}
+
+/// Reveal a file or folder using a pre-resolved LightCommander executable path
+/// (allowing callers to perform cached discovery outside `Authority.operation.read()`).
+pub fn reveal_item_with_detected(
+    app: &AppHandle,
+    target_path: &Path,
+    detected_exe: Option<&Path>,
+) -> Result<(), String> {
+    reveal_item_with(
+        target_path,
+        || detected_exe.map(Path::to_path_buf),
+        |exe, path| {
+            let result = launch_lightcommander(exe, path);
+            if result.is_err() {
+                invalidate_lightcommander_cache();
+            }
+            result
+        },
+        |path| fallback_reveal_in_os(app, path),
+    )
 }
 
 fn reveal_item_with<Detect, Launch, Fallback>(
@@ -437,15 +550,7 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use std::path::PathBuf;
-
-    pub(super) fn detect_lightcommander_exe() -> Option<PathBuf> {
-        None
-    }
-}
-
+#[cfg(windows)]
 fn detect_lightcommander_exe() -> Option<PathBuf> {
     platform::detect_lightcommander_exe()
 }
@@ -702,6 +807,95 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn lightcommander_cache_reuses_positive_and_negative_results_and_invalidates_when_missing() {
+        let cache = LightCommanderCache::new();
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("LightCommander.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let ttl = LIGHTCOMMANDER_CACHE_TTL;
+        let t0 = Instant::now();
+        let calls = Cell::new(0usize);
+
+        // Positive lookup populates cache and avoids re-probing within TTL.
+        let first = cache.get_or_detect(
+            ttl,
+            t0,
+            || {
+                calls.set(calls.get() + 1);
+                Some(exe.clone())
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(first.as_ref(), Some(&exe));
+        assert_eq!(calls.get(), 1);
+
+        let second = cache.get_or_detect(
+            ttl,
+            t0 + Duration::from_secs(10),
+            || {
+                calls.set(calls.get() + 1);
+                panic!("positive cache hit should not re-probe");
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(second.as_ref(), Some(&exe));
+        assert_eq!(calls.get(), 1);
+
+        // Deleting the cached executable invalidates immediately even within TTL.
+        fs::remove_file(&exe).unwrap();
+        let third = cache.get_or_detect(
+            ttl,
+            t0 + Duration::from_secs(15),
+            || {
+                calls.set(calls.get() + 1);
+                None
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(third, None);
+        assert_eq!(calls.get(), 2);
+
+        // Negative lookup is cached within TTL and re-probed after TTL expires.
+        let fourth = cache.get_or_detect(
+            ttl,
+            t0 + Duration::from_secs(20),
+            || {
+                calls.set(calls.get() + 1);
+                panic!("negative cache hit should not re-probe within TTL");
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(fourth, None);
+        assert_eq!(calls.get(), 2);
+
+        let fifth = cache.get_or_detect(
+            ttl,
+            t0 + Duration::from_secs(90),
+            || {
+                calls.set(calls.get() + 1);
+                None
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(fifth, None);
+        assert_eq!(calls.get(), 3);
+
+        // Explicit invalidation forces an immediate re-probe.
+        cache.invalidate();
+        let sixth = cache.get_or_detect(
+            ttl,
+            t0 + Duration::from_secs(95),
+            || {
+                calls.set(calls.get() + 1);
+                None
+            },
+            |p| p.is_file(),
+        );
+        assert_eq!(sixth, None);
+        assert_eq!(calls.get(), 4);
     }
 
     #[cfg(windows)]
