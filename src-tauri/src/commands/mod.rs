@@ -2819,7 +2819,7 @@ mod tests {
             insert_png_text(
                 &path,
                 b"zTXt",
-                &compressed_png_text(&[b'a'; 4_096], b"XML:com.adobe.xmp"),
+                &compressed_png_text(&[b'a'; 4_096], b"Raw profile type exif"),
             );
             let original = fs::read(&path).unwrap();
             let result = with_edit_metadata_test_limit(256, || {

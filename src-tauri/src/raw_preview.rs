@@ -10,7 +10,7 @@ fn validate_jpeg_metadata(
     bytes: &[u8],
     operation: OperationClass,
     checkpoint: &mut impl FnMut() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let limits = image_resource_policy::PolicyLimits::for_operation(operation);
     let mut position = 2usize;
     let mut metadata_bytes = 0u64;
@@ -69,7 +69,7 @@ fn validate_jpeg_metadata(
                     return Err("RAF JPEG ICC chunks are incomplete".into());
                 }
             }
-            return Ok(());
+            return Ok(position);
         }
         if marker == 0x01 {
             continue;
@@ -254,7 +254,8 @@ fn read_tiff_preview_details<R: Read + Seek>(
                 .into(),
         );
     }
-    let mut pending = vec![(u64::from(tiff.u32(&header[4..])), 0usize)];
+    let ifd0_offset = u64::from(tiff.u32(&header[4..]));
+    let mut pending = vec![(ifd0_offset, 0usize)];
     let mut visited = std::collections::HashSet::new();
     let mut total_entries = 0usize;
     let mut candidates: Vec<(u64, u64, bool)> = Vec::new();
@@ -306,7 +307,7 @@ fn read_tiff_preview_details<R: Read + Seek>(
                 continue;
             }
             if tag == 330 {
-                if kind != 4 || values == 0 || values as usize > MAX_IFDS {
+                if !matches!(kind, 4 | 13) || values == 0 || values as usize > MAX_IFDS {
                     return Err("Unsupported TIFF SubIFD array".into());
                 }
                 if pending.len() + values as usize > MAX_IFDS {
@@ -345,8 +346,8 @@ fn read_tiff_preview_details<R: Read + Seek>(
                 if kind == 3 { u32::from(tiff.u16(&entry[8..])) } else { tiff.u32(&entry[8..]) };
             if tag == 274 {
                 // IFD0 describes the camera's display transform. It overrides JPEG EXIF once,
-                // even when explicitly 1; subIFD sensor orientations never override it.
-                if depth == 0 {
+                // even when explicitly 1; sibling IFDs and subIFD sensor orientations never override it.
+                if offset == ifd0_offset {
                     let orientation = u8::try_from(value)
                         .ok()
                         .and_then(image::metadata::Orientation::from_exif)
@@ -371,7 +372,7 @@ fn read_tiff_preview_details<R: Read + Seek>(
             if pending.len() >= MAX_IFDS {
                 return Err("TIFF link budget exceeded".into());
             }
-            pending.push((next, depth + 1));
+            pending.push((next, depth));
         }
         if let (Some(start), Some(length)) = (jpeg_offset, jpeg_length) {
             if !matches!(compression, None | Some(6 | 7)) {
@@ -416,10 +417,11 @@ fn read_tiff_preview_details<R: Read + Seek>(
     let mut bytes = vec![0; usize::try_from(length).map_err(|_| "TIFF JPEG too large")?];
     tiff.reader.read_exact(&mut bytes).map_err(|_| "TIFF JPEG truncated or changed")?;
     (tiff.checkpoint)()?;
-    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err("TIFF preview is not a complete JPEG".into());
     }
-    validate_jpeg_metadata(&bytes, operation, &mut tiff.checkpoint)?;
+    let eoi_end = validate_jpeg_metadata(&bytes, operation, &mut tiff.checkpoint)?;
+    bytes.truncate(eoi_end);
     Ok((bytes, container_orientation))
 }
 
@@ -436,29 +438,64 @@ fn tiff_jpeg_area<R: Read + Seek, C: FnMut() -> Result<(), String>>(
     }
     let mut position = start + 2;
     for _ in 0..64 {
-        if position.checked_add(4).is_none_or(|n| n > end) || position - start > tiff.max_bytes {
+        if position.checked_add(2).is_none_or(|n| n > end) || position - start > tiff.max_bytes {
             return Err("TIFF JPEG header range exceeded".into());
         }
-        let marker = tiff.read(position, 4)?;
-        if marker[0] != 0xff {
+        let chunk_len = if end - position >= 4 { 4 } else { 2 };
+        let header_chunk = tiff.read(position, chunk_len)?;
+        if header_chunk[0] != 0xff {
             return Err("Invalid TIFF JPEG marker".into());
         }
-        let segment = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+        // Skip any repeated 0xFF fill bytes preceding the marker code.
+        let mut idx = 1usize;
+        let mut marker_code = header_chunk[idx];
+        while marker_code == 0xff {
+            idx += 1;
+            if idx < header_chunk.len() {
+                marker_code = header_chunk[idx];
+            } else {
+                let fill_pos = position + idx as u64;
+                if fill_pos >= end || fill_pos - start > tiff.max_bytes {
+                    return Err("TIFF JPEG header range exceeded".into());
+                }
+                marker_code = tiff.read(fill_pos, 1)?[0];
+            }
+        }
+        let after_marker = position + idx as u64 + 1;
+        if marker_code == 0xd9 || marker_code == 0xda {
+            return Err("Missing TIFF JPEG dimensions".into());
+        }
+        if matches!(marker_code, 0x01 | 0xd0..=0xd7) {
+            position = after_marker;
+            continue;
+        }
+        if marker_code == 0x00 || marker_code == 0xd8 {
+            return Err("Invalid TIFF JPEG marker".into());
+        }
+        let segment = if idx == 1 && header_chunk.len() == 4 {
+            u64::from(u16::from_be_bytes([header_chunk[2], header_chunk[3]]))
+        } else {
+            if after_marker.checked_add(2).is_none_or(|n| n > end) {
+                return Err("Truncated TIFF JPEG header".into());
+            }
+            let len_bytes = tiff.read(after_marker, 2)?;
+            u64::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]))
+        };
         if segment < 2 {
             return Err("Invalid TIFF JPEG segment".into());
         }
-        let next = position.checked_add(2 + segment).ok_or("TIFF JPEG segment overflow")?;
+        let next = after_marker.checked_add(segment).ok_or("TIFF JPEG segment overflow")?;
         if next > end {
             return Err("Truncated TIFF JPEG header".into());
         }
-        if reject_lossless_sof && matches!(marker[1], 0xc3 | 0xc7 | 0xcb | 0xcf) {
+        if reject_lossless_sof && matches!(marker_code, 0xc3 | 0xc7 | 0xcb | 0xcf) {
             return Err("Lossless JPEG sensor strip is not a preview".into());
         }
-        if matches!(marker[1], 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+        if matches!(marker_code, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
             if segment < 8 {
                 return Err("Truncated TIFF JPEG SOF".into());
             }
-            let dimensions = tiff.read(position + 4, 5)?;
+            let dimensions = tiff.read(after_marker + 2, 5)?;
             let height = u32::from(u16::from_be_bytes([dimensions[1], dimensions[2]]));
             let width = u32::from(u16::from_be_bytes([dimensions[3], dimensions[4]]));
             image_resource_policy::validate_dimensions(
@@ -468,9 +505,6 @@ fn tiff_jpeg_area<R: Read + Seek, C: FnMut() -> Result<(), String>>(
             )
             .map_err(|e| e.to_string())?;
             return Ok(u64::from(width) * u64::from(height));
-        }
-        if marker[1] == 0xda || marker[1] == 0xd9 {
-            return Err("Missing TIFF JPEG dimensions".into());
         }
         position = next;
     }
@@ -536,12 +570,89 @@ impl<R: Read + Seek, C: FnMut() -> Result<(), String>> Cr3Reader<'_, R, C> {
         Ok((box_size, box_type, offset + header_len))
     }
 
+    fn parse_cmt1_orientation(
+        &mut self,
+        payload_start: u64,
+        payload_len: u64,
+    ) -> Result<Option<image::metadata::Orientation>, String> {
+        if payload_len < 8 {
+            return Ok(None);
+        }
+        let header = self.read(payload_start, 8)?;
+        let little = match &header[..2] {
+            b"II" => true,
+            b"MM" => false,
+            _ => return Ok(None),
+        };
+        let read_u16 = |b: &[u8]| {
+            let pair: [u8; 2] = b[..2].try_into().unwrap();
+            if little {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        };
+        let read_u32 = |b: &[u8]| {
+            let quad: [u8; 4] = b[..4].try_into().unwrap();
+            if little {
+                u32::from_le_bytes(quad)
+            } else {
+                u32::from_be_bytes(quad)
+            }
+        };
+        if read_u16(&header[2..4]) != TIFF_MAGIC_CLASSIC {
+            return Ok(None);
+        }
+        let ifd0_rel = u64::from(read_u32(&header[4..8]));
+        if ifd0_rel < 8 || ifd0_rel.checked_add(2).is_none_or(|end| end > payload_len) {
+            return Ok(None);
+        }
+        let count_bytes = self.read(payload_start + ifd0_rel, 2)?;
+        let count = usize::from(read_u16(&count_bytes));
+        if count == 0 || count > MAX_ENTRIES {
+            return Ok(None);
+        }
+        let entries_len = count.checked_mul(12).ok_or("CR3 CMT1 directory overflow")?;
+        if ifd0_rel
+            .checked_add(2)
+            .and_then(|o| o.checked_add(entries_len as u64))
+            .is_none_or(|end| end > payload_len)
+        {
+            return Ok(None);
+        }
+        let entries = self.read(payload_start + ifd0_rel + 2, entries_len)?;
+        for entry in entries.as_chunks::<12>().0 {
+            let tag = read_u16(entry);
+            if tag != 274 {
+                continue;
+            }
+            let kind = read_u16(&entry[2..4]);
+            let values = read_u32(&entry[4..8]);
+            if values != 1 || !matches!(kind, 3 | 4) {
+                continue;
+            }
+            let value = if kind == 3 {
+                u32::from(read_u16(&entry[8..10]))
+            } else {
+                read_u32(&entry[8..12])
+            };
+            if let Some(orientation) =
+                u8::try_from(value).ok().and_then(image::metadata::Orientation::from_exif)
+            {
+                return Ok(Some(orientation));
+            }
+        }
+        Ok(None)
+    }
+
     fn walk_boxes(
         &mut self,
         start: u64,
         end: u64,
         depth: usize,
+        in_canon_meta: bool,
         candidates: &mut Vec<(u64, u64)>,
+        cmt1_orientation: &mut Option<image::metadata::Orientation>,
     ) -> Result<(), String> {
         if depth > MAX_ISOBMFF_DEPTH {
             return Err("CR3 ISOBMFF box depth budget exceeded".into());
@@ -553,12 +664,26 @@ impl<R: Read + Seek, C: FnMut() -> Result<(), String>> Cr3Reader<'_, R, C> {
             let payload_len = box_end - payload_start;
             match &box_type {
                 b"moov" => {
-                    self.walk_boxes(payload_start, box_end, depth + 1, candidates)?;
+                    self.walk_boxes(
+                        payload_start,
+                        box_end,
+                        depth + 1,
+                        false,
+                        candidates,
+                        cmt1_orientation,
+                    )?;
                 }
                 b"uuid" if payload_len >= 16 => {
                     let uuid = self.read(payload_start, 16)?;
                     if uuid.as_slice() == CANON_UUID_META {
-                        self.walk_boxes(payload_start + 16, box_end, depth + 1, candidates)?;
+                        self.walk_boxes(
+                            payload_start + 16,
+                            box_end,
+                            depth + 1,
+                            true,
+                            candidates,
+                            cmt1_orientation,
+                        )?;
                     } else if uuid.as_slice() == CANON_UUID_PREVIEW {
                         // Top-level Canon preview UUID has an 8-byte header before PRVW child boxes
                         // (or direct child boxes in minimal containers).
@@ -573,9 +698,19 @@ impl<R: Read + Seek, C: FnMut() -> Result<(), String>> Cr3Reader<'_, R, C> {
                             payload_start + 16
                         };
                         if child_start < box_end {
-                            self.walk_boxes(child_start, box_end, depth + 1, candidates)?;
+                            self.walk_boxes(
+                                child_start,
+                                box_end,
+                                depth + 1,
+                                false,
+                                candidates,
+                                cmt1_orientation,
+                            )?;
                         }
                     }
+                }
+                b"CMT1" if in_canon_meta && cmt1_orientation.is_none() => {
+                    *cmt1_orientation = self.parse_cmt1_orientation(payload_start, payload_len)?;
                 }
                 b"PRVW" | b"THMB" if payload_len >= 20 => {
                     let header = self.read(payload_start, 18)?;
@@ -648,7 +783,8 @@ fn read_cr3_preview_details<R: Read + Seek>(
     }
 
     let mut candidates = Vec::new();
-    cr3.walk_boxes(ftyp_size, file_len, 0, &mut candidates)?;
+    let mut cmt1_orientation = None;
+    cr3.walk_boxes(ftyp_size, file_len, 0, false, &mut candidates, &mut cmt1_orientation)?;
     if candidates.is_empty() {
         return Err("No supported embedded JPEG in CR3 container".into());
     }
@@ -678,11 +814,12 @@ fn read_cr3_preview_details<R: Read + Seek>(
     let mut bytes = vec![0; usize::try_from(length).map_err(|_| "CR3 JPEG too large")?];
     tiff.reader.read_exact(&mut bytes).map_err(|_| "CR3 JPEG truncated or changed")?;
     (tiff.checkpoint)()?;
-    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err("CR3 preview is not a complete JPEG".into());
     }
-    validate_jpeg_metadata(&bytes, operation, &mut tiff.checkpoint)?;
-    Ok((bytes, None))
+    let eoi_end = validate_jpeg_metadata(&bytes, operation, &mut tiff.checkpoint)?;
+    bytes.truncate(eoi_end);
+    Ok((bytes, cmt1_orientation))
 }
 
 fn checked_range(offset: u64, length: u64, file_len: u64) -> Result<usize, String> {
@@ -719,10 +856,11 @@ fn read_preview<R: Read + Seek>(
     let mut bytes = vec![0; capacity];
     reader.read_exact(&mut bytes).map_err(|_| "RAF embedded JPEG is truncated or changed")?;
     checkpoint()?;
-    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err("RAF preview is not a complete JPEG".into());
     }
-    validate_jpeg_metadata(&bytes, operation, &mut checkpoint)?;
+    let eoi_end = validate_jpeg_metadata(&bytes, operation, &mut checkpoint)?;
+    bytes.truncate(eoi_end);
     Ok(bytes)
 }
 
@@ -943,13 +1081,26 @@ pub(crate) mod tests {
 
     #[test]
     fn tiff_family_bounded_directory_and_read_budgets_before_allocation() {
-        // A next-IFD chain exceeds the depth cap without needing any image payload.
+        // A flat next-IFD chain exceeding MAX_IFDS fails the count budget without reading image data.
         let mut chain = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
-        for n in 0..10u32 {
+        for n in 0..=(MAX_IFDS as u32) {
             chain.extend(0u16.to_le_bytes());
-            chain.extend(if n == 9 { 0 } else { 8 + (n + 1) * 6 }.to_le_bytes());
+            chain.extend(if n == MAX_IFDS as u32 { 0 } else { 8 + (n + 1) * 6 }.to_le_bytes());
         }
-        assert!(parse_tiff(chain).unwrap_err().contains("depth"));
+        assert!(parse_tiff(chain).unwrap_err().contains("cycle/depth/count"));
+        // A nested SubIFD chain exceeding MAX_IFD_DEPTH fails the depth cap.
+        let mut nested = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
+        for n in 0..=(MAX_IFD_DEPTH as u32 + 1) {
+            let next_offset = 8 + (n + 1) * 18;
+            nested.extend(1u16.to_le_bytes());
+            nested.extend(330u16.to_le_bytes());
+            nested.extend(13u16.to_le_bytes()); // Type 13 (IFD)
+            nested.extend(1u32.to_le_bytes());
+            nested
+                .extend(if n == MAX_IFD_DEPTH as u32 + 1 { 0 } else { next_offset }.to_le_bytes());
+            nested.extend(0u32.to_le_bytes());
+        }
+        assert!(parse_tiff(nested).unwrap_err().contains("depth"));
         let mut array = tiff_container(&[0xff, 0xd8, 0xff, 0xd9], true);
         array[10..12].copy_from_slice(&330u16.to_le_bytes());
         array[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1394,5 +1545,191 @@ pub(crate) mod tests {
         )
         .unwrap_err()
         .contains("box count budget"));
+    }
+
+    #[test]
+    fn tiff_accepts_type_13_subifd_pointers() {
+        let jpeg = make_test_jpeg(64, 48);
+        // IFD0 has a single tag 330 (SubIFDs) with TIFF type 13 (IFD) pointing to SubIFD at offset 26.
+        let mut bytes = Vec::from(*b"II\x2a\x00");
+        bytes.extend(8u32.to_le_bytes()); // IFD0 offset
+        bytes.extend(1u16.to_le_bytes()); // IFD0 entry count
+        bytes.extend(330u16.to_le_bytes()); // Tag: SubIFDs
+        bytes.extend(13u16.to_le_bytes()); // Type: IFD (13)
+        bytes.extend(1u32.to_le_bytes()); // Count: 1
+        bytes.extend(26u32.to_le_bytes()); // SubIFD offset
+        bytes.extend(0u32.to_le_bytes()); // Next IFD = 0
+
+        // SubIFD at offset 26 with compression=6, JpegInterchangeFormat, JpegInterchangeFormatLength
+        let jpeg_offset = 26u32 + 2 + 3 * 12 + 4;
+        bytes.extend(3u16.to_le_bytes());
+        for (tag, value) in [(259u16, 6u32), (513, jpeg_offset), (514, jpeg.len() as u32)] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(4u16.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(&jpeg);
+
+        assert_eq!(parse_tiff(bytes).unwrap(), jpeg);
+    }
+
+    #[test]
+    fn trailing_padding_after_eoi_is_trimmed_for_tiff_cr3_and_raf() {
+        let jpeg = make_test_jpeg(48, 32);
+        let mut padded_jpeg = jpeg.clone();
+        padded_jpeg.extend_from_slice(&[0x00, 0x00, 0xff, 0x00, 0xaa, 0xbb]);
+
+        // TIFF container with padded JPEG
+        let tiff_bytes = tiff_container(&padded_jpeg, true);
+        assert_eq!(parse_tiff(tiff_bytes).unwrap(), jpeg);
+
+        // CR3 container with padded PRVW JPEG
+        let cr3_bytes = make_cr3_container(Some(&padded_jpeg), None);
+        let cr3_extracted = read_cr3_preview(
+            &mut Cursor::new(cr3_bytes.clone()),
+            cr3_bytes.len() as u64,
+            OperationClass::Preview,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(cr3_extracted, jpeg);
+
+        // RAF container with padded JPEG
+        let raf_bytes = container(&padded_jpeg);
+        let raf_extracted = read_preview(
+            &mut Cursor::new(raf_bytes.clone()),
+            raf_bytes.len() as u64,
+            OperationClass::Preview,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(raf_extracted, jpeg);
+
+        // Truncated JPEG (missing EOI) is still rejected
+        let truncated = &jpeg[..jpeg.len() - 2];
+        assert!(parse_tiff(tiff_container(truncated, true)).is_err());
+    }
+
+    #[test]
+    fn tiff_jpeg_area_skips_ff_fill_bytes_and_standalone_markers() {
+        let mut jpeg = make_test_jpeg(72, 48);
+        // Inject repeated 0xFF fill bytes and standalone TEM (0x01) marker right after SOI.
+        jpeg.splice(2..2, [0xff, 0x01, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x00, 0x04, 0x41, 0x42]);
+        let bytes = tiff_container(&jpeg, true);
+        assert_eq!(parse_tiff(bytes).unwrap(), jpeg);
+    }
+
+    #[test]
+    fn tiff_flat_sibling_ifd_chain_beyond_depth_limit_succeeds_and_keeps_ifd0_orientation() {
+        let jpeg = make_test_jpeg(40, 30);
+        // Build 11 sibling IFDs (IFD0..IFD10, > MAX_IFD_DEPTH=8 but <= MAX_IFDS=32).
+        // IFD0 has Orientation=6; IFD1 has Orientation=3 (must not clobber IFD0); IFD10 holds the JPEG.
+        let mut bytes = Vec::from(*b"II\x2a\x00");
+        bytes.extend(8u32.to_le_bytes()); // IFD0 offset
+
+        // IFD0 (1 entry = 18 bytes, offsets 8..26) -> next = 26
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(274u16.to_le_bytes());
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(6u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(26u32.to_le_bytes());
+
+        // IFD1 (1 entry = 18 bytes, offsets 26..44) with Orientation=3 -> next = 44
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(274u16.to_le_bytes());
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(44u32.to_le_bytes());
+
+        // IFD2..IFD9 (8 empty IFDs, 6 bytes each: offsets 44..92)
+        for i in 0..8u32 {
+            let next = 44 + (i + 1) * 6;
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(next.to_le_bytes());
+        }
+        assert_eq!(bytes.len(), 92);
+
+        // IFD10 at offset 92 with preview JPEG
+        let jpeg_offset = 92u32 + 2 + 3 * 12 + 4;
+        bytes.extend(3u16.to_le_bytes());
+        for (tag, value) in [(259u16, 6u32), (513, jpeg_offset), (514, jpeg.len() as u32)] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(4u16.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(&jpeg);
+
+        let len = bytes.len() as u64;
+        let (extracted, orientation) = read_tiff_preview_details(
+            &mut Cursor::new(bytes),
+            len,
+            OperationClass::Preview,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(extracted, jpeg);
+        assert_eq!(orientation, Some(image::metadata::Orientation::Rotate90));
+    }
+
+    #[test]
+    fn cr3_parses_cmt1_orientation_and_supports_pinned_fixture() {
+        let jpeg = make_test_jpeg(64, 48);
+        // Build CMT1 TIFF payload with IFD0 Orientation = 8 (Rotate270)
+        let mut cmt1 = Vec::from(*b"II\x2a\x00");
+        cmt1.extend(8u32.to_le_bytes());
+        cmt1.extend(1u16.to_le_bytes());
+        cmt1.extend(274u16.to_le_bytes());
+        cmt1.extend(3u16.to_le_bytes());
+        cmt1.extend(1u32.to_le_bytes());
+        cmt1.extend(8u16.to_le_bytes());
+        cmt1.extend(0u16.to_le_bytes());
+        cmt1.extend(0u32.to_le_bytes());
+
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend(b"crx ");
+        ftyp_payload.extend(1u32.to_be_bytes());
+        ftyp_payload.extend(b"crx isom");
+        let mut cr3 = make_box(b"ftyp", &ftyp_payload);
+
+        let mut meta_uuid = CANON_UUID_META.to_vec();
+        meta_uuid.extend(make_box(b"CMT1", &cmt1));
+        let moov_children = make_box(b"uuid", &meta_uuid);
+        cr3.extend(make_box(b"moov", &moov_children));
+
+        let mut prvw_payload = vec![0u8; 16];
+        prvw_payload[12..16].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        prvw_payload.extend(&jpeg);
+        let mut prvw_uuid = CANON_UUID_PREVIEW.to_vec();
+        prvw_uuid.extend([0u8; 8]);
+        prvw_uuid.extend(make_box(b"PRVW", &prvw_payload));
+        cr3.extend(make_box(b"uuid", &prvw_uuid));
+
+        let len = cr3.len() as u64;
+        let (extracted, orientation) = read_cr3_preview_details(
+            &mut Cursor::new(cr3),
+            len,
+            OperationClass::Preview,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(extracted, jpeg);
+        assert_eq!(orientation, Some(image::metadata::Orientation::Rotate270));
+
+        // Also verify the committed Canon R6 CR3 fixture extracts cleanly with CMT1 orientation.
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test-corpus/fixtures/canon-r6-crop-v1.cr3");
+        let (fixture_bytes, fixture_orientation) =
+            embedded_preview(&fixture_path, OperationClass::Preview).unwrap();
+        assert!(fixture_bytes.starts_with(&[0xff, 0xd8]));
+        assert!(fixture_bytes.ends_with(&[0xff, 0xd9]));
+        assert!(fixture_orientation.is_some());
     }
 }

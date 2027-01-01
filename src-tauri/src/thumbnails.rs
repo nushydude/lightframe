@@ -1767,7 +1767,7 @@ fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, Stri
     image_resource_policy::validate_working_memory(
         raw_bounds.width,
         raw_bounds.height,
-        3,
+        4,
         2,
         &limits,
     )
@@ -1796,21 +1796,14 @@ fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, Stri
         return Err("Decoded JPEG tile is smaller than the requested crop".to_string());
     }
 
-    let decoded_tile = image::RgbImage::from_raw(decoded_width, decoded_height, tile.data)
-        .ok_or_else(|| "Decoded JPEG tile has invalid pixel data".to_string())?;
+    let decoded_tile =
+        jpeg_tile_to_dynamic_image(decoded_width, decoded_height, tile.pixel_format, tile.data)?;
     // libjpeg-turbo aligns the crop origin to an MCU boundary. The extra pixels
     // therefore precede the requested rectangle on the left/top edges.
     let extra_left = decoded_width - raw_bounds.width;
     let extra_top = decoded_height - raw_bounds.height;
-    let exact_tile = image::imageops::crop_imm(
-        &decoded_tile,
-        extra_left,
-        extra_top,
-        raw_bounds.width,
-        raw_bounds.height,
-    )
-    .to_image();
-    let mut oriented_tile = image::DynamicImage::ImageRgb8(exact_tile);
+    let mut oriented_tile =
+        decoded_tile.crop_imm(extra_left, extra_top, raw_bounds.width, raw_bounds.height);
     oriented_tile.apply_orientation(orientation);
     let oriented_tile = oriented_tile.into_rgb8();
 
@@ -1824,6 +1817,73 @@ fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, Stri
         Subsampling::S444,
     )
     .map_err(|error| format!("Failed to encode JPEG tile: {}", error))
+}
+
+fn jpeg_tile_to_dynamic_image(
+    width: u32,
+    height: u32,
+    pixel_format: libjpeg_turbo_rs::PixelFormat,
+    data: Vec<u8>,
+) -> Result<DynamicImage, String> {
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| "Decoded JPEG tile dimensions overflowed".to_string())?;
+    let expected_len = pixel_count
+        .checked_mul(pixel_format.bytes_per_pixel())
+        .ok_or_else(|| "Decoded JPEG tile buffer size overflowed".to_string())?;
+    if data.len() != expected_len {
+        return Err(format!(
+            "Decoded JPEG tile has invalid pixel data length: expected {expected_len}, got {}",
+            data.len()
+        ));
+    }
+
+    match pixel_format {
+        libjpeg_turbo_rs::PixelFormat::Rgb => image::RgbImage::from_raw(width, height, data)
+            .map(DynamicImage::ImageRgb8)
+            .ok_or_else(|| "Decoded JPEG tile has invalid RGB pixel data".to_string()),
+        libjpeg_turbo_rs::PixelFormat::Grayscale => image::GrayImage::from_raw(width, height, data)
+            .map(DynamicImage::ImageLuma8)
+            .ok_or_else(|| "Decoded JPEG tile has invalid grayscale pixel data".to_string()),
+        libjpeg_turbo_rs::PixelFormat::Cmyk => {
+            // JPEG CMYK/YCCK decoded by libjpeg-turbo uses complement form
+            // (0 = full ink, 255 = no ink): R = C * K / 255, matching libjpeg-turbo & zune-jpeg.
+            let rgb_len = pixel_count
+                .checked_mul(3)
+                .ok_or_else(|| "Decoded JPEG tile RGB buffer size overflowed".to_string())?;
+            let mut rgb = Vec::with_capacity(rgb_len);
+            for pixel in data.as_chunks::<4>().0 {
+                let k = u16::from(pixel[3]);
+                rgb.push(((u16::from(pixel[0]) * k + 127) / 255) as u8);
+                rgb.push(((u16::from(pixel[1]) * k + 127) / 255) as u8);
+                rgb.push(((u16::from(pixel[2]) * k + 127) / 255) as u8);
+            }
+            image::RgbImage::from_raw(width, height, rgb)
+                .map(DynamicImage::ImageRgb8)
+                .ok_or_else(|| "Decoded JPEG tile has invalid CMYK pixel data".to_string())
+        }
+        format => {
+            let (Some(r_off), Some(g_off), Some(b_off)) =
+                (format.red_offset(), format.green_offset(), format.blue_offset())
+            else {
+                return Err(format!("Unsupported decoded JPEG tile pixel format: {format:?}"));
+            };
+            let bpp = format.bytes_per_pixel();
+            let rgb_len = pixel_count
+                .checked_mul(3)
+                .ok_or_else(|| "Decoded JPEG tile RGB buffer size overflowed".to_string())?;
+            let mut rgb = Vec::with_capacity(rgb_len);
+            for pixel in data.chunks_exact(bpp) {
+                rgb.push(pixel[r_off]);
+                rgb.push(pixel[g_off]);
+                rgb.push(pixel[b_off]);
+            }
+            image::RgbImage::from_raw(width, height, rgb)
+                .map(DynamicImage::ImageRgb8)
+                .ok_or_else(|| "Decoded JPEG tile has invalid pixel data".to_string())
+        }
+    }
 }
 
 fn validate_jpeg_tile_scratch(source: &[u8], bounds: TileBounds) -> Result<(), String> {
@@ -4789,5 +4849,117 @@ mod tests {
         }
 
         set_tile_source_cache_limit(default_limit);
+    }
+
+    #[test]
+    fn generate_jpeg_tile_supports_grayscale_jpeg_with_unaligned_crop() {
+        let width = 64usize;
+        let height = 48usize;
+        let mut pixels = vec![0u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                // Left half dark gray (40), right half light gray (210)
+                pixels[y * width + x] = if x < 32 { 40 } else { 210 };
+            }
+        }
+        let jpeg = libjpeg_turbo_rs::compress(
+            &pixels,
+            width,
+            height,
+            libjpeg_turbo_rs::PixelFormat::Grayscale,
+            98,
+            Subsampling::S444,
+        )
+        .unwrap();
+
+        // Non-MCU-aligned crop straddling the boundary at x=32
+        let tile_bytes =
+            generate_jpeg_tile(&jpeg, TileBounds { x: 20, y: 10, width: 24, height: 20 }).unwrap();
+        let tile = image::load_from_memory(&tile_bytes).unwrap().into_rgb8();
+        assert_eq!(tile.dimensions(), (24, 20));
+        let left_px = tile.get_pixel(2, 10);
+        let right_px = tile.get_pixel(20, 10);
+        assert!(left_px[0].abs_diff(40) <= 6, "unexpected left gray pixel: {:?}", left_px);
+        assert_eq!(left_px[0], left_px[1]);
+        assert_eq!(left_px[1], left_px[2]);
+        assert!(right_px[0].abs_diff(210) <= 6, "unexpected right gray pixel: {:?}", right_px);
+        assert_eq!(right_px[0], right_px[1]);
+        assert_eq!(right_px[1], right_px[2]);
+    }
+
+    #[test]
+    fn generate_jpeg_tile_supports_cmyk_and_ycck_jpeg_without_rainbow_corruption() {
+        // Complement-form CMYK: C=255 (no cyan), M=60, Y=40, K=200 =>
+        // expected R = (255*200+127)/255 = 200, G = (60*200+127)/255 = 47, B = (40*200+127)/255 = 31
+        let width = 64usize;
+        let height = 48usize;
+        let pixels = (0..(width * height)).flat_map(|_| [255u8, 60, 40, 200]).collect::<Vec<_>>();
+        let cmyk_jpeg = libjpeg_turbo_rs::compress(
+            &pixels,
+            width,
+            height,
+            libjpeg_turbo_rs::PixelFormat::Cmyk,
+            98,
+            Subsampling::S444,
+        )
+        .unwrap();
+
+        let tile_bytes =
+            generate_jpeg_tile(&cmyk_jpeg, TileBounds { x: 12, y: 12, width: 28, height: 24 })
+                .unwrap();
+        let tile = image::load_from_memory(&tile_bytes).unwrap().into_rgb8();
+        assert_eq!(tile.dimensions(), (28, 24));
+        let px = tile.get_pixel(14, 12);
+        assert!(
+            px[0].abs_diff(200) <= 8 && px[1].abs_diff(47) <= 8 && px[2].abs_diff(31) <= 8,
+            "CMYK tile color mismatch (expected ~[200, 47, 31], got {:?})",
+            px
+        );
+
+        // Also verify genuine YCCK JPEG tile decodes cleanly and matches full decode color.
+        let ycck_jpeg = test_ycck_jpeg();
+        let full = image::load_from_memory(&ycck_jpeg).unwrap().into_rgb8();
+        let tile_bytes = generate_jpeg_tile(
+            &ycck_jpeg,
+            TileBounds { x: 0, y: 0, width: full.width().min(16), height: full.height().min(16) },
+        )
+        .unwrap();
+        let ycck_tile = image::load_from_memory(&tile_bytes).unwrap().into_rgb8();
+        assert_eq!(ycck_tile.dimensions(), (full.width().min(16), full.height().min(16)));
+        let expected_px = full.get_pixel(4, 4);
+        let actual_px = ycck_tile.get_pixel(4, 4);
+        assert!(
+            actual_px[0].abs_diff(expected_px[0]) <= 12
+                && actual_px[1].abs_diff(expected_px[1]) <= 12
+                && actual_px[2].abs_diff(expected_px[2]) <= 12,
+            "YCCK tile color mismatch: expected {:?}, got {:?}",
+            expected_px,
+            actual_px
+        );
+    }
+
+    #[test]
+    fn jpeg_tile_to_dynamic_image_rejects_mismatched_lengths_and_unsupported_formats() {
+        assert!(jpeg_tile_to_dynamic_image(
+            4,
+            4,
+            libjpeg_turbo_rs::PixelFormat::Rgb,
+            vec![0; 4 * 4 * 4]
+        )
+        .is_err());
+        assert!(jpeg_tile_to_dynamic_image(
+            4,
+            4,
+            libjpeg_turbo_rs::PixelFormat::Grayscale,
+            vec![0; 4 * 4 - 1]
+        )
+        .is_err());
+        assert!(jpeg_tile_to_dynamic_image(
+            4,
+            4,
+            libjpeg_turbo_rs::PixelFormat::Rgb565,
+            vec![0; 4 * 4 * 2]
+        )
+        .is_err());
     }
 }
