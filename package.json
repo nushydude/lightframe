@@ -38,7 +38,7 @@
     "backlog": "node scripts/backlog.mjs",
     "quality:backlog": "node scripts/backlog.mjs check",
     "test:backlog": "node --test scripts/__tests__/backlog.test.mjs",
-    "test:agent-task": "node --test scripts/__tests__/agent-task.test.mjs scripts/__tests__/run-commit-gate.test.mjs scripts/__tests__/storage-inventory.test.mjs scripts/__tests__/release-retention.test.mjs scripts/__tests__/bump-version.test.mjs",
+    "test:agent-task": "node --test scripts/__tests__/agent-task.test.mjs scripts/__tests__/run-commit-gate.test.mjs scripts/__tests__/storage-inventory.test.mjs scripts/__tests__/release-retention.test.mjs scripts/__tests__/bump-version.test.mjs scripts/__tests__/check-ipc-contract.test.mjs",
     "ci:frontend": "pnpm run quality:corpus && pnpm run quality:backlog && pnpm run test:backlog && pnpm run quality:discovery && pnpm run quality:ipc && pnpm run test:agent-task && pnpm run format:check && pnpm run lint && pnpm run test:run && pnpm run build && pnpm run quality:secondary-chunks && pnpm run quality:version && pnpm run quality:fallow-directives && pnpm run quality:audit:ci",
     "commit:gate": "node ./scripts/run-commit-gate.mjs",
     "commit:message:check": "node ./scripts/check-commit-message.mjs",
@@ -50,7 +50,6 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-cli": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",

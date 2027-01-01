@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -7,7 +8,8 @@ const rustSrcRoot = path.join(root, 'src-tauri', 'src');
 const tsSrcRoot = path.join(root, 'src');
 
 const INJECTED_TYPE_PATTERN =
-  /(?:^|[^A-Za-z0-9_])(?:AppHandle|Window|WebviewWindow|State|Request|Channel|Runtime)(?:[^A-Za-z0-9_]|$)/;
+  /(?:^|[^A-Za-z0-9_])(?:AppHandle|Window|WebviewWindow|Webview|State|Request|Channel|Runtime)(?:[^A-Za-z0-9_]|$)/;
+const OPTIONAL_TYPE_PATTERN = /^(?:(?:std|core)::option::)?Option\s*</;
 const INVOKE_CALLEES = new Set(['invoke', 'tauriInvoke', 'invokeNativeMedia']);
 
 function snakeToCamel(name) {
@@ -52,7 +54,7 @@ function splitTopLevelParams(paramList) {
   return parts;
 }
 
-function parseParamName(rawParam, keepSnakeCase) {
+function parseParam(rawParam, keepSnakeCase) {
   const cleaned = rawParam.replace(/#\[[^\]]*\]/g, '').trim();
   const colonIndex = cleaned.indexOf(':');
   if (colonIndex === -1) return null;
@@ -62,7 +64,10 @@ function parseParamName(rawParam, keepSnakeCase) {
     .trim();
   const rawType = cleaned.slice(colonIndex + 1).trim();
   if (!rawName || INJECTED_TYPE_PATTERN.test(rawType)) return null;
-  return keepSnakeCase ? rawName : snakeToCamel(rawName);
+  return {
+    name: keepSnakeCase ? rawName : snakeToCamel(rawName),
+    required: !OPTIONAL_TYPE_PATTERN.test(rawType),
+  };
 }
 
 function extractRegisteredCommands(libSource) {
@@ -81,12 +86,19 @@ function extractRegisteredCommands(libSource) {
 
 function parseParamsFromBlock(paramBlock, attrArgs) {
   const keepSnakeCase = /rename_all\s*=\s*"snake_case"/.test(attrArgs);
-  const params = new Set();
+  const all = new Set();
+  const required = new Set();
   for (const rawParam of splitTopLevelParams(paramBlock)) {
-    const paramName = parseParamName(rawParam, keepSnakeCase);
-    if (paramName) params.add(paramName);
+    const param = parseParam(rawParam, keepSnakeCase);
+    if (!param) continue;
+    all.add(param.name);
+    if (param.required) required.add(param.name);
   }
-  return params;
+  return { all, required };
+}
+
+function cloneParamSpec(spec) {
+  return { all: new Set(spec.all), required: new Set(spec.required) };
 }
 
 function extractMacroCommandTemplates(cleanSource) {
@@ -114,12 +126,12 @@ function extractMacroInvocations(cleanSource, templates, commands) {
   for (const [macroName, params] of templates) {
     const invokePattern = new RegExp(`\\b${macroName}!\\s*\\(\\s*([a-zA-Z0-9_]+)`, 'g');
     for (const match of cleanSource.matchAll(invokePattern)) {
-      commands.set(match[1], new Set(params));
+      commands.set(match[1], cloneParamSpec(params));
     }
   }
 }
 
-function extractRustCommandsFromFile(source, commands) {
+export function extractRustCommandsFromFile(source, commands = new Map()) {
   const clean = stripRustComments(source);
   const pattern =
     /#\[tauri::command(?:\(([^)]*)\))?\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*(?:<[^>]*>)?\s*\(/g;
@@ -131,6 +143,7 @@ function extractRustCommandsFromFile(source, commands) {
   }
   const templates = extractMacroCommandTemplates(clean);
   if (templates.size > 0) extractMacroInvocations(clean, templates, commands);
+  return commands;
 }
 
 async function collectFiles(directory, predicate, results = []) {
@@ -167,21 +180,154 @@ function getObjectPropertyKey(prop) {
   return null;
 }
 
-function checkPayloadKeys(argNode, commandName, expectedParams, location, errors) {
-  if (!argNode || !ts.isObjectLiteralExpression(argNode)) return;
-  for (const prop of argNode.properties) {
+function unwrapExpression(expr) {
+  let current = expr;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function collectConditionalObjectLiterals(expr, out) {
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isObjectLiteralExpression(unwrapped)) {
+    out.push(unwrapped);
+    return true;
+  }
+  if (ts.isConditionalExpression(unwrapped)) {
+    const whenTrueStatic = collectConditionalObjectLiterals(unwrapped.whenTrue, out);
+    const whenFalseStatic = collectConditionalObjectLiterals(unwrapped.whenFalse, out);
+    return whenTrueStatic && whenFalseStatic;
+  }
+  if (
+    ts.isBinaryExpression(unwrapped) &&
+    unwrapped.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+  ) {
+    return collectConditionalObjectLiterals(unwrapped.right, out);
+  }
+  return false;
+}
+
+function validateObjectKeys(objLiteral, commandName, expected, location, errors) {
+  const providedKeys = new Set();
+  let hasOpaqueSpread = false;
+
+  for (const prop of objLiteral.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      const nestedLiterals = [];
+      if (!collectConditionalObjectLiterals(prop.expression, nestedLiterals)) {
+        hasOpaqueSpread = true;
+      }
+      for (const nested of nestedLiterals) {
+        validateObjectKeys(nested, commandName, expected, location, errors);
+      }
+      continue;
+    }
     const key = getObjectPropertyKey(prop);
-    if (key !== null && !expectedParams.has(key)) {
-      const expected = [...expectedParams].sort().join(', ') || '(none)';
+    if (key === null) continue;
+    providedKeys.add(key);
+    if (!expected.all.has(key)) {
+      const expectedList = [...expected.all].sort().join(', ') || '(none)';
       errors.push(
-        `${location}: invoke('${commandName}') passes unknown key '${key}' (Rust expects: ${expected})`
+        `${location}: invoke('${commandName}') passes unknown key '${key}' (Rust expects: ${expectedList})`
+      );
+    }
+  }
+
+  return { providedKeys, hasOpaqueSpread };
+}
+
+function checkPayload(argNode, commandName, expected, location, errors) {
+  if (!argNode) {
+    if (expected.required.size > 0) {
+      const missing = [...expected.required].sort().join(', ');
+      errors.push(`${location}: invoke('${commandName}') omits required parameter(s): ${missing}`);
+    }
+    return;
+  }
+
+  const unwrapped = unwrapExpression(argNode);
+  if (!ts.isObjectLiteralExpression(unwrapped)) return;
+
+  const { providedKeys, hasOpaqueSpread } = validateObjectKeys(
+    unwrapped,
+    commandName,
+    expected,
+    location,
+    errors
+  );
+
+  if (!hasOpaqueSpread && expected.required.size > 0) {
+    const missing = [...expected.required].filter((param) => !providedKeys.has(param)).sort();
+    if (missing.length > 0) {
+      errors.push(
+        `${location}: invoke('${commandName}') is missing required parameter(s): ${missing.join(', ')}`
       );
     }
   }
 }
 
-function checkInvokeCall(node, sourceFile, relativePath, registered, rustCommands, errors) {
-  if (!ts.isCallExpression(node) || !INVOKE_CALLEES.has(getCalleeName(node.expression))) {
+function delegatesToInvoke(body, commandParamName) {
+  let found = false;
+  function walk(node) {
+    if (found) return;
+    if (ts.isCallExpression(node) && INVOKE_CALLEES.has(getCalleeName(node.expression))) {
+      const firstArg = node.arguments[0];
+      if (firstArg && ts.isIdentifier(firstArg) && firstArg.text === commandParamName) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, walk);
+  }
+  walk(body);
+  return found;
+}
+
+function isInvokeWrapperFunction(fnNode) {
+  if (!fnNode.body || fnNode.parameters.length === 0) return false;
+  const firstParam = fnNode.parameters[0].name;
+  return ts.isIdentifier(firstParam) && delegatesToInvoke(fnNode.body, firstParam.text);
+}
+
+function collectVariableWrappers(stmt, wrappers) {
+  for (const decl of stmt.declarationList.declarations) {
+    if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+    const init = decl.initializer;
+    const isFn = ts.isArrowFunction(init) || ts.isFunctionExpression(init);
+    if (isFn && isInvokeWrapperFunction(init)) {
+      wrappers.add(decl.name.text);
+    }
+  }
+}
+
+function collectLocalInvokeWrappers(sourceFile) {
+  const wrappers = new Set();
+  for (const stmt of sourceFile.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && isInvokeWrapperFunction(stmt)) {
+      wrappers.add(stmt.name.text);
+    } else if (ts.isVariableStatement(stmt)) {
+      collectVariableWrappers(stmt, wrappers);
+    }
+  }
+  return wrappers;
+}
+
+function checkInvokeCall(
+  node,
+  sourceFile,
+  relativePath,
+  registered,
+  rustCommands,
+  localWrappers,
+  errors
+) {
+  if (!ts.isCallExpression(node)) return 0;
+  const callee = getCalleeName(node.expression);
+  const isDirectInvoke = callee !== null && INVOKE_CALLEES.has(callee);
+  const isLocalWrapper =
+    ts.isIdentifier(node.expression) && localWrappers.has(node.expression.text);
+  if (!isDirectInvoke && !isLocalWrapper) {
     return 0;
   }
   const commandName = getStringLiteralValue(node.arguments[0]);
@@ -192,20 +338,29 @@ function checkInvokeCall(node, sourceFile, relativePath, registered, rustCommand
     errors.push(`${location}: command '${commandName}' is not registered in lib.rs`);
     return 1;
   }
-  const expectedParams = rustCommands.get(commandName);
-  if (expectedParams) {
-    checkPayloadKeys(node.arguments[1], commandName, expectedParams, location, errors);
+  const expected = rustCommands.get(commandName);
+  if (expected) {
+    checkPayload(node.arguments[1], commandName, expected, location, errors);
   }
   return 1;
 }
 
-function inspectTsFile(filePath, sourceText, registered, rustCommands, errors) {
+export function inspectTsFile(filePath, sourceText, registered, rustCommands, errors) {
   const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
   const relativePath = path.relative(root, filePath).replaceAll('\\', '/');
+  const localWrappers = collectLocalInvokeWrappers(sourceFile);
   let callCount = 0;
 
   function visit(node) {
-    callCount += checkInvokeCall(node, sourceFile, relativePath, registered, rustCommands, errors);
+    callCount += checkInvokeCall(
+      node,
+      sourceFile,
+      relativePath,
+      registered,
+      rustCommands,
+      localWrappers,
+      errors
+    );
     ts.forEachChild(node, visit);
   }
 
@@ -256,4 +411,6 @@ async function main() {
   );
 }
 
-await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  await main();
+}
