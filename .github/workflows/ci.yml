@@ -163,6 +163,11 @@ jobs:
         working-directory: ./src-tauri
 
       - name: Run Rust tests (Windows)
+        env:
+          # Avoid GitHub windows-2025 default %TEMP% 8.3 short alias (C:\Users\RUNNER~1\...)
+          # which diverges from dunce::canonicalize in tempdir-based authority/cache tests.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test
         working-directory: ./src-tauri
 
@@ -171,4 +176,7 @@ jobs:
 
       - name: Smoke test packaged startup
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: ./scripts/smoke/windows-launch-smoke.ps1 -ExePath ./src-tauri/target/release/lightframe.exe

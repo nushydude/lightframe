@@ -142,6 +142,10 @@ jobs:
         working-directory: ./src-tauri
 
       - name: Run Rust tests
+        env:
+          # Avoid GitHub windows-2025 default %TEMP% 8.3 short alias (C:\Users\RUNNER~1\...).
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test
         working-directory: ./src-tauri
 
@@ -234,6 +238,9 @@ jobs:
 
       - name: Smoke test built Windows release binary
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: ./scripts/smoke/windows-launch-smoke.ps1 -ExePath ./src-tauri/target/release/lightframe.exe
 
       - name: Generate and upload SHA256SUMS.txt
