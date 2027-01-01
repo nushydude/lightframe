@@ -216,8 +216,10 @@ fn resolve_min_level(env_override: Option<&str>) -> Level {
     }
 }
 
-#[cfg(not(test))]
-fn default_pre_setup_log_dir() -> Option<PathBuf> {
+fn resolve_pre_setup_log_dir(isolated_data_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = isolated_data_dir {
+        return Some(dir.join("logs"));
+    }
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
@@ -233,6 +235,11 @@ fn default_pre_setup_log_dir() -> Option<PathBuf> {
             PathBuf::from(home).join(".local").join("share").join("com.lightframe.app").join("logs")
         })
     }
+}
+
+#[cfg(not(test))]
+fn default_pre_setup_log_dir() -> Option<PathBuf> {
+    resolve_pre_setup_log_dir(crate::resolve_isolated_data_dir_from_env())
 }
 
 #[cfg(not(test))]
@@ -1741,5 +1748,11 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("alice")));
         assert!(!lines.iter().any(|l| l.contains("dropped-61st-event")));
         assert!(lines.last().unwrap().contains("accepted-after-window"));
+    }
+
+    #[test]
+    fn resolve_pre_setup_log_dir_prefers_isolated_data_dir() {
+        let isolated = std::env::temp_dir().join("lightframe-isolated-log-test");
+        assert_eq!(resolve_pre_setup_log_dir(Some(isolated.clone())), Some(isolated.join("logs")));
     }
 }

@@ -439,6 +439,25 @@ describe('settingsFromRust', () => {
       { folderPath: 'invalid', markedPaths: [], updatedAt: 0 },
     ]);
   });
+
+  it('deduplicates marked paths in O(N) and enforces 12-folder / 5000-path read caps', () => {
+    const rawFolders = Array.from({ length: 15 }, (_, folderIdx) => ({
+      folder_path: `C:/Folder-${folderIdx}`,
+      marked_paths: Array.from({ length: 5010 }, (_, pathIdx) =>
+        pathIdx === 1
+          ? `c:\\folder-${folderIdx}\\img-0.jpg`
+          : `C:/Folder-${folderIdx}/img-${pathIdx}.jpg`
+      ),
+      updated_at: folderIdx,
+    }));
+
+    const parsed = settingsFromRust({ persisted_marked_folders: rawFolders });
+    expect(parsed.persistedMarkedFolders).toHaveLength(12);
+    expect(parsed.persistedMarkedFolders[0].markedPaths).toHaveLength(5000);
+    // Duplicate case/separator entry at index 1 was dropped while preserving first occurrence.
+    expect(parsed.persistedMarkedFolders[0].markedPaths[0]).toBe('C:/Folder-0/img-0.jpg');
+    expect(parsed.persistedMarkedFolders[0].markedPaths[1]).toBe('C:/Folder-0/img-2.jpg');
+  });
 });
 
 describe('rememberRecentFolder', () => {

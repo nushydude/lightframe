@@ -12,6 +12,7 @@ const requiredModules = [
   'src/components/ExifPanel.tsx',
   'src/components/QualityExportMenu.tsx',
   'src/components/EditQueuePanel.tsx',
+  'src/components/ViewerAnalysisHud.tsx',
 ];
 
 const missing = requiredModules.filter((module) => !manifest[module]);

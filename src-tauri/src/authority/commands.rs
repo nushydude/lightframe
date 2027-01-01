@@ -723,10 +723,13 @@ async fn best_effort_sync_xmp_sidecars(
     op: Operation,
     updates: Vec<(PathBuf, u8, bool)>,
 ) {
+    if legacy::cached_sync_curation_to_xmp_sidecar() == Some(false) {
+        return;
+    }
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        let enabled = legacy::read_settings_sync(&app)
-            .map(|s| s.sync_curation_to_xmp_sidecar)
-            .unwrap_or(false);
+        let enabled = legacy::cached_sync_curation_to_xmp_sidecar().unwrap_or_else(|| {
+            legacy::cached_settings(&app).map(|s| s.sync_curation_to_xmp_sidecar).unwrap_or(false)
+        });
         if !enabled {
             return;
         }

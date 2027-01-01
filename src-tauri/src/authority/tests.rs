@@ -1272,3 +1272,77 @@ fn session_image_resolves_single_record_for_secondary_and_fails_closed() {
         "AUTHORITY_SESSION_EXPIRED"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn path_key_normalizes_windows_verbatim_disk_and_unc_prefixes_while_preserving_volumes() {
+    let standard = Path::new(r"C:\Photos\LongFolder\Image.PNG");
+    let verbatim = Path::new(r"\\?\C:\Photos\LongFolder\Image.PNG");
+    assert_eq!(path_key(standard), path_key(verbatim));
+
+    let root = Path::new(r"C:\Photos\LongFolder");
+    let long_file = format!(r"\\?\C:\Photos\LongFolder\{}.png", "x".repeat(260));
+    assert!(long_file.len() >= 260);
+    assert!(contained(root, Path::new(&long_file)));
+
+    let unc = Path::new(r"\\MediaServer\Share\Album\Photo.jpg");
+    let verbatim_unc = Path::new(r"\\?\UNC\MediaServer\Share\Album\Photo.jpg");
+    assert_eq!(path_key(unc), path_key(verbatim_unc));
+    assert!(contained(Path::new(r"\\mediaserver\share\album"), verbatim_unc));
+
+    // Device volume GUID paths must stay distinct from disk/UNC paths.
+    let volume = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Photo.jpg");
+    assert_ne!(
+        path_key(volume),
+        path_key(Path::new(r"Volume{01234567-89ab-cdef-0123-456789abcdef}\Photo.jpg"))
+    );
+}
+
+#[test]
+fn begin_revoke_window_does_not_block_on_active_operation_lease_and_rejects_new_operations() {
+    use std::sync::mpsc;
+
+    let root = tempdir().unwrap();
+    image(root.path(), "alpha.png");
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+    let pending_open_gen = state.begin_open("main").unwrap();
+
+    // Hold an operation.read() lease on a background thread (simulating a long codec decode).
+    let (lease_acquired_tx, lease_acquired_rx) = mpsc::channel();
+    let (release_lease_tx, release_lease_rx) = mpsc::channel();
+    let worker_state = state.clone();
+    let worker = std::thread::spawn(move || {
+        let _guard = worker_state.operation.read().unwrap();
+        lease_acquired_tx.send(()).unwrap();
+        release_lease_rx.recv().unwrap();
+    });
+    lease_acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // begin_revoke_window must return immediately even while operation.read() is held,
+    // and must immediately reject new operations and superseded opens.
+    state.begin_revoke_window("main");
+    assert_eq!(
+        state.snapshot("main", &opened.session_id, false).unwrap_err(),
+        "AUTHORITY_SESSION_EXPIRED"
+    );
+    assert_eq!(
+        state.open_at("main", root.path(), true, None, pending_open_gen).unwrap_err(),
+        "AUTHORITY_OPEN_SUPERSEDED"
+    );
+
+    // Background drain completes once the in-flight lease releases.
+    let (drained_tx, drained_rx) = mpsc::channel();
+    let drain_state = state.clone();
+    let drain_thread = std::thread::spawn(move || {
+        drain_state.drain_operations();
+        drained_tx.send(()).unwrap();
+    });
+    assert!(drained_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+    release_lease_tx.send(()).unwrap();
+    worker.join().unwrap();
+    drained_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drain_thread.join().unwrap();
+}
