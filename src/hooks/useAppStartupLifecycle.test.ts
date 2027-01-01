@@ -45,7 +45,6 @@ const nativeSnapshot: FolderSessionSnapshot = {
 };
 
 const mocks = vi.hoisted(() => ({
-  getMatches: vi.fn(),
   takeStartupSession: vi.fn(),
   listen: vi.fn(),
   show: vi.fn(),
@@ -54,7 +53,6 @@ const mocks = vi.hoisted(() => ({
   setError: vi.fn(),
 }));
 
-vi.mock('@tauri-apps/plugin-cli', () => ({ getMatches: mocks.getMatches }));
 vi.mock(import('../services/folderSession'), async (original) => ({
   ...(await original()),
   takeStartupSession: mocks.takeStartupSession,
@@ -78,7 +76,6 @@ describe('useAppStartupLifecycle', () => {
     useViewerStore.getState().reset();
     vi.clearAllMocks();
     vi.mocked(invoke).mockResolvedValue({});
-    mocks.getMatches.mockResolvedValue({ args: { file: null, folder: null } });
     mocks.takeStartupSession.mockResolvedValue(null);
     mocks.listen.mockResolvedValue(vi.fn());
     mocks.loadSettings.mockResolvedValue(undefined);
@@ -101,11 +98,9 @@ describe('useAppStartupLifecycle', () => {
     await waitFor(() => expect(mocks.loadSettings).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
     expect(mocks.takeStartupSession).toHaveBeenCalledTimes(1);
-    expect(mocks.getMatches).not.toHaveBeenCalled();
   });
 
   it('installs backend startup identities without granting renderer CLI paths', async () => {
-    mocks.getMatches.mockResolvedValue({ args: { file: { value: 'C:/secret.png' } } });
     mocks.takeStartupSession.mockResolvedValue({
       sessionId: 'startup',
       folderPath: 'C:/Images',
@@ -137,7 +132,6 @@ describe('useAppStartupLifecycle', () => {
       sessionId: 'startup',
       currentImagePath: 'C:/Images/a.png',
     });
-    expect(mocks.getMatches).not.toHaveBeenCalled();
   });
 
   it.each(['success', 'error'] as const)(

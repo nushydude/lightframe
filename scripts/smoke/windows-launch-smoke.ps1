@@ -1,6 +1,7 @@
 param(
   [string]$ExePath = "src-tauri/target/release/lightframe.exe",
-  [int]$TimeoutSeconds = 15,
+  [string]$FixturePath = "test-corpus/fixtures/geometry-v1.jpg",
+  [int]$TimeoutSeconds = 20,
   [switch]$AllowExistingLightFrame
 )
 
@@ -44,26 +45,49 @@ function Format-CrashEvent {
   return $Event.TimeCreated.ToString("o") + " " + $Event.ProviderName + ": " + $message
 }
 
+function Remove-IsolatedRoot {
+  param([string]$Path)
+
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+    return
+  }
+
+  for ($attempt = 1; $attempt -le 5; $attempt += 1) {
+    try {
+      Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+      return
+    } catch {
+      if ($attempt -eq 5) {
+        Write-Warning "Failed to fully remove isolated smoke directory '$Path': $($_.Exception.Message)"
+        return
+      }
+      Start-Sleep -Milliseconds 300
+    }
+  }
+}
+
 $resolvedExePath = Resolve-SmokePath $ExePath
+$resolvedFixturePath = Resolve-SmokePath $FixturePath
+$expectedFixtureName = [System.IO.Path]::GetFileName($resolvedFixturePath)
+
 $existing = @(Get-Process -Name "lightframe" -ErrorAction SilentlyContinue)
 if ($existing.Count -gt 0 -and -not $AllowExistingLightFrame) {
   $ids = ($existing | ForEach-Object { $_.Id }) -join ", "
   throw "LightFrame is already running (PID $ids). Close it or rerun with -AllowExistingLightFrame."
 }
 
-$appConfigDir = Join-Path $env:APPDATA "com.lightframe.app"
-$settingsPath = Join-Path $appConfigDir "settings.json"
-$backupPath = $null
-$hadSettings = Test-Path -LiteralPath $settingsPath
+$isolatedRoot = Join-Path ([System.IO.Path]::GetTempPath()) "lightframe-smoke-$([guid]::NewGuid().ToString('N'))"
+$isolatedDataDir = Join-Path $isolatedRoot "data"
+$isolatedAppData = Join-Path $isolatedRoot "AppData"
+$isolatedLocalAppData = Join-Path $isolatedRoot "LocalAppData"
+$isolatedTemp = Join-Path $isolatedRoot "Temp"
+$isolatedWebView2 = Join-Path $isolatedRoot "WebView2UserData"
+$settingsPath = Join-Path $isolatedDataDir "settings.json"
 $process = $null
 $startedAt = Get-Date
 
 try {
-  New-Item -ItemType Directory -Force -Path $appConfigDir | Out-Null
-  if ($hadSettings) {
-    $backupPath = "$settingsPath.smoke-backup-$($startedAt.ToString('yyyyMMddHHmmssfff'))"
-    Copy-Item -LiteralPath $settingsPath -Destination $backupPath -Force
-  }
+  New-Item -ItemType Directory -Force -Path $isolatedDataDir, $isolatedAppData, $isolatedLocalAppData, $isolatedTemp, $isolatedWebView2 | Out-Null
 
   $seedSettings = [ordered]@{
     theme = "dark"
@@ -99,8 +123,23 @@ try {
   $utf8NoBom = New-Object System.Text.UTF8Encoding $false
   [System.IO.File]::WriteAllText($settingsPath, $settingsJson, $utf8NoBom)
 
-  Write-Host "Launching $resolvedExePath"
-  $process = Start-Process -FilePath $resolvedExePath -PassThru
+  Write-Host "Launching $resolvedExePath with fixture $resolvedFixturePath (isolated root: $isolatedRoot)"
+  $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+  $startInfo.FileName = $resolvedExePath
+  $startInfo.Arguments = "`"$resolvedFixturePath`""
+  $startInfo.UseShellExecute = $false
+  $startInfo.EnvironmentVariables["LIGHTFRAME_ISOLATED_DATA_DIR"] = $isolatedDataDir
+  $startInfo.EnvironmentVariables["APPDATA"] = $isolatedAppData
+  $startInfo.EnvironmentVariables["LOCALAPPDATA"] = $isolatedLocalAppData
+  $startInfo.EnvironmentVariables["TEMP"] = $isolatedTemp
+  $startInfo.EnvironmentVariables["TMP"] = $isolatedTemp
+  $startInfo.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $isolatedWebView2
+
+  $process = [System.Diagnostics.Process]::Start($startInfo)
+  if (-not $process) {
+    throw "Failed to start LightFrame process at $resolvedExePath."
+  }
+
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   $lastTitle = ""
   $lastHandle = [IntPtr]::Zero
@@ -119,7 +158,11 @@ try {
 
     $lastHandle = $process.MainWindowHandle
     $lastTitle = $process.MainWindowTitle
-    if ($lastHandle -ne [IntPtr]::Zero -and $lastTitle -like "LightFrame*") {
+    if (
+      $lastHandle -ne [IntPtr]::Zero -and
+      $lastTitle -like "*$expectedFixtureName*" -and
+      $lastTitle -like "*LightFrame*"
+    ) {
       if (-not $process.Responding) {
         throw "LightFrame opened a main window but it is not responding."
       }
@@ -137,15 +180,28 @@ try {
     Start-Sleep -Milliseconds 250
   }
 
-  throw "Timed out after $TimeoutSeconds seconds waiting for LightFrame to show a main window. Last HWND: $lastHandle, title: '$lastTitle'."
+  throw "Timed out after $TimeoutSeconds seconds waiting for LightFrame to open '$expectedFixtureName' via WebView2/IPC. Last HWND: $lastHandle, title: '$lastTitle'."
 } finally {
-  if ($process -and -not $process.HasExited) {
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+  if ($process) {
+    if (-not $process.HasExited) {
+      try {
+        if ($process.CloseMainWindow()) {
+          [void]$process.WaitForExit(3000)
+        }
+      } catch {
+        # Fall back to forced termination below.
+      }
+    }
+    if (-not $process.HasExited) {
+      Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+      try {
+        [void]$process.WaitForExit(3000)
+      } catch {
+        # Ignore wait errors on forced process exit.
+      }
+    }
+    $process.Dispose()
   }
 
-  if ($backupPath -and (Test-Path -LiteralPath $backupPath)) {
-    Move-Item -LiteralPath $backupPath -Destination $settingsPath -Force
-  } elseif (-not $hadSettings -and (Test-Path -LiteralPath $settingsPath)) {
-    Remove-Item -LiteralPath $settingsPath -Force
-  }
+  Remove-IsolatedRoot -Path $isolatedRoot
 }
