@@ -2,14 +2,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSettingsStore } from './settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
 
-const { readSettingsMock, writeSettingsMock } = vi.hoisted(() => ({
+const { readSettingsMock, writeSettingsMock, writeMarkedSelectionsMock } = vi.hoisted(() => ({
   readSettingsMock: vi.fn(),
   writeSettingsMock: vi.fn(),
+  writeMarkedSelectionsMock: vi.fn(),
 }));
 
 vi.mock('../services/tauriCommands', () => ({
   readSettings: readSettingsMock,
   writeSettings: writeSettingsMock,
+  writeMarkedSelections: writeMarkedSelectionsMock,
 }));
 
 describe('settingsStore', () => {
@@ -267,5 +269,137 @@ describe('settingsStore', () => {
     expect(useSettingsStore.getState().saveStatus).toBe('idle');
     expect(useSettingsStore.getState().saveError).toBeNull();
     expect(useSettingsStore.getState().settings.theme).toBe('light');
+  });
+
+  it('coalesces multiple queued writes while an IPC write is in flight into a single trailing write', async () => {
+    let releaseFirstWrite!: () => void;
+    writeSettingsMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseFirstWrite = resolve;
+          })
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const p1 = useSettingsStore.getState().updateSettings({ windowWidth: 1000 });
+    await vi.waitFor(() => expect(writeSettingsMock).toHaveBeenCalledTimes(1));
+
+    const p2 = useSettingsStore.getState().updateSettings({ windowWidth: 1100 });
+    const p3 = useSettingsStore.getState().updateSettings({ windowWidth: 1200 });
+    const p4 = useSettingsStore.getState().updateSettings({ windowWidth: 1300, theme: 'light' });
+
+    releaseFirstWrite();
+    await expect(Promise.all([p1, p2, p3, p4])).resolves.toEqual([true, true, true, true]);
+
+    expect(writeSettingsMock).toHaveBeenCalledTimes(2);
+    expect(writeSettingsMock).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ windowWidth: 1300, theme: 'light' })
+    );
+    expect(useSettingsStore.getState().saveStatus).toBe('idle');
+  });
+
+  it('routes marked-folder updates to writeMarkedSelections without rewriting settings.json', async () => {
+    writeMarkedSelectionsMock.mockResolvedValueOnce(undefined);
+    writeSettingsMock.mockResolvedValueOnce(undefined);
+
+    const folders = [{ folderPath: 'C:/Photos', markedPaths: ['C:/Photos/a.jpg'], updatedAt: 10 }];
+    await expect(
+      useSettingsStore.getState().updateSettings({ persistedMarkedFolders: folders })
+    ).resolves.toBe(true);
+
+    expect(writeMarkedSelectionsMock).toHaveBeenCalledTimes(1);
+    expect(writeMarkedSelectionsMock).toHaveBeenCalledWith(folders);
+    expect(writeSettingsMock).not.toHaveBeenCalled();
+
+    await expect(useSettingsStore.getState().updateSettings({ theme: 'light' })).resolves.toBe(
+      true
+    );
+    expect(writeSettingsMock).toHaveBeenCalledTimes(1);
+    expect(writeMarkedSelectionsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains markedSelectionsDirty when marked write #1 resolves before coalesced write #2 rejects', async () => {
+    let releaseFirstMarked!: () => void;
+    writeMarkedSelectionsMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseFirstMarked = resolve;
+          })
+      )
+      .mockRejectedValueOnce(new Error('marked disk error'))
+      .mockResolvedValueOnce(undefined);
+
+    const folders1 = [{ folderPath: 'C:/Photos', markedPaths: ['C:/Photos/a.jpg'], updatedAt: 10 }];
+    const folders2 = [
+      {
+        folderPath: 'C:/Photos',
+        markedPaths: ['C:/Photos/a.jpg', 'C:/Photos/b.jpg'],
+        updatedAt: 20,
+      },
+    ];
+
+    const first = useSettingsStore.getState().updateSettings({ persistedMarkedFolders: folders1 });
+    await vi.waitFor(() => expect(writeMarkedSelectionsMock).toHaveBeenCalledTimes(1));
+
+    const second = useSettingsStore.getState().updateSettings({ persistedMarkedFolders: folders2 });
+    releaseFirstMarked();
+
+    await expect(first).resolves.toBe(true);
+    await expect(second).resolves.toBe(false);
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('marked disk error');
+
+    await expect(useSettingsStore.getState().retrySaveSettings()).resolves.toBe(true);
+    expect(writeMarkedSelectionsMock).toHaveBeenCalledTimes(3);
+    expect(writeMarkedSelectionsMock).toHaveBeenLastCalledWith(folders2);
+    expect(useSettingsStore.getState().saveStatus).toBe('idle');
+    expect(useSettingsStore.getState().saveError).toBeNull();
+  });
+
+  it('preserves active saveError across independent core and marked-selections stores', async () => {
+    // 1) Core write fails, then marked write succeeds -> core error must remain active.
+    writeSettingsMock.mockRejectedValueOnce(new Error('settings.json locked'));
+    writeMarkedSelectionsMock.mockResolvedValueOnce(undefined);
+
+    await expect(useSettingsStore.getState().updateSettings({ theme: 'light' })).resolves.toBe(
+      false
+    );
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('settings.json locked');
+
+    const folders = [{ folderPath: 'C:/Photos', markedPaths: ['C:/Photos/a.jpg'], updatedAt: 10 }];
+    await expect(
+      useSettingsStore.getState().updateSettings({ persistedMarkedFolders: folders })
+    ).resolves.toBe(true);
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('settings.json locked');
+
+    // Retrying core clears the error.
+    writeSettingsMock.mockResolvedValueOnce(undefined);
+    await expect(useSettingsStore.getState().retrySaveSettings()).resolves.toBe(true);
+    expect(useSettingsStore.getState().saveStatus).toBe('idle');
+    expect(useSettingsStore.getState().saveError).toBeNull();
+
+    // 2) Vice versa: marked write fails, then core write succeeds -> marked error remains active.
+    writeMarkedSelectionsMock.mockRejectedValueOnce(new Error('marked-selections locked'));
+    writeSettingsMock.mockResolvedValueOnce(undefined);
+
+    await expect(
+      useSettingsStore.getState().updateSettings({ persistedMarkedFolders: [] })
+    ).resolves.toBe(false);
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('marked-selections locked');
+
+    await expect(useSettingsStore.getState().updateSettings({ theme: 'dark' })).resolves.toBe(true);
+    expect(useSettingsStore.getState().saveStatus).toBe('error');
+    expect(useSettingsStore.getState().saveError).toBe('marked-selections locked');
+
+    writeMarkedSelectionsMock.mockResolvedValueOnce(undefined);
+    await expect(useSettingsStore.getState().retrySaveSettings()).resolves.toBe(true);
+    expect(useSettingsStore.getState().saveStatus).toBe('idle');
+    expect(useSettingsStore.getState().saveError).toBeNull();
   });
 });

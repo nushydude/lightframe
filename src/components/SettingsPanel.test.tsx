@@ -303,4 +303,53 @@ describe('SettingsPanel', () => {
     getAiStatusSpy.mockRestore();
     openLogsSpy.mockRestore();
   });
+
+  it('renders human-readable labels for folderIndex and tempFallback generated cache buckets', async () => {
+    const getCodecHealthSpy = vi.spyOn(tauriCommands, 'getCodecHealth').mockResolvedValue({
+      platform: 'windows',
+      entries: [],
+      generatedCache: {
+        buckets: [
+          { scope: 'folderIndex', path: 'C:/cache/folder-index', fileCount: 12, sizeBytes: 4096 },
+          { scope: 'tempFallback', path: 'C:/temp/fallback', fileCount: 3, sizeBytes: 2048 },
+        ],
+        totalFileCount: 15,
+        totalSizeBytes: 6144,
+        rawNativeFailureCount: 0,
+      },
+      runtimeStats: {
+        nativePreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+        rustPreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+        placeholderPreviewTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+        nativeTileTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+        rustTileTiming: { sampleCount: 0, totalMs: 0, maxMs: 0 },
+        thumbnailCacheHits: 0,
+        previewCacheHits: 0,
+        tileCacheHits: 0,
+        nativeThumbnailGenerations: 0,
+        nativePreviewGenerations: 0,
+        rustThumbnailGenerations: 0,
+        rustPreviewGenerations: 0,
+        jpegReducedThumbnailDecodes: 0,
+        jpegReducedPreviewDecodes: 0,
+        jpegFullDecodes: 0,
+        jpegFallbackDecodes: 0,
+        jpegReducedMaxOutputWidth: 0,
+        jpegReducedMaxOutputHeight: 0,
+        jpegFullMaxOutputWidth: 0,
+        jpegFullMaxOutputHeight: 0,
+        placeholderThumbnailGenerations: 0,
+        placeholderPreviewGenerations: 0,
+        tileGenerations: 0,
+        resourcePolicyRejections: 0,
+      },
+    });
+
+    render(<SettingsPanel />);
+
+    expect(await screen.findByText('Folder Index')).toBeInTheDocument();
+    expect(await screen.findByText('Temp Fallback')).toBeInTheDocument();
+
+    getCodecHealthSpy.mockRestore();
+  });
 });

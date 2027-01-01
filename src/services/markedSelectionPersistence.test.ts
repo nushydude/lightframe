@@ -159,4 +159,26 @@ describe('markedSelectionPersistence', () => {
       settings.persistedMarkedFolders
     );
   });
+
+  it('does not rewrite or bump updatedAt when an unchanged folder is at index 1..11', () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      persistedMarkedFolders: [
+        {
+          folderPath: 'C:/Recent',
+          markedPaths: ['C:/Recent/r.jpg'],
+          updatedAt: 20,
+        },
+        {
+          folderPath: 'C:/Older',
+          markedPaths: ['C:/Older/a.jpg', 'C:/Older/b.jpg'],
+          updatedAt: 10,
+        },
+      ],
+    };
+
+    expect(
+      updatePersistedMarkedFolders(settings, 'C:/Older', ['C:/Older/b.jpg', 'C:/Older/a.jpg'])
+    ).toBe(settings.persistedMarkedFolders);
+  });
 });

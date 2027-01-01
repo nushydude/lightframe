@@ -4,7 +4,7 @@ import path from 'node:path';
 import eslintConfig from '../eslint.config.js';
 
 const root = path.resolve(import.meta.dirname, '..');
-const requiredPatterns = ['.worktrees', '.agent/runtime'];
+const requiredPatterns = ['.worktrees', '.agent/runtime', '.agent/scratch'];
 
 function assertCoversPatterns(label, entries) {
   for (const pattern of requiredPatterns) {

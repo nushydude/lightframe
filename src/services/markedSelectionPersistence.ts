@@ -1,8 +1,10 @@
-import type { AppSettings, PersistedMarkedFolder } from '../types/settings';
+import {
+  MAX_MARKED_PATHS_PER_FOLDER,
+  MAX_PERSISTED_MARKED_FOLDERS,
+  type AppSettings,
+  type PersistedMarkedFolder,
+} from '../types/settings';
 import { resolvePersistedFolderPath, resolvePersistedImagePath } from './folderSession';
-
-const MAX_PERSISTED_MARKED_FOLDERS = 12;
-const MAX_MARKED_PATHS_PER_FOLDER = 5000;
 
 function normalizePathKey(path: string): string {
   return resolvePersistedFolderPath(path) ?? path;
@@ -81,6 +83,24 @@ export function updatePersistedMarkedFolders(
 
   const normalizedFolderPath = normalizePathKey(trimmedFolderPath);
   const sanitizedMarkedPaths = sanitizeMarkedPaths(markedPaths);
+
+  // Avoid rewriting disk solely to bump `updatedAt` or reorder when the folder's
+  // persisted `markedPaths` set is unchanged (even if stored at index 1..11).
+  if (sanitizedMarkedPaths.length > 0) {
+    const matchingEntries = settings.persistedMarkedFolders.filter(
+      (folder) => normalizePathKey(folder.folderPath) === normalizedFolderPath
+    );
+    if (matchingEntries.length === 1) {
+      const existing = matchingEntries[0];
+      if (existing.markedPaths.length === sanitizedMarkedPaths.length) {
+        const existingSet = new Set(existing.markedPaths);
+        if (sanitizedMarkedPaths.every((path) => existingSet.has(path))) {
+          return settings.persistedMarkedFolders;
+        }
+      }
+    }
+  }
+
   const remainingFolders = settings.persistedMarkedFolders.filter(
     (folder) => normalizePathKey(folder.folderPath) !== normalizedFolderPath
   );
@@ -96,20 +116,6 @@ export function updatePersistedMarkedFolders(
           },
           ...remainingFolders,
         ].slice(0, MAX_PERSISTED_MARKED_FOLDERS);
-
-  if (
-    sanitizedMarkedPaths.length > 0 &&
-    settings.persistedMarkedFolders.length > 0 &&
-    normalizePathKey(settings.persistedMarkedFolders[0].folderPath) === normalizedFolderPath
-  ) {
-    const current = settings.persistedMarkedFolders[0];
-    if (
-      current.markedPaths.length === sanitizedMarkedPaths.length &&
-      current.markedPaths.every((path, index) => path === sanitizedMarkedPaths[index])
-    ) {
-      return settings.persistedMarkedFolders;
-    }
-  }
 
   return selectionsEqual(settings.persistedMarkedFolders, nextFolders)
     ? settings.persistedMarkedFolders

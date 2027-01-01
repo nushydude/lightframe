@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Serialize, Clone)]
 pub struct ExifData {
@@ -22,6 +22,13 @@ const MAX_XMP_SIDECAR_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_EMBEDDED_METADATA_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TIFF_IFD_ENTRIES: usize = 4_096;
 const MAX_TIFF_IFDS: usize = 8;
+const MAX_ISO_BOXES: usize = 512;
+const CANON_CR3_META_UUID: [u8; 16] = [
+    0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
+];
+const CANON_CR3_PREVIEW_UUID: [u8; 16] = [
+    0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
+];
 
 fn policy_error(error: image_resource_policy::ResourcePolicyError) -> String {
     image_resource_policy::record_rejection(OperationClass::MetadataOnly);
@@ -157,6 +164,8 @@ impl<R: Read + Seek> BoundedTiffSource<R> {
 struct TiffCompactor {
     source: BoundedTiffSource,
     endian: TiffEndian,
+    is_rw2: bool,
+    rw2_jpg_from_raw: Option<(u64, u64)>,
     output: Vec<u8>,
     ifd_offsets: HashMap<u32, u32>,
     active_ifds: std::collections::HashSet<u32>,
@@ -172,15 +181,28 @@ impl TiffCompactor {
             b"MM" => TiffEndian::Big,
             _ => return Err(TiffCompactError::Invalid("invalid TIFF byte order")),
         };
-        if endian.u16(&header[2..4]) != 42 {
+        let magic = endian.u16(&header[2..4]);
+        let supported_magic = match endian {
+            TiffEndian::Little => matches!(magic, 42 | 0x4f52 | 0x5352 | 0x0055),
+            TiffEndian::Big => magic == 42,
+        };
+        if !supported_magic {
             return Err(TiffCompactError::Invalid("unsupported TIFF header"));
         }
+        let is_rw2 = matches!(endian, TiffEndian::Little) && magic == 0x0055;
         let first_ifd = endian.u32(&header[4..8]);
         let mut output = header;
+        let normalized_magic = match endian {
+            TiffEndian::Little => 42u16.to_le_bytes(),
+            TiffEndian::Big => 42u16.to_be_bytes(),
+        };
+        output[2..4].copy_from_slice(&normalized_magic);
         output[4..8].copy_from_slice(&[0; 4]);
         let mut compactor = Self {
             source,
             endian,
+            is_rw2,
+            rw2_jpg_from_raw: None,
             output,
             ifd_offsets: HashMap::new(),
             active_ifds: std::collections::HashSet::new(),
@@ -257,6 +279,17 @@ impl TiffCompactor {
 
             let original_value_offset =
                 self.endian.u32(&original_block[entry_offset + 8..entry_offset + 12]);
+            if self.is_rw2 && self.ifd_count == 1 && tag == 0x002e && typ == 7 {
+                let start = u64::from(original_value_offset);
+                self.source.check_range(start, value_length)?;
+                let end = start.checked_add(value_length).ok_or(TiffCompactError::Offset)?;
+                self.rw2_jpg_from_raw = Some((start, end));
+                // Omit the multi-megabyte embedded JPEG payload from the compacted TIFF
+                // so it never blows the 8 MiB metadata budget; we scan its APP1 EXIF directly.
+                self.output[output_entry + 4..output_entry + 8].copy_from_slice(&[0; 4]);
+                self.output[output_entry + 8..output_entry + 12].copy_from_slice(&[0; 4]);
+                continue;
+            }
             let value = self.source.read_at(
                 u64::from(original_value_offset),
                 usize::try_from(value_length).map_err(|_| TiffCompactError::Budget)?,
@@ -301,22 +334,23 @@ fn tiff_type_size(typ: u16) -> Option<u64> {
 }
 
 fn is_tiff_ifd_pointer(tag: u16, typ: u16, count: u32) -> bool {
-    typ == 4 && count == 1 && matches!(tag, 0x8769 | 0x8825 | 0xa005)
+    matches!(typ, 4 | 13) && count == 1 && matches!(tag, 0x8769 | 0x8825 | 0xa005)
 }
 
 // The EXIF parser revisits shared child IFDs for every incoming pointer. Bound
 // that expanded traversal, not just the number of unique source IFDs. Apply this
 // equally to compact TIFFs and TIFF payloads extracted from image containers.
 fn with_admitted_tiff<T>(
-    bytes: Vec<u8>,
+    mut bytes: Vec<u8>,
     parse: impl FnOnce(Vec<u8>) -> Result<T, String>,
 ) -> Result<T, String> {
-    fn admit(bytes: &[u8]) -> Result<(), TiffCompactError> {
+    fn admit(bytes: &[u8]) -> Result<(TiffEndian, Vec<usize>), TiffCompactError> {
         struct Walk<'a> {
             bytes: &'a [u8],
             endian: TiffEndian,
             entries: usize,
             expanded_bytes: u64,
+            type13_pointers: Vec<usize>,
         }
         impl Walk<'_> {
             fn range(&self, offset: usize, length: usize) -> Result<&[u8], TiffCompactError> {
@@ -334,7 +368,8 @@ fn with_admitted_tiff<T>(
                 // At most three context levels: TIFF -> Exif -> Interop;
                 // GPS is a leaf. Match kamadak-exif's context-sensitive tags.
                 for index in 0..count {
-                    let entry = self.range(offset + 2 + index * 12, 12)?;
+                    let entry_offset = offset + 2 + index * 12;
+                    let entry = self.range(entry_offset, 12)?;
                     let tag = self.endian.u16(entry);
                     let typ = self.endian.u16(&entry[2..]);
                     let units = self.endian.u32(&entry[4..]);
@@ -375,10 +410,13 @@ fn with_admitted_tiff<T>(
                         _ => None,
                     };
                     if let Some(child_context) = child_context {
-                        if typ != 4 || units != 1 {
+                        if !matches!(typ, 4 | 13) || units != 1 {
                             return Err(TiffCompactError::Invalid(
                                 "invalid TIFF structural pointer",
                             ));
+                        }
+                        if typ == 13 {
+                            self.type13_pointers.push(entry_offset + 2);
                         }
                         if self.ifd(value_offset as usize, child_context)? != 0 {
                             return Err(TiffCompactError::Invalid("unexpected child TIFF chain"));
@@ -402,29 +440,40 @@ fn with_admitted_tiff<T>(
         if endian.u16(&bytes[2..]) != 42 {
             return Err(TiffCompactError::Invalid("unsupported TIFF header"));
         }
-        let mut walk = Walk { bytes, endian, entries: 0, expanded_bytes: 0 };
+        let mut walk =
+            Walk { bytes, endian, entries: 0, expanded_bytes: 0, type13_pointers: Vec::new() };
         let mut offset = endian.u32(&bytes[4..]);
         for _ in 0..MAX_TIFF_IFDS {
             if offset == 0 {
-                return Ok(());
+                return Ok((endian, walk.type13_pointers));
             }
             offset = walk.ifd(offset as usize, 0)?;
         }
         if offset == 0 {
-            Ok(())
+            Ok((endian, walk.type13_pointers))
         } else {
             Err(TiffCompactError::Budget)
         }
     }
-    admit(&bytes).map_err(|error| {
+    let (endian, type13_pointers) = admit(&bytes).map_err(|error| {
         if matches!(error, TiffCompactError::Budget) {
             image_resource_policy::record_rejection(OperationClass::MetadataOnly);
         }
         format!("Bounded EXIF expansion failed: {error}")
     })?;
+    // Normalize TIFF type-13 (IFD) structural pointers to type-4 (LONG) so
+    // kamadak-exif traverses ExifIFD/GPSIFD/InteropIFD cleanly.
+    let long_type = match endian {
+        TiffEndian::Little => 4u16.to_le_bytes(),
+        TiffEndian::Big => 4u16.to_be_bytes(),
+    };
+    for type_offset in type13_pointers {
+        bytes[type_offset..type_offset + 2].copy_from_slice(&long_type);
+    }
     parse(bytes)
 }
 
+#[cfg(test)]
 fn compact_tiff(path: &Path) -> Result<Vec<u8>, String> {
     TiffCompactor::new(path).map(|compactor| compactor.output).map_err(|error| {
         if matches!(error, TiffCompactError::Budget) {
@@ -432,6 +481,31 @@ fn compact_tiff(path: &Path) -> Result<Vec<u8>, String> {
         }
         format!("Bounded TIFF metadata read failed: {error}")
     })
+}
+
+fn compact_tiff_payloads(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let mut compactor = TiffCompactor::new(path).map_err(|error| {
+        if matches!(error, TiffCompactError::Budget) {
+            image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+        }
+        format!("Bounded TIFF metadata read failed: {error}")
+    })?;
+    let mut payloads = vec![compactor.output];
+    if let Some((start, end)) = compactor.rw2_jpg_from_raw {
+        match scan_jpeg_exif_in_range(&mut compactor.source, start, end) {
+            Ok(Some(exif)) => payloads.push(exif),
+            Ok(None) => {}
+            Err(TiffCompactError::Budget) => {
+                image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+                return Err(format!(
+                    "Bounded TIFF metadata read failed: {}",
+                    TiffCompactError::Budget
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(payloads)
 }
 
 fn be_u16(bytes: &[u8]) -> u16 {
@@ -462,13 +536,22 @@ fn append_bounded(
     Ok(())
 }
 
-fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
-    let mut source = BoundedTiffSource::open(path)?;
-    if source.read_at(0, 2)?.as_slice() != b"\xff\xd8" {
+fn scan_jpeg_exif_in_range(
+    source: &mut BoundedTiffSource,
+    start: u64,
+    end: u64,
+) -> Result<Option<Vec<u8>>, TiffCompactError> {
+    if end <= start || end - start < 2 || end > source.file_len() {
         return Ok(None);
     }
-    let mut position = 2_u64;
-    while position < source.file_len() {
+    if source.read_at(start, 2)?.as_slice() != b"\xff\xd8" {
+        return Ok(None);
+    }
+    let mut position = start.checked_add(2).ok_or(TiffCompactError::Offset)?;
+    while position < end {
+        if position.checked_add(2).is_none_or(|p| p > end) {
+            return Err(TiffCompactError::Offset);
+        }
         let marker_start = position;
         let mut prefix = source.read_at(position, 2)?;
         if prefix[0] != 0xff {
@@ -476,6 +559,9 @@ fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         }
         while prefix[1] == 0xff {
             position = position.checked_add(1).ok_or(TiffCompactError::Offset)?;
+            if position.checked_add(2).is_none_or(|p| p > end) {
+                return Err(TiffCompactError::Offset);
+            }
             prefix = source.read_at(position, 2)?;
         }
         let marker = prefix[1];
@@ -486,6 +572,9 @@ fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
             continue;
         }
+        if position.checked_add(2).is_none_or(|p| p > end) {
+            return Err(TiffCompactError::Offset);
+        }
         let length_bytes = source.read_at(position, 2)?;
         let segment_length = u64::from(be_u16(&length_bytes));
         if segment_length < 2 {
@@ -493,13 +582,15 @@ fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
         }
         let payload_offset = position.checked_add(2).ok_or(TiffCompactError::Offset)?;
         let payload_length = segment_length - 2;
-        source.check_range(payload_offset, payload_length)?;
+        if payload_offset.checked_add(payload_length).is_none_or(|p| p > end) {
+            return Err(TiffCompactError::Offset);
+        }
         if marker == 0xe1 && payload_length >= 6 {
             let signature = source.read_at(payload_offset, 6)?;
             if signature.as_slice() == b"Exif\0\0" {
                 let mut exif = Vec::new();
                 append_bounded(
-                    &mut source,
+                    source,
                     &mut exif,
                     payload_offset.checked_add(6).ok_or(TiffCompactError::Offset)?,
                     payload_length - 6,
@@ -515,12 +606,220 @@ fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
     Ok(None)
 }
 
+fn scan_jpeg_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
+    let mut source = BoundedTiffSource::open(path)?;
+    let end = source.file_len();
+    scan_jpeg_exif_in_range(&mut source, 0, end)
+}
+
+fn scan_raf_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
+    let mut source = BoundedTiffSource::open(path)?;
+    if source.file_len() < 0x5c || source.read_at(0, 16)?.as_slice() != b"FUJIFILMCCD-RAW " {
+        return Ok(None);
+    }
+    let table = source.read_at(0x54, 8)?;
+    let jpeg_offset = u64::from(be_u32(&table[0..4]));
+    let jpeg_length = u64::from(be_u32(&table[4..8]));
+    if jpeg_length < 4 {
+        return Ok(None);
+    }
+    source.check_range(jpeg_offset, jpeg_length)?;
+    let jpeg_end = jpeg_offset.checked_add(jpeg_length).ok_or(TiffCompactError::Offset)?;
+    scan_jpeg_exif_in_range(&mut source, jpeg_offset, jpeg_end)
+}
+
+fn wrap_cr3_child_ifd(mut bytes: Vec<u8>, pointer_tag: u16) -> Option<Vec<u8>> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let endian = match &bytes[..2] {
+        b"II" => TiffEndian::Little,
+        b"MM" => TiffEndian::Big,
+        _ => return None,
+    };
+    if endian.u16(&bytes[2..4]) != 42 {
+        return None;
+    }
+    let orig_ifd_offset = endian.u32(&bytes[4..8]);
+    let orig_ifd_usize = usize::try_from(orig_ifd_offset).ok()?;
+    if orig_ifd_offset < 8 || orig_ifd_usize.checked_add(2)? > bytes.len() {
+        return None;
+    }
+    let count = usize::from(endian.u16(&bytes[orig_ifd_usize..orig_ifd_usize + 2]));
+    let next_ptr_offset = orig_ifd_usize.checked_add(2)?.checked_add(count.checked_mul(12)?)?;
+    if next_ptr_offset.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    // Child IFDs in Exif/GPS contexts must terminate with next_ifd == 0.
+    bytes[next_ptr_offset..next_ptr_offset + 4].copy_from_slice(&[0; 4]);
+
+    let new_ifd0_offset = u32::try_from(bytes.len()).ok()?;
+    if bytes.len().checked_add(18)? > usize::try_from(MAX_EMBEDDED_METADATA_READ_BYTES).ok()? {
+        return None;
+    }
+    let encode_u16 = |v: u16| match endian {
+        TiffEndian::Little => v.to_le_bytes(),
+        TiffEndian::Big => v.to_be_bytes(),
+    };
+    let encode_u32 = |v: u32| match endian {
+        TiffEndian::Little => v.to_le_bytes(),
+        TiffEndian::Big => v.to_be_bytes(),
+    };
+    bytes.extend_from_slice(&encode_u16(1));
+    bytes.extend_from_slice(&encode_u16(pointer_tag));
+    bytes.extend_from_slice(&encode_u16(4)); // LONG
+    bytes.extend_from_slice(&encode_u32(1));
+    bytes.extend_from_slice(&encode_u32(orig_ifd_offset));
+    bytes.extend_from_slice(&encode_u32(0));
+    endian.put_u32(&mut bytes[4..8], new_ifd0_offset);
+    Some(bytes)
+}
+
+fn scan_cr3_exif(path: &Path) -> Result<Vec<Vec<u8>>, TiffCompactError> {
+    let mut source = BoundedTiffSource::open(path)?;
+    let file_len = source.file_len();
+    let mut position = 0_u64;
+    let mut ftyp_ok = false;
+    let mut box_count = 0usize;
+    let mut payloads = Vec::new();
+    let mut preview_jpeg: Option<(u64, u64)> = None;
+
+    while let Some((box_info, next)) = read_iso_box_header(&mut source, position, file_len)? {
+        box_count += 1;
+        if box_count > MAX_ISO_BOXES {
+            return Err(TiffCompactError::Budget);
+        }
+        if &box_info.kind == b"ftyp" {
+            let length =
+                usize::try_from(box_info.body_length).map_err(|_| TiffCompactError::Budget)?;
+            if length > 64 * 1024 {
+                return Err(TiffCompactError::Budget);
+            }
+            let body = source.read_at(box_info.body_offset, length)?;
+            if body.len() >= 8
+                && (&body[..4] == b"crx "
+                    || body[8..].as_chunks::<4>().0.iter().any(|chunk| chunk == b"crx "))
+            {
+                ftyp_ok = true;
+            }
+        } else if &box_info.kind == b"moov" {
+            if !ftyp_ok {
+                return Ok(Vec::new());
+            }
+            let moov_end = box_info
+                .body_offset
+                .checked_add(box_info.body_length)
+                .ok_or(TiffCompactError::Offset)?;
+            let mut moov_pos = box_info.body_offset;
+            while let Some((child, child_next)) =
+                read_iso_box_header(&mut source, moov_pos, moov_end)?
+            {
+                box_count += 1;
+                if box_count > MAX_ISO_BOXES {
+                    return Err(TiffCompactError::Budget);
+                }
+                if &child.kind == b"uuid" && child.body_length >= 16 {
+                    let uuid = source.read_at(child.body_offset, 16)?;
+                    if uuid.as_slice() == CANON_CR3_META_UUID {
+                        let meta_start =
+                            child.body_offset.checked_add(16).ok_or(TiffCompactError::Offset)?;
+                        let meta_end = child
+                            .body_offset
+                            .checked_add(child.body_length)
+                            .ok_or(TiffCompactError::Offset)?;
+                        let mut meta_pos = meta_start;
+                        while let Some((meta_box, meta_next)) =
+                            read_iso_box_header(&mut source, meta_pos, meta_end)?
+                        {
+                            box_count += 1;
+                            if box_count > MAX_ISO_BOXES {
+                                return Err(TiffCompactError::Budget);
+                            }
+                            if matches!(&meta_box.kind, b"CMT1" | b"CMT2" | b"CMT4") {
+                                let mut raw = Vec::new();
+                                append_bounded(
+                                    &mut source,
+                                    &mut raw,
+                                    meta_box.body_offset,
+                                    meta_box.body_length,
+                                )?;
+                                match &meta_box.kind {
+                                    b"CMT1" => payloads.push(raw),
+                                    b"CMT2" => {
+                                        if let Some(wrapped) = wrap_cr3_child_ifd(raw, 0x8769) {
+                                            payloads.push(wrapped);
+                                        }
+                                    }
+                                    b"CMT4" => {
+                                        if let Some(wrapped) = wrap_cr3_child_ifd(raw, 0x8825) {
+                                            payloads.push(wrapped);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            meta_pos = meta_next;
+                        }
+                    }
+                }
+                moov_pos = child_next;
+            }
+        } else if &box_info.kind == b"uuid" && box_info.body_length >= 16 && payloads.is_empty() {
+            let uuid = source.read_at(box_info.body_offset, 16)?;
+            if uuid.as_slice() == CANON_CR3_PREVIEW_UUID {
+                let prvw_start =
+                    box_info.body_offset.checked_add(16).ok_or(TiffCompactError::Offset)?;
+                let prvw_end = box_info
+                    .body_offset
+                    .checked_add(box_info.body_length)
+                    .ok_or(TiffCompactError::Offset)?;
+                // Canon preview uuid has an 8-byte header before the PRVW box in some versions,
+                // or PRVW directly at +16. Scan child boxes starting at +16 or +24.
+                let mut prvw_pos = prvw_start;
+                if prvw_end.saturating_sub(prvw_pos) >= 8 {
+                    let probe = source.read_at(prvw_pos, 8)?;
+                    if &probe[4..8] != b"PRVW" && prvw_end.saturating_sub(prvw_pos) >= 16 {
+                        let probe2 = source.read_at(prvw_pos + 8, 8)?;
+                        if &probe2[4..8] == b"PRVW" {
+                            prvw_pos += 8;
+                        }
+                    }
+                }
+                if let Ok(Some((prvw_box, _))) =
+                    read_iso_box_header(&mut source, prvw_pos, prvw_end)
+                {
+                    if &prvw_box.kind == b"PRVW" && prvw_box.body_length > 16 {
+                        let jpeg_start =
+                            prvw_box.body_offset.checked_add(16).ok_or(TiffCompactError::Offset)?;
+                        let jpeg_end = prvw_box
+                            .body_offset
+                            .checked_add(prvw_box.body_length)
+                            .ok_or(TiffCompactError::Offset)?;
+                        preview_jpeg = Some((jpeg_start, jpeg_end));
+                    }
+                }
+            }
+        }
+        position = next;
+    }
+
+    if payloads.is_empty() {
+        if let Some((jpeg_start, jpeg_end)) = preview_jpeg {
+            if let Some(exif) = scan_jpeg_exif_in_range(&mut source, jpeg_start, jpeg_end)? {
+                payloads.push(exif);
+            }
+        }
+    }
+    Ok(payloads)
+}
+
 fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
     let mut source = BoundedTiffSource::open(path)?;
     if source.read_at(0, 8)?.as_slice() != b"\x89PNG\r\n\x1a\n" {
         return Ok(None);
     }
     let mut position = 8_u64;
+    let mut legacy_exif: Option<Vec<u8>> = None;
     while position < source.file_len() {
         let chunk_header = source.read_at(position, 8)?;
         let length = u64::from(be_u32(&chunk_header[..4]));
@@ -536,12 +835,38 @@ fn scan_png_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
             append_bounded(&mut source, &mut exif, data_offset, length)?;
             return Ok(Some(exif));
         }
+        if matches!(chunk_type, b"tEXt" | b"zTXt" | b"iTXt") && legacy_exif.is_none() && length > 0
+        {
+            let prefix_len =
+                usize::try_from(length.min(80)).map_err(|_| TiffCompactError::Budget)?;
+            let prefix = source.read_at(data_offset, prefix_len)?;
+            if let Ok((keyword, _)) = split_nul(&prefix) {
+                if keyword == b"Raw profile type exif" {
+                    let mut data = prefix;
+                    let remaining_chunk = length - prefix_len as u64;
+                    if remaining_chunk > 0 {
+                        append_bounded(
+                            &mut source,
+                            &mut data,
+                            data_offset + prefix_len as u64,
+                            remaining_chunk,
+                        )?;
+                    }
+                    let remaining_budget = source.limit.saturating_sub(source.bytes_read);
+                    let (_, text) = png_text(&data, chunk_type, remaining_budget)?;
+                    source.bytes_read = source.bytes_read.saturating_add(text.len() as u64);
+                    if let Ok(decoded) = decode_png_raw_profile(&text) {
+                        legacy_exif = Some(decoded);
+                    }
+                }
+            }
+        }
         position = chunk_end;
         if chunk_type == b"IEND" {
             break;
         }
     }
-    Ok(None)
+    Ok(legacy_exif)
 }
 
 fn scan_webp_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
@@ -862,13 +1187,15 @@ fn scan_heif_exif(path: &Path) -> Result<Option<Vec<u8>>, TiffCompactError> {
 }
 
 fn extract_container_exif(path: &Path) -> Result<Vec<u8>, String> {
-    let header = read_bounded_prefix(path, 12)?;
+    let header = read_bounded_prefix(path, 16)?;
     let result = if header.starts_with(b"\xff\xd8") {
         scan_jpeg_exif(path)
     } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
         scan_png_exif(path)
     } else if header.starts_with(b"RIFF") && header.len() >= 12 && &header[8..12] == b"WEBP" {
         scan_webp_exif(path)
+    } else if header.starts_with(b"FUJIFILMCCD-RAW ") {
+        scan_raf_exif(path)
     } else {
         scan_heif_exif(path)
     };
@@ -1076,32 +1403,57 @@ fn read_edit_exif_with_limit(
             }
         } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
             let mut pos = 8;
+            let mut exif_chunk: Option<Vec<u8>> = None;
+            let mut legacy_exif: Option<Vec<u8>> = None;
+            let mut saw_legacy_exif = false;
             while pos < input.file_len {
                 let chunk = input.read_at(pos, 8)?;
                 let length = u64::from(be_u32(&chunk));
                 let kind = &chunk[4..];
                 input.check_range(pos + 8, length + 4)?;
-                if matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt") {
+                if kind == b"eXIf" {
                     let data = input.read_at(pos + 8, length as usize)?;
                     let checksum = be_u32(&input.read_at(pos + 8 + length, 4)?);
                     if png_crc(kind, &data) != checksum {
                         return Err(TiffCompactError::Invalid("invalid PNG metadata checksum"));
                     }
-                    let value = if kind == b"eXIf" {
-                        Some(data)
-                    } else {
-                        let (keyword, text) =
-                            png_text(&data, kind, limit.saturating_sub(input.bytes_read))?;
-                        input.bytes_read += text.len() as u64;
-                        if keyword == b"Raw profile type exif" {
-                            Some(decode_png_raw_profile(&text)?)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(value) = value {
-                        if selected.replace(value).is_some() {
-                            return Err(TiffCompactError::Invalid("duplicate EXIF metadata"));
+                    if exif_chunk.replace(data).is_some() {
+                        return Err(TiffCompactError::Invalid("duplicate EXIF metadata"));
+                    }
+                } else if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+                    let prefix_len =
+                        usize::try_from(length.min(80)).map_err(|_| TiffCompactError::Budget)?;
+                    let prefix = input.read_at(pos + 8, prefix_len)?;
+                    let (keyword, _) = split_nul(&prefix)?;
+                    if keyword.is_empty() || keyword.len() > 79 {
+                        return Err(TiffCompactError::Invalid("invalid PNG text keyword"));
+                    }
+                    if keyword == b"Raw profile type exif" {
+                        saw_legacy_exif = true;
+                        if exif_chunk.is_none() {
+                            let mut data = prefix;
+                            let remaining_chunk = length - prefix_len as u64;
+                            if remaining_chunk > 0 {
+                                let rest = input.read_at(
+                                    pos + 8 + prefix_len as u64,
+                                    usize::try_from(remaining_chunk)
+                                        .map_err(|_| TiffCompactError::Budget)?,
+                                )?;
+                                data.extend_from_slice(&rest);
+                            }
+                            let checksum = be_u32(&input.read_at(pos + 8 + length, 4)?);
+                            if png_crc(kind, &data) != checksum {
+                                return Err(TiffCompactError::Invalid(
+                                    "invalid PNG metadata checksum",
+                                ));
+                            }
+                            let (_, text) =
+                                png_text(&data, kind, limit.saturating_sub(input.bytes_read))?;
+                            input.bytes_read += text.len() as u64;
+                            let decoded = decode_png_raw_profile(&text)?;
+                            if legacy_exif.replace(decoded).is_some() {
+                                return Err(TiffCompactError::Invalid("duplicate EXIF metadata"));
+                            }
                         }
                     }
                 }
@@ -1110,6 +1462,13 @@ fn read_edit_exif_with_limit(
                     break;
                 }
             }
+            if exif_chunk.is_some() && saw_legacy_exif {
+                crate::logging::warn!(
+                    "image_metadata",
+                    "PNG contains both eXIf and legacy Raw profile type exif chunks; preferring eXIf"
+                );
+            }
+            selected = exif_chunk.or(legacy_exif);
         } else if header.len() == 12 && &header[..4] == b"RIFF" && &header[8..] == b"WEBP" {
             let end = 8 + u64::from(le_u32(&header[4..]));
             input.check_range(0, end)?;
@@ -1271,10 +1630,14 @@ fn rewrite_edit_container(
     if header == [0xff, 0xd8] {
         let segment_len =
             u16::try_from(exif.len().checked_add(8).ok_or_else(invalid)?).map_err(|_| invalid())?;
-        output.write_all(&[0xff, 0xd8, 0xff, 0xe1])?;
-        output.write_all(&segment_len.to_be_bytes())?;
-        output.write_all(b"Exif\0\0")?;
-        output.write_all(exif)?;
+        let write_exif_app1 = |output: &mut dyn Write| -> std::io::Result<()> {
+            output.write_all(&[0xff, 0xe1])?;
+            output.write_all(&segment_len.to_be_bytes())?;
+            output.write_all(b"Exif\0\0")?;
+            output.write_all(exif)
+        };
+        output.write_all(&[0xff, 0xd8])?;
+        let mut exif_written = false;
         let mut pos = 2;
         while pos < length {
             let start = pos;
@@ -1288,15 +1651,33 @@ fn rewrite_edit_container(
             }
             pos += 2;
             if matches!(marker[1], 0xda | 0xd9) {
+                if !exif_written {
+                    write_exif_app1(output)?;
+                }
                 return copy(input, output, start, length - start, length);
             }
             if marker[1] == 1 || (0xd0..=0xd7).contains(&marker[1]) {
+                if !exif_written {
+                    write_exif_app1(output)?;
+                    exif_written = true;
+                }
                 copy(input, output, start, pos - start, length)?;
                 continue;
             }
             let size = u64::from(u16::from_be_bytes(at::<2>(input, pos)?));
             if size < 2 || pos + size > length {
                 return Err(invalid());
+            }
+            if !exif_written && start == 2 && marker[1] == 0xe0 {
+                copy(input, output, start, pos + size - start, length)?;
+                write_exif_app1(output)?;
+                exif_written = true;
+                pos += size;
+                continue;
+            }
+            if !exif_written {
+                write_exif_app1(output)?;
+                exif_written = true;
             }
             let old_exif =
                 marker[1] == 0xe1 && size >= 8 && at::<6>(input, pos + 2)? == *b"Exif\0\0";
@@ -1531,73 +1912,143 @@ pub(crate) fn read_jpeg_exif_user_comment(path: &Path, max_bytes: usize) -> Opti
     None
 }
 
+fn is_tiff_based_header(header: &[u8]) -> bool {
+    header.starts_with(b"II*\0")
+        || header.starts_with(b"MM\0*")
+        || header.starts_with(b"IIRO")
+        || header.starts_with(b"IIRS")
+        || header.starts_with(b"II\x55\0")
+}
+
+fn is_cr3_header(header: &[u8]) -> bool {
+    if header.len() < 12 || &header[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = usize::try_from(be_u32(&header[0..4])).unwrap_or(0).min(header.len());
+    if box_len < 12 {
+        return false;
+    }
+    if &header[8..12] == b"crx " {
+        return true;
+    }
+    box_len >= 16 && header[16..box_len].as_chunks::<4>().0.iter().any(|brand| brand == b"crx ")
+}
+
 fn read_embedded_exif_metadata(path: &Path) -> Result<ExifData, String> {
     let _source_lease =
         image_resource_policy::ImageSource::open(path, OperationClass::MetadataOnly)
             .map_err(policy_error)?;
     image_resource_policy::validate_file_size(path, OperationClass::MetadataOnly)
         .map_err(policy_error)?;
-    let header = read_bounded_prefix(path, 8)?;
-    let bytes = if header.starts_with(b"II*\0") || header.starts_with(b"MM\0*") {
-        compact_tiff(path)?
+    let header = read_bounded_prefix(path, 64)?;
+    let payloads = if is_tiff_based_header(&header) {
+        compact_tiff_payloads(path)?
+    } else if is_cr3_header(&header) {
+        let cr3_payloads = scan_cr3_exif(path).map_err(|error| {
+            if matches!(error, TiffCompactError::Budget) {
+                image_resource_policy::record_rejection(OperationClass::MetadataOnly);
+            }
+            format!("Bounded embedded metadata read failed: {error}")
+        })?;
+        if cr3_payloads.is_empty() {
+            return Err("No EXIF data found".to_string());
+        }
+        cr3_payloads
     } else {
-        extract_container_exif(path)?
+        vec![extract_container_exif(path)?]
     };
     let exifreader = exif::Reader::new();
-    let exif = with_admitted_tiff(bytes, |bytes| {
-        exifreader.read_raw(bytes).map_err(|_| "No EXIF data found".to_string())
-    })?;
     let mut data = empty_exif_data();
-
     let mut expanded_bytes = 0u64;
+    let mut date_time_priority: u8 = 0;
+    let mut parsed_any = false;
+    let mut first_error: Option<String> = None;
 
-    for field in exif.fields() {
-        let tag = format!("{}", field.tag);
-        let remaining = MAX_EMBEDDED_METADATA_READ_BYTES
-            .saturating_sub(expanded_bytes)
-            .saturating_sub(tag.len() as u64);
-        let value = match (field.tag, &field.value) {
-            (exif::Tag::UserComment, exif::Value::Undefined(ref bytes, _)) => {
-                match decode_exif_user_comment(bytes, exif.little_endian()) {
-                    Some(decoded) => bounded_metadata_display(decoded, remaining)?,
-                    None => {
-                        bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?
-                    }
-                }
+    for bytes in payloads {
+        let exif = match with_admitted_tiff(bytes, |bytes| {
+            exifreader.read_raw(bytes).map_err(|_| "No EXIF data found".to_string())
+        }) {
+            Ok(exif) => {
+                parsed_any = true;
+                exif
             }
-            _ => bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?,
+            Err(error) => {
+                if error.contains("safe read budget") || error.contains("safe limit") {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+                continue;
+            }
         };
-        expanded_bytes =
-            expanded_bytes.saturating_add(value.len() as u64).saturating_add(tag.len() as u64);
-        image_resource_policy::validate_metadata_bytes(
-            expanded_bytes,
-            &image_resource_policy::PolicyLimits::for_operation(OperationClass::MetadataOnly),
-        )
-        .map_err(policy_error)?;
-        data.raw.insert(tag, value.clone());
-        match field.tag {
-            exif::Tag::Make => data.make = Some(value.trim_matches('"').to_string()),
-            exif::Tag::Model => data.model = Some(value.trim_matches('"').to_string()),
-            exif::Tag::Software => data.software = Some(value.trim_matches('"').to_string()),
-            exif::Tag::DateTimeOriginal | exif::Tag::DateTime if data.date_time.is_none() => {
-                data.date_time = Some(value);
-            }
-            exif::Tag::FNumber => {
-                if let exif::Value::Rational(ref values) = field.value {
-                    if let Some(value) = values.first() {
-                        data.f_number = Some(value.to_f64());
+
+        for field in exif.fields() {
+            let tag = format!("{}", field.tag);
+            let remaining = MAX_EMBEDDED_METADATA_READ_BYTES
+                .saturating_sub(expanded_bytes)
+                .saturating_sub(tag.len() as u64);
+            let value = match (field.tag, &field.value) {
+                (exif::Tag::UserComment, exif::Value::Undefined(ref bytes, _)) => {
+                    match decode_exif_user_comment(bytes, exif.little_endian()) {
+                        Some(decoded) => bounded_metadata_display(decoded, remaining)?,
+                        None => bounded_metadata_display(
+                            field.display_value().with_unit(&exif),
+                            remaining,
+                        )?,
                     }
                 }
-            }
-            exif::Tag::ExposureTime => data.exposure_time = Some(value),
-            exif::Tag::PhotographicSensitivity | exif::Tag::ISOSpeed => {
-                if let Some(iso) = field.value.get_uint(0) {
-                    data.iso = Some(iso);
+                _ => bounded_metadata_display(field.display_value().with_unit(&exif), remaining)?,
+            };
+            expanded_bytes =
+                expanded_bytes.saturating_add(value.len() as u64).saturating_add(tag.len() as u64);
+            image_resource_policy::validate_metadata_bytes(
+                expanded_bytes,
+                &image_resource_policy::PolicyLimits::for_operation(OperationClass::MetadataOnly),
+            )
+            .map_err(policy_error)?;
+            data.raw.insert(tag, value.clone());
+            match field.tag {
+                exif::Tag::Make => data.make = Some(value.trim_matches('"').to_string()),
+                exif::Tag::Model => data.model = Some(value.trim_matches('"').to_string()),
+                exif::Tag::Software => data.software = Some(value.trim_matches('"').to_string()),
+                exif::Tag::DateTimeOriginal => {
+                    if date_time_priority < 3 {
+                        data.date_time = Some(value);
+                        date_time_priority = 3;
+                    }
                 }
+                exif::Tag::DateTimeDigitized => {
+                    if date_time_priority < 2 {
+                        data.date_time = Some(value);
+                        date_time_priority = 2;
+                    }
+                }
+                exif::Tag::DateTime => {
+                    if date_time_priority < 1 {
+                        data.date_time = Some(value);
+                        date_time_priority = 1;
+                    }
+                }
+                exif::Tag::FNumber => {
+                    if let exif::Value::Rational(ref values) = field.value {
+                        if let Some(value) = values.first() {
+                            data.f_number = Some(value.to_f64());
+                        }
+                    }
+                }
+                exif::Tag::ExposureTime => data.exposure_time = Some(value),
+                exif::Tag::PhotographicSensitivity | exif::Tag::ISOSpeed => {
+                    if let Some(iso) = field.value.get_uint(0) {
+                        data.iso = Some(iso);
+                    }
+                }
+                exif::Tag::FocalLength => data.focal_length = Some(value),
+                _ => {}
             }
-            exif::Tag::FocalLength => data.focal_length = Some(value),
-            _ => {}
         }
+    }
+
+    if !parsed_any {
+        return Err(first_error.unwrap_or_else(|| "No EXIF data found".to_string()));
     }
 
     Ok(data)
@@ -1623,7 +2074,8 @@ pub fn get_exif_metadata_blocking(file_path: String) -> Result<ExifData, String>
 }
 
 fn read_xmp_sidecar_metadata(image_path: &Path) -> Result<Option<ExifData>, String> {
-    let Some(sidecar_path) = find_xmp_sidecar_path(image_path) else {
+    let Some(sidecar_path) = crate::xmp_sidecar::resolve_existing_sidecar_for_read(image_path)?
+    else {
         return Ok(None);
     };
     let sidecar_metadata = fs::metadata(&sidecar_path)
@@ -1689,15 +2141,6 @@ fn read_xmp_sidecar_metadata(image_path: &Path) -> Result<Option<ExifData>, Stri
     }
 
     Ok(Some(data))
-}
-
-fn find_xmp_sidecar_path(image_path: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![image_path.with_extension("xmp"), image_path.with_extension("XMP")];
-    if let Some(file_name) = image_path.file_name().and_then(|value| value.to_str()) {
-        candidates.push(image_path.with_file_name(format!("{file_name}.xmp")));
-        candidates.push(image_path.with_file_name(format!("{file_name}.XMP")));
-    }
-    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn merge_sidecar_metadata(data: &mut ExifData, sidecar_data: ExifData) {
@@ -2604,5 +3047,422 @@ pub(crate) mod tests {
         let control_exif = read_embedded_exif_metadata(&control_jpg).unwrap();
         let control_val = control_exif.raw.get("UserComment").unwrap();
         assert!(control_val.starts_with("0x"), "expected hex fallback, got: {control_val}");
+    }
+
+    fn build_tiff_with_dates(
+        ifd0_date: Option<&[u8; 20]>,
+        exif_original: Option<&[u8; 20]>,
+        exif_digitized: Option<&[u8; 20]>,
+        exif_pointer_type: u16,
+    ) -> Vec<u8> {
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        let mut ifd0_entries: Vec<(u16, u16, u32, u32)> = Vec::new();
+        let mut exif_entries: Vec<(u16, u16, u32, u32)> = Vec::new();
+        let ifd0_count = usize::from(ifd0_date.is_some())
+            + usize::from(exif_original.is_some() || exif_digitized.is_some());
+        let exif_ifd_offset = 8 + 2 + ifd0_count * 12 + 4;
+        let exif_count =
+            usize::from(exif_original.is_some()) + usize::from(exif_digitized.is_some());
+        let mut data_cursor =
+            exif_ifd_offset + if exif_count > 0 { 2 + exif_count * 12 + 4 } else { 0 };
+        let mut trailing_data = Vec::new();
+
+        if let Some(dt) = ifd0_date {
+            ifd0_entries.push((0x0132, 2, 20, data_cursor as u32));
+            trailing_data.extend_from_slice(dt);
+            data_cursor += 20;
+        }
+        if exif_count > 0 {
+            ifd0_entries.push((0x8769, exif_pointer_type, 1, exif_ifd_offset as u32));
+        }
+        if let Some(dt) = exif_original {
+            exif_entries.push((0x9003, 2, 20, data_cursor as u32));
+            trailing_data.extend_from_slice(dt);
+            data_cursor += 20;
+        }
+        if let Some(dt) = exif_digitized {
+            exif_entries.push((0x9004, 2, 20, data_cursor as u32));
+            trailing_data.extend_from_slice(dt);
+        }
+
+        push_u16(&mut tiff, ifd0_entries.len() as u16, false);
+        for (tag, typ, count, val) in ifd0_entries {
+            push_u16(&mut tiff, tag, false);
+            push_u16(&mut tiff, typ, false);
+            push_u32(&mut tiff, count, false);
+            push_u32(&mut tiff, val, false);
+        }
+        push_u32(&mut tiff, 0, false);
+
+        if !exif_entries.is_empty() {
+            push_u16(&mut tiff, exif_entries.len() as u16, false);
+            for (tag, typ, count, val) in exif_entries {
+                push_u16(&mut tiff, tag, false);
+                push_u16(&mut tiff, typ, false);
+                push_u32(&mut tiff, count, false);
+                push_u32(&mut tiff, val, false);
+            }
+            push_u32(&mut tiff, 0, false);
+        }
+        tiff.extend_from_slice(&trailing_data);
+        tiff
+    }
+
+    #[test]
+    fn date_time_original_takes_precedence_over_ifd0_date_time() {
+        let dir = tempdir().unwrap();
+        let tiff = build_tiff_with_dates(
+            Some(b"2026:05:01 10:00:00\0"),
+            Some(b"2020:06:15 12:34:56\0"),
+            Some(b"2021:07:01 00:00:00\0"),
+            4,
+        );
+        let jpg = dir.path().join("dates.jpg");
+        write_jpeg_with_exif(&jpg, &tiff);
+        let meta = read_embedded_exif_metadata(&jpg).unwrap();
+        assert_eq!(meta.date_time.as_deref(), Some("2020-06-15 12:34:56"));
+
+        let tiff_no_orig = build_tiff_with_dates(
+            Some(b"2026:05:01 10:00:00\0"),
+            None,
+            Some(b"2021:07:01 00:00:00\0"),
+            4,
+        );
+        let jpg2 = dir.path().join("dates-digitized.jpg");
+        write_jpeg_with_exif(&jpg2, &tiff_no_orig);
+        let meta2 = read_embedded_exif_metadata(&jpg2).unwrap();
+        assert_eq!(meta2.date_time.as_deref(), Some("2021-07-01 00:00:00"));
+    }
+
+    #[test]
+    fn tiff_type_13_ifd_pointer_is_admitted_and_parsed() {
+        let dir = tempdir().unwrap();
+        let tiff = build_tiff_with_dates(
+            Some(b"2026:05:01 10:00:00\0"),
+            Some(b"2022:08:20 09:15:00\0"),
+            None,
+            13,
+        );
+        let path = dir.path().join("type13.tif");
+        fs::write(&path, &tiff).unwrap();
+        let meta = read_embedded_exif_metadata(&path).unwrap();
+        assert_eq!(meta.date_time.as_deref(), Some("2022-08-20 09:15:00"));
+    }
+
+    #[test]
+    fn raw_exif_supports_orf_rw2_raf_and_cr3_fixtures() {
+        let dir = tempdir().unwrap();
+
+        // Synthetic Olympus ORF (IIRO and IIRS) and Panasonic RW2 (II\x55\0)
+        for (name, magic) in [
+            ("olympus-ro.orf", *b"RO"),
+            ("olympus-rs.orf", *b"RS"),
+            ("panasonic.rw2", [0x55, 0x00]),
+        ] {
+            let mut raw_tiff = minimal_tiff();
+            raw_tiff[2..4].copy_from_slice(&magic);
+            let path = dir.path().join(name);
+            fs::write(&path, &raw_tiff).unwrap();
+            let meta = read_embedded_exif_metadata(&path).unwrap();
+            assert_eq!(meta.make.as_deref(), Some("Canon"), "failed for {name}");
+        }
+
+        // Real corpus RAF fixture
+        let corpus_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-corpus/fixtures");
+        let raf_path = corpus_root.join("finepix-s5000-v1.raf");
+        if raf_path.is_file() {
+            let raf_meta = read_embedded_exif_metadata(&raf_path).unwrap();
+            assert_eq!(raf_meta.make.as_deref(), Some("FUJIFILM"));
+            assert!(
+                raf_meta.model.as_deref().unwrap_or_default().contains("S5000"),
+                "unexpected RAF model: {:?}",
+                raf_meta.model
+            );
+        }
+
+        // Real corpus CR3 fixture
+        let cr3_path = corpus_root.join("canon-r6-crop-v1.cr3");
+        if cr3_path.is_file() {
+            let cr3_meta = read_embedded_exif_metadata(&cr3_path).unwrap();
+            assert_eq!(cr3_meta.make.as_deref(), Some("Canon"));
+            assert!(
+                cr3_meta.model.as_deref().unwrap_or_default().contains("EOS R6"),
+                "unexpected CR3 model: {:?}",
+                cr3_meta.model
+            );
+            assert_eq!(cr3_meta.iso, Some(100));
+            assert!(cr3_meta.date_time.is_some(), "expected CR3 date_time");
+            assert!(cr3_meta.exposure_time.is_some(), "expected CR3 exposure_time");
+        }
+    }
+
+    #[test]
+    fn png_edit_exif_skips_unrelated_large_ztxt_and_prefers_exif_over_legacy() {
+        let dir = tempdir().unwrap();
+
+        // 1. Large unrelated zTXt chunk (ComfyUI workflow) must not blow a tight EXIF budget.
+        let path = dir.path().join("comfy.png");
+        image::RgbImage::new(2, 2).save(&path).unwrap();
+        let large_workflow = vec![b'A'; 64 * 1024];
+        insert_png_text(&path, b"zTXt", &compressed_png_text(&large_workflow, b"workflow"));
+        write_edit_exif(&path, &edit_exif_fixture()).unwrap();
+        let source =
+            image_resource_policy::ImageSource::open(&path, OperationClass::Overwrite).unwrap();
+        let metadata = read_edit_exif_with_limit(&source, 4096).unwrap().unwrap();
+        let parsed = exif::Reader::new().read_raw(metadata).unwrap();
+        assert_eq!(
+            parsed
+                .get_field(exif::Tag::Make, exif::In::PRIMARY)
+                .unwrap()
+                .display_value()
+                .to_string(),
+            "\"CAM\""
+        );
+
+        // 2. Dual eXIf + legacy Raw profile type exif in BOTH chunk orders:
+        //    [eXIf, zTXt] AND [zTXt, eXIf] must both prefer eXIf cleanly without error.
+        let mut legacy_raw = b"Exif\0\0".to_vec();
+        legacy_raw.extend(minimal_tiff()); // Make = "Canon"
+        let hex: String = legacy_raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        let profile = format!("\nexif\n{}\n{hex}\n", legacy_raw.len());
+        let legacy_chunk = compressed_png_text(profile.as_bytes(), b"Raw profile type exif");
+
+        for (name, ztxt_before_exif) in
+            [("dual-exif-first.png", false), ("dual-ztxt-first.png", true)]
+        {
+            let dual_path = dir.path().join(name);
+            image::RgbImage::new(2, 2).save(&dual_path).unwrap();
+            if ztxt_before_exif {
+                // write_edit_exif inserts eXIf at byte 33; inserting zTXt after puts zTXt BEFORE eXIf.
+                write_edit_exif(&dual_path, &edit_exif_fixture()).unwrap();
+                insert_png_text(&dual_path, b"zTXt", &legacy_chunk);
+            } else {
+                // Inserting zTXt first, then write_edit_exif puts eXIf BEFORE zTXt.
+                insert_png_text(&dual_path, b"zTXt", &legacy_chunk);
+                write_edit_exif(&dual_path, &edit_exif_fixture()).unwrap();
+            }
+            let raw_bytes = fs::read(&dual_path).unwrap();
+            let exif_pos = raw_bytes.windows(4).position(|w| w == b"eXIf").unwrap();
+            let ztxt_pos = raw_bytes.windows(4).position(|w| w == b"zTXt").unwrap();
+            assert_eq!(ztxt_pos < exif_pos, ztxt_before_exif, "unexpected chunk order for {name}");
+
+            let dual_source =
+                image_resource_policy::ImageSource::open(&dual_path, OperationClass::Overwrite)
+                    .unwrap();
+            let dual_meta = read_edit_exif(&dual_source).unwrap().unwrap();
+            drop(dual_source);
+            let dual_parsed = exif::Reader::new().read_raw(dual_meta).unwrap();
+            assert_eq!(
+                dual_parsed
+                    .get_field(exif::Tag::Make, exif::In::PRIMARY)
+                    .unwrap()
+                    .display_value()
+                    .to_string(),
+                "\"CAM\"",
+                "edit EXIF must prefer eXIf for {name}"
+            );
+            assert_eq!(
+                read_embedded_exif_metadata(&dual_path).unwrap().make.as_deref(),
+                Some("CAM"),
+                "embedded EXIF must prefer eXIf for {name}"
+            );
+        }
+
+        // 3. Legacy-only PNG (no eXIf chunk) is also readable by scan_png_exif / read_embedded_exif_metadata.
+        let legacy_only = dir.path().join("legacy-only.png");
+        image::RgbImage::new(2, 2).save(&legacy_only).unwrap();
+        insert_png_text(
+            &legacy_only,
+            b"zTXt",
+            &compressed_png_text(profile.as_bytes(), b"Raw profile type exif"),
+        );
+        assert_eq!(
+            read_embedded_exif_metadata(&legacy_only).unwrap().make.as_deref(),
+            Some("Canon")
+        );
+    }
+
+    #[test]
+    fn jpeg_rewrite_places_app1_exif_after_app0_jfif() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("jfif.jpg");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(&original[0..4], &[0xff, 0xd8, 0xff, 0xe0], "encoder should emit SOI + APP0");
+        let app0_len = u16::from_be_bytes([original[4], original[5]]) as usize;
+
+        write_edit_exif(&path, &edit_exif_fixture()).unwrap();
+        let rewritten = fs::read(&path).unwrap();
+        assert_eq!(
+            &rewritten[0..4],
+            &[0xff, 0xd8, 0xff, 0xe0],
+            "APP0 must remain immediately after SOI"
+        );
+        let exif_marker_pos = 4 + app0_len;
+        assert_eq!(&rewritten[exif_marker_pos..exif_marker_pos + 2], &[0xff, 0xe1]);
+        assert_eq!(&rewritten[exif_marker_pos + 4..exif_marker_pos + 10], b"Exif\0\0");
+    }
+
+    #[test]
+    fn xmp_sidecar_reader_prefers_full_filename_dot_xmp() {
+        let dir = tempdir().unwrap();
+        let photo = dir.path().join("shot.jpg");
+        fs::write(&photo, b"not-a-jpeg").unwrap();
+        fs::write(
+            dir.path().join("shot.xmp"),
+            r#"<x:xmpmeta><rdf:RDF><rdf:Description tiff:Make="StemCam"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("shot.jpg.xmp"),
+            r#"<x:xmpmeta><rdf:RDF><rdf:Description tiff:Make="FullNameCam"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let meta = read_xmp_sidecar_metadata(&photo).unwrap().unwrap();
+        assert_eq!(meta.make.as_deref(), Some("FullNameCam"));
+    }
+
+    #[test]
+    fn rw2_large_jpg_from_raw_extracts_ifd0_and_embedded_exif_without_blowing_budget() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("panasonic-large-preview.rw2");
+
+        // Build embedded JPEG EXIF TIFF containing ExifIFD with DateTimeOriginal, FNumber (28/10), ISO (400).
+        let mut jpg_exif = b"II*\0\x08\0\0\0".to_vec();
+        // IFD0 at 8: 1 entry (ExifIFD = 0x8769 -> offset 26)
+        push_u16(&mut jpg_exif, 1, false);
+        push_u16(&mut jpg_exif, 0x8769, false);
+        push_u16(&mut jpg_exif, 4, false);
+        push_u32(&mut jpg_exif, 1, false);
+        push_u32(&mut jpg_exif, 26, false);
+        push_u32(&mut jpg_exif, 0, false);
+        // ExifIFD at 26: 3 entries -> 2 + 3*12 + 4 = 42 bytes -> data starts at 68
+        let dt_offset = 68u32;
+        let fn_offset = dt_offset + 20;
+        push_u16(&mut jpg_exif, 3, false);
+        // FNumber (0x829d, RATIONAL = 5, count = 1)
+        push_u16(&mut jpg_exif, 0x829d, false);
+        push_u16(&mut jpg_exif, 5, false);
+        push_u32(&mut jpg_exif, 1, false);
+        push_u32(&mut jpg_exif, fn_offset, false);
+        // PhotographicSensitivity (0x8827, SHORT = 3, count = 1, inline 400)
+        push_u16(&mut jpg_exif, 0x8827, false);
+        push_u16(&mut jpg_exif, 3, false);
+        push_u32(&mut jpg_exif, 1, false);
+        push_u32(&mut jpg_exif, 400, false);
+        // DateTimeOriginal (0x9003, ASCII = 2, count = 20)
+        push_u16(&mut jpg_exif, 0x9003, false);
+        push_u16(&mut jpg_exif, 2, false);
+        push_u32(&mut jpg_exif, 20, false);
+        push_u32(&mut jpg_exif, dt_offset, false);
+        push_u32(&mut jpg_exif, 0, false);
+        jpg_exif.extend_from_slice(b"2024:09:10 14:22:33\0");
+        push_u32(&mut jpg_exif, 28, false);
+        push_u32(&mut jpg_exif, 10, false);
+
+        // Wrap in a JPEG header (SOI + APP1 Exif + SOS) followed by >8 MiB of scan padding + EOI.
+        let mut embedded_jpg_head = vec![0xff, 0xd8, 0xff, 0xe1];
+        embedded_jpg_head.extend_from_slice(&((2 + 6 + jpg_exif.len()) as u16).to_be_bytes());
+        embedded_jpg_head.extend_from_slice(b"Exif\0\0");
+        embedded_jpg_head.extend_from_slice(&jpg_exif);
+        embedded_jpg_head.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0, 0, 0, 0, 0, 0]);
+        let jpg_total_len: u32 = 9 * 1024 * 1024;
+
+        // Build RW2 header (II\x55\0) + IFD0 with 3 entries:
+        // 0x002e (JpgFromRaw, UNDEFINED, 9 MiB), 0x010f (Make = "Panasonic"), 0x0110 (Model = "DC-S5")
+        let mut rw2 = b"II\x55\0\x08\0\0\0".to_vec();
+        // IFD0 at 8: 2 + 3*12 + 4 = 42 bytes -> strings at 50
+        let make_offset = 50u32;
+        let model_offset = make_offset + 10;
+        let jpg_offset = 128u32;
+        push_u16(&mut rw2, 3, false);
+        // 0x002e JpgFromRaw
+        push_u16(&mut rw2, 0x002e, false);
+        push_u16(&mut rw2, 7, false);
+        push_u32(&mut rw2, jpg_total_len, false);
+        push_u32(&mut rw2, jpg_offset, false);
+        // 0x010f Make
+        push_u16(&mut rw2, 0x010f, false);
+        push_u16(&mut rw2, 2, false);
+        push_u32(&mut rw2, 10, false);
+        push_u32(&mut rw2, make_offset, false);
+        // 0x0110 Model
+        push_u16(&mut rw2, 0x0110, false);
+        push_u16(&mut rw2, 2, false);
+        push_u32(&mut rw2, 6, false);
+        push_u32(&mut rw2, model_offset, false);
+        push_u32(&mut rw2, 0, false);
+        rw2.extend_from_slice(b"Panasonic\0");
+        rw2.extend_from_slice(b"DC-S5\0");
+        rw2.resize(jpg_offset as usize, 0);
+        rw2.extend_from_slice(&embedded_jpg_head);
+
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&rw2).unwrap();
+        let final_len = u64::from(jpg_offset) + u64::from(jpg_total_len);
+        file.set_len(final_len).unwrap();
+        file.seek(SeekFrom::Start(final_len - 2)).unwrap();
+        file.write_all(&[0xff, 0xd9]).unwrap();
+        drop(file);
+
+        let meta = read_embedded_exif_metadata(&path).unwrap();
+        assert_eq!(meta.make.as_deref(), Some("Panasonic"));
+        assert_eq!(meta.model.as_deref(), Some("DC-S5"));
+        assert_eq!(meta.date_time.as_deref(), Some("2024-09-10 14:22:33"));
+        assert_eq!(meta.f_number, Some(2.8));
+        assert_eq!(meta.iso, Some(400));
+    }
+
+    fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn cr3_tolerates_corrupt_secondary_cmt4_guards_ifd_offset_and_dispatches_compatible_brand() {
+        // 1. wrap_cr3_child_ifd rejects orig_ifd_offset < 8 (cannot overwrite TIFF header).
+        let mut bad_cmt = b"II*\0\x04\0\0\0".to_vec();
+        bad_cmt.extend_from_slice(&[0u8; 32]);
+        assert!(wrap_cr3_child_ifd(bad_cmt, 0x8769).is_none());
+
+        // 2. CR3 with major brand "isom" and compatible brand "crx ", valid CMT1 + corrupt CMT4.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("compat-corrupt-cmt4.cr3");
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"isom"); // major brand != crx
+        ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(b"crx "); // compatible brand == crx
+        let ftyp = iso_box(b"ftyp", &ftyp_body);
+
+        let cmt1 = iso_box(b"CMT1", &minimal_tiff());
+        // Corrupt CMT4 that has valid TIFF header/IFD0 so wrap_cr3_child_ifd accepts it,
+        // but contains an out-of-bounds value offset so with_admitted_tiff fails with Offset.
+        let mut corrupt_cmt4_bytes = b"II*\0\x08\0\0\0".to_vec();
+        push_u16(&mut corrupt_cmt4_bytes, 1, false);
+        push_u16(&mut corrupt_cmt4_bytes, 0x0002, false); // GPSLatitude
+        push_u16(&mut corrupt_cmt4_bytes, 5, false); // RATIONAL (8 bytes > 4)
+        push_u32(&mut corrupt_cmt4_bytes, 3, false);
+        push_u32(&mut corrupt_cmt4_bytes, 999_999, false); // invalid offset
+        push_u32(&mut corrupt_cmt4_bytes, 0, false);
+        let cmt4 = iso_box(b"CMT4", &corrupt_cmt4_bytes);
+
+        let mut uuid_body = CANON_CR3_META_UUID.to_vec();
+        uuid_body.extend_from_slice(&cmt1);
+        uuid_body.extend_from_slice(&cmt4);
+        let uuid_box = iso_box(b"uuid", &uuid_body);
+        let moov = iso_box(b"moov", &uuid_box);
+
+        let mut cr3 = Vec::new();
+        cr3.extend_from_slice(&ftyp);
+        cr3.extend_from_slice(&moov);
+        fs::write(&path, &cr3).unwrap();
+
+        let meta = read_embedded_exif_metadata(&path).unwrap();
+        assert_eq!(meta.make.as_deref(), Some("Canon"));
     }
 }

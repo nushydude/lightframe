@@ -25,8 +25,8 @@ import {
 import type { ImageReference, ResourceGrant } from './folderSession';
 import type { ImageFile, ImageMetadata } from '../types/image';
 import type { ImageCuration } from '../types/curation';
-import type { AppSettings } from '../types/settings';
-import { settingsFromRust, settingsToRust } from '../types/settings';
+import type { AppSettings, PersistedMarkedFolder } from '../types/settings';
+import { persistedMarkedFoldersToRust, settingsFromRust, settingsToRust } from '../types/settings';
 import { projectorWindowTitle } from './windowTitle';
 import { invokeNativeMedia, type MediaWorkContext } from './nativeMedia';
 
@@ -375,9 +375,18 @@ export async function readSettings(): Promise<AppSettings> {
   return settingsFromRust(raw);
 }
 
-/** Write application settings to disk */
+/** Write application settings to disk (marked selections live in marked-selections.json) */
 export async function writeSettings(settings: AppSettings): Promise<void> {
-  return invoke('write_settings', { settings: settingsToRust(settings) });
+  return invoke('write_settings', {
+    settings: { ...settingsToRust(settings), persisted_marked_folders: [] },
+  });
+}
+
+/** Write persisted marked folder selections to dedicated storage */
+export async function writeMarkedSelections(folders: PersistedMarkedFolder[]): Promise<void> {
+  return invoke('write_marked_selections', {
+    folders: persistedMarkedFoldersToRust(folders),
+  });
 }
 
 /** Save a diagnostics snapshot JSON file */

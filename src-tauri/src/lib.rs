@@ -24,7 +24,27 @@ mod windows_jump_list;
 mod windows_shortcuts;
 mod xmp_sidecar;
 
+use std::ffi::OsString;
+use std::path::PathBuf;
 use tauri::{Manager, State};
+
+pub(crate) const ISOLATED_DATA_DIR_ENV: &str = "LIGHTFRAME_ISOLATED_DATA_DIR";
+
+pub(crate) fn parse_isolated_data_dir(raw: Option<OsString>) -> Option<PathBuf> {
+    let raw = raw?;
+    if raw.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
+pub(crate) fn resolve_isolated_data_dir_from_env() -> Option<PathBuf> {
+    parse_isolated_data_dir(std::env::var_os(ISOLATED_DATA_DIR_ENV))
+}
 
 #[tauri::command]
 fn acquire_slideshow_display_inhibition(
@@ -47,7 +67,9 @@ async fn update_recent_folders_jump_list(
     recent_folders: Vec<commands::RecentFolder>,
 ) -> Result<Vec<String>, String> {
     authority::main_only(window.label())?;
-    if app.config().identifier != "com.lightframe.app" {
+    if app.config().identifier != "com.lightframe.app"
+        || app.config().app.app_directories_override.is_some()
+    {
         return Ok(Vec::new());
     }
     let Some(recent_folders) = authority::history::jump_list_entries(&app, recent_folders)? else {
@@ -62,17 +84,21 @@ async fn update_recent_folders_jump_list(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let isolated_data_dir = resolve_isolated_data_dir_from_env();
+    let isolated_mode = isolated_data_dir.is_some();
+
     logging::init_early();
     logging::install_panic_hook();
 
-    if let Err(error) = windows_jump_list::set_process_app_user_model_id() {
-        logging::warn!("startup", "Failed to set LightFrame AppUserModelID: {error}");
+    if !isolated_mode {
+        if let Err(error) = windows_jump_list::set_process_app_user_model_id() {
+            logging::warn!("startup", "Failed to set LightFrame AppUserModelID: {error}");
+        }
     }
 
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_cli::init())
         .plugin(tauri_plugin_process::init());
 
     #[cfg(desktop)]
@@ -95,7 +121,9 @@ pub fn run() {
                 let _ = main_window.show();
             }
             startup_window::spawn_cli_preview_prewarm(app.handle());
-            if app.config().identifier == "com.lightframe.app" {
+            if app.config().identifier == "com.lightframe.app"
+                && app.config().app.app_directories_override.is_none()
+            {
                 windows_shortcuts::repair_lightframe_shortcuts_async(
                     app.path().app_cache_dir().ok(),
                 );
@@ -115,18 +143,32 @@ pub fn run() {
             }
 
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                window.app_handle().state::<authority::Authority>().revoke_window("main");
+                // Signal cancellation to all workers BEFORE revoking authority,
+                // and never block the Win32 UI thread on operation.write() or
+                // watcher worker.join().
                 if let Some(ai_jobs) =
                     window.app_handle().try_state::<ai::job_manager::AiJobManager>()
                 {
                     ai_jobs.cancel_all_jobs();
                 }
+                if let Some(executor) =
+                    window.app_handle().try_state::<media_executor::MediaExecutor>()
+                {
+                    executor.shutdown();
+                }
+                folder_watcher::signal_unwatch_active_folder();
+                let authority = window.app_handle().state::<authority::Authority>().inner().clone();
+                authority.begin_revoke_window("main");
+                let _ = std::thread::Builder::new()
+                    .name("authority-revoke-drain".to_string())
+                    .spawn(move || {
+                        authority.drain_operations();
+                    });
                 if let Some(inhibition) =
                     window.app_handle().try_state::<display_inhibition::DisplayInhibition>()
                 {
                     let _ = inhibition.inner().release();
                 }
-                folder_watcher::unwatch_active_folder();
                 if let Some(projector_window) = window.app_handle().get_webview_window("secondary")
                 {
                     let _ = projector_window.close();
@@ -163,6 +205,7 @@ pub fn run() {
             authority::commands::get_image_tile,
             commands::read_settings,
             commands::write_settings,
+            commands::write_marked_selections,
             update_channels::check_update_channel,
             authority::commands::save_diagnostics_snapshot,
             authority::commands::read_curation_metadata_for_paths,
@@ -208,11 +251,43 @@ pub fn run() {
             logging::get_diagnostics_logs,
             logging::open_logs_folder,
         ])
-        .build(tauri::generate_context!())
+        .build({
+            let mut context = tauri::generate_context!();
+            if let Some(dir) = isolated_data_dir {
+                let _ = std::fs::create_dir_all(&dir);
+                context.config_mut().app.app_directories_override =
+                    Some(tauri::utils::config::AppDirectoriesOverride::Root(dir));
+            }
+            context
+        })
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(ai_jobs) = app.try_state::<ai::job_manager::AiJobManager>() {
+                    ai_jobs.cancel_all_jobs();
+                }
                 app.state::<media_executor::MediaExecutor>().shutdown();
+                folder_watcher::signal_unwatch_active_folder();
+                app.state::<authority::Authority>().begin_revoke_window("main");
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_isolated_data_dir_accepts_only_non_empty_absolute_paths() {
+        assert_eq!(parse_isolated_data_dir(None), None);
+        assert_eq!(parse_isolated_data_dir(Some(OsString::from(""))), None);
+        assert_eq!(parse_isolated_data_dir(Some(OsString::from("   \t  "))), None);
+        assert_eq!(parse_isolated_data_dir(Some(OsString::from("relative/smoke-dir"))), None);
+
+        let absolute = std::env::temp_dir().join("lightframe-isolated-smoke-test");
+        assert_eq!(
+            parse_isolated_data_dir(Some(absolute.clone().into_os_string())),
+            Some(absolute)
+        );
+    }
 }

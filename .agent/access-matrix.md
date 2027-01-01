@@ -14,7 +14,7 @@ both `main` and `secondary`, despite its description naming the main window.
 | Core                | `core:default`. Explicit close, show, focus, position, size, fullscreen query/control and title permissions |
 | Webviews            | `core:webview:allow-create-webview-window`                                                                  |
 | Events              | Core default event access, used for projector synchronization                                               |
-| Dialogs and CLI     | `dialog:default`, `cli:default`                                                                             |
+| Dialogs             | `dialog:default`                                                                                            |
 | Updates and restart | `updater:default`, `process:allow-restart`                                                                  |
 | URL opener          | Only `ms-settings:*`, `ms-windows-store:*`, `https://www.microsoft.com/store/*`                             |
 | Direct reveal       | No `opener:allow-reveal-item-in-dir`. Application reveal uses backend session checks                        |
