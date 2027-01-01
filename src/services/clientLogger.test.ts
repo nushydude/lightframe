@@ -43,6 +43,11 @@ describe('clientLogger', () => {
       )
     ).toBe('Load failed for [redacted-asset-url] and [redacted-asset-url]');
     expect(
+      sanitizeLogText(
+        'Media failed for lightframe-media://localhost/session/s1/image/i1 and http://lightframe-media.localhost/generated/previews/a.jpg?v=1'
+      )
+    ).toBe('Media failed for [redacted-asset-url] and [redacted-asset-url]');
+    expect(
       sanitizeLogText('Failed reading \\\\?\\C:\\Users\\Alice\\My 2026 Summer Vacation\\photo.jpg')
     ).toBe('Failed reading [redacted-path]');
     expect(

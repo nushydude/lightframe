@@ -92,6 +92,7 @@ pub async fn check_update_channel<R: Runtime>(
     webview: Webview<R>,
     channel: UpdateChannel,
 ) -> Result<Option<ChannelUpdateMetadata>, String> {
+    crate::authority::main_only(webview.label())?;
     let current_version = webview.app_handle().package_info().version.to_string();
     let update = match channel {
         UpdateChannel::Stable => {

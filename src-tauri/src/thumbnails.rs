@@ -222,6 +222,8 @@ pub struct GeneratedImageAsset {
     pub file_path: String,
     pub cache_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
@@ -2244,6 +2246,7 @@ fn build_generated_image_asset_with_size(
     GeneratedImageAsset {
         file_path: asset_path.to_string_lossy().to_string(),
         cache_key: cache_hash.to_string(),
+        media_path: crate::media_protocol::generated_media_path(asset_path),
         width: resolved_dimensions.map(|(width, _)| width),
         height: resolved_dimensions.map(|(_, height)| height),
         file_size_bytes,
@@ -2288,7 +2291,7 @@ impl Drop for ScopedTempGeneratedAssetRoot {
     }
 }
 
-fn temp_generated_asset_root() -> PathBuf {
+pub(crate) fn temp_generated_asset_root() -> PathBuf {
     #[cfg(test)]
     {
         if let Some(overridden) = TEST_TEMP_GENERATED_ASSET_ROOT.with(|slot| slot.borrow().clone())

@@ -89,7 +89,7 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     recentFolders,
     updateSettings: options.updateSettings,
   });
-  usePerformanceCacheConfiguration(performanceMode);
+  usePerformanceCacheConfiguration(performanceMode, isMainWindow);
   useIdleMemoryTrim({ isMainWindow, isSecondary, currentImagePath, viewMode });
   useEffect(() => {
     setDefaultZoomMode(isProjectorWindow ? 'fit' : defaultFitMode);

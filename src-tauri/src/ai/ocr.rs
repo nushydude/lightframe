@@ -2,12 +2,132 @@
 //! Windows native `Windows.Media.Ocr`.
 
 use super::job_manager::AiJobHandle;
+use crate::authority::Operation;
+use crate::image_resource_policy::{self, OperationClass};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView};
-use std::path::PathBuf;
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader};
+use std::io;
+use std::path::{Path, PathBuf};
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const MAX_OCR_IMAGE_DIMENSION: u32 = 4096;
+
+/// Decodes a bounded JPEG buffer (from RAW preview or Windows WIC) under `image_resource_policy`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_bounded_jpeg_bytes_for_ocr(
+    bytes: &[u8],
+    operation: OperationClass,
+    container_orientation: Option<image::metadata::Orientation>,
+    context_label: &str,
+) -> Result<DynamicImage, String> {
+    image_resource_policy::validate_decoder_input_reservation(bytes.len() as u64, operation)
+        .map_err(|e| e.to_string())?;
+    let mut reader = ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let policy = image_resource_policy::PolicyLimits::for_operation(operation);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(policy.max_dimension);
+    limits.max_image_height = Some(policy.max_dimension);
+    limits.max_alloc = Some(policy.max_working_bytes);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to inspect {context_label} for OCR: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    image_resource_policy::validate_decoder_memory_with_source(
+        width,
+        height,
+        decoder.total_bytes(),
+        bytes.len() as u64,
+        operation,
+    )
+    .map_err(|e| e.to_string())?;
+    let exif_orientation =
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Failed to decode {context_label} for OCR: {e}"))?;
+    let orientation = container_orientation.unwrap_or(exif_orientation);
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// Decodes an image for OCR within LightFrame's `image_resource_policy`, applying EXIF
+/// orientation and supporting bounded RAW embedded previews and Windows native (WIC) formats.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn decode_image_for_ocr(source_path: &Path) -> Result<DynamicImage, String> {
+    let operation = OperationClass::Crop;
+
+    if crate::raw_preview::is_bounded_raw(source_path) {
+        let (bytes, container_orientation) =
+            crate::raw_preview::embedded_preview(source_path, operation)?;
+        return decode_bounded_jpeg_bytes_for_ocr(
+            &bytes,
+            operation,
+            container_orientation,
+            "RAW preview",
+        );
+    }
+
+    if crate::native_codecs::should_prefer_native_preview(source_path) {
+        match crate::native_codecs::generate_preview_jpeg(source_path, MAX_OCR_IMAGE_DIMENSION) {
+            Ok(bytes) => {
+                return decode_bounded_jpeg_bytes_for_ocr(&bytes, operation, None, "native image");
+            }
+            Err(crate::native_codecs::NativeError::Policy(policy_err)) => {
+                return Err(format!("Image exceeds safe OCR memory limits: {policy_err}"));
+            }
+            Err(crate::native_codecs::NativeError::Codec(_)) => {
+                // Fall through to Rust image decoder below.
+            }
+        }
+    }
+
+    let source = image_resource_policy::ImageSource::open(source_path, operation)
+        .map_err(|e| format!("Failed to open image for OCR: {e}"))?;
+    let mut decoder = match image_resource_policy::decoder_for_source(&source, operation) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            // Only fall back to Windows native WIC for unsupported codec formats, never for
+            // policy, limits, I/O, or corrupt decoding errors.
+            if matches!(err, image::ImageError::Unsupported(_)) {
+                match crate::native_codecs::generate_preview_jpeg(
+                    source_path,
+                    MAX_OCR_IMAGE_DIMENSION,
+                ) {
+                    Ok(bytes) => {
+                        return decode_bounded_jpeg_bytes_for_ocr(
+                            &bytes,
+                            operation,
+                            None,
+                            "native image",
+                        );
+                    }
+                    Err(crate::native_codecs::NativeError::Policy(policy_err)) => {
+                        return Err(format!("Image exceeds safe OCR memory limits: {policy_err}"));
+                    }
+                    Err(crate::native_codecs::NativeError::Codec(_)) => {}
+                }
+            }
+            return Err(format!("Failed to inspect image for OCR: {err}"));
+        }
+    };
+    let (width, height) = decoder.dimensions();
+    let decoder_bytes = decoder.total_bytes();
+    image_resource_policy::validate_decoder_memory_with_source(
+        width,
+        height,
+        decoder_bytes,
+        source.encoded_len(),
+        operation,
+    )
+    .map_err(|e| format!("Image exceeds safe OCR memory limits: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("Failed to read EXIF orientation for OCR: {e}"))?;
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Failed to decode image for OCR: {e}"))?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
 
 /// Prepares an image for `Windows.Media.Ocr`: downscales proportionally with
 /// `FilterType::Triangle` only if width or height exceeds `max_dimension`
@@ -61,7 +181,11 @@ pub fn summarize_ocr_result(text: &str) -> String {
     }
 }
 
-pub fn run_extract_text_job(target_path: PathBuf, handle: AiJobHandle) {
+pub fn run_extract_text_job(
+    target_path: PathBuf,
+    operation: Option<Operation>,
+    handle: AiJobHandle,
+) {
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Text extraction cancelled".to_string()));
         return;
@@ -69,12 +193,12 @@ pub fn run_extract_text_job(target_path: PathBuf, handle: AiJobHandle) {
 
     #[cfg(windows)]
     {
-        run_extract_text_windows(target_path, handle);
+        run_extract_text_windows(target_path, operation, handle);
     }
 
     #[cfg(not(windows))]
     {
-        let _ = target_path;
+        let _ = (target_path, operation);
         handle.finish_failed("Local OCR is only available on Windows.");
     }
 }
@@ -115,7 +239,11 @@ impl Drop for WinRtApartmentGuard {
 }
 
 #[cfg(windows)]
-fn run_extract_text_windows(target_path: PathBuf, handle: AiJobHandle) {
+fn run_extract_text_windows(
+    target_path: PathBuf,
+    operation: Option<Operation>,
+    handle: AiJobHandle,
+) {
     use std::time::Duration;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
@@ -154,10 +282,12 @@ fn run_extract_text_windows(target_path: PathBuf, handle: AiJobHandle) {
 
     let (width, height, bgra) = {
         handle.update_progress("Reading image", 0, 1, None);
-        let decoded = match image::open(&target_path) {
+        let decoded = match crate::authority::run_captured(operation, || {
+            decode_image_for_ocr(&target_path)
+        }) {
             Ok(img) => img,
             Err(err) => {
-                handle.finish_failed(format!("Failed to decode image for OCR: {err}"));
+                handle.finish_failed(err);
                 return;
             }
         };
@@ -339,12 +469,20 @@ mod tests {
     fn pre_cancelled_extract_text_job_finishes_cancelled() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::ExtractText, "Preparing text extraction", 1, None, None, None)
+            .try_start_job(
+                AiJobKind::ExtractText,
+                "Preparing text extraction",
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
             .expect("job should start");
         let job_id = handle.job_id().to_string();
         assert!(manager.cancel_job(&job_id));
 
-        run_extract_text_job(PathBuf::from("nonexistent.png"), handle);
+        run_extract_text_job(PathBuf::from("nonexistent.png"), None, handle);
 
         assert!(!manager.has_active_job());
         let jobs = manager.list_jobs();
@@ -352,5 +490,165 @@ mod tests {
         assert_eq!(jobs[0].status, AiJobStatus::Cancelled);
         assert_eq!(jobs[0].kind, AiJobKind::ExtractText);
         assert!(jobs[0].extracted_text.is_none());
+    }
+
+    #[test]
+    fn decode_image_for_ocr_applies_exif_orientation() {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, Rgb, RgbImage};
+        use tempfile::tempdir;
+
+        // Create a 16x8 landscape image with a red left half and blue right half.
+        let mut img = RgbImage::new(16, 8);
+        for y in 0..8 {
+            for x in 0..16 {
+                let pixel = if x < 8 { Rgb([240, 20, 20]) } else { Rgb([20, 20, 240]) };
+                img.put_pixel(x, y, pixel);
+            }
+        }
+
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 95)
+            .encode(img.as_raw(), 16, 8, ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+
+        // Inject minimal APP1 EXIF segment with Orientation = 6 (Rotate 90 CW).
+        // After 90 CW rotation, 16x8 becomes 8x16, and the red left half becomes the top half.
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, // APP1 marker
+            0x00, 0x22, // length = 34 bytes (including these 2 bytes)
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+            b'M', b'M', // Big-endian TIFF
+            0x00, 0x2A, // TIFF magic 42
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+            0x00, 0x01, // 1 IFD entry
+            0x01, 0x12, // Tag 0x0112 = Orientation
+            0x00, 0x03, // Type SHORT
+            0x00, 0x00, 0x00, 0x01, // Count 1
+            0x00, 0x06, 0x00, 0x00, // Value 6 (Rotate 90 CW)
+            0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
+        ];
+        assert_eq!(&jpeg_bytes[0..2], &[0xFF, 0xD8]);
+        let mut oriented_jpeg = Vec::with_capacity(jpeg_bytes.len() + exif_app1.len());
+        oriented_jpeg.extend_from_slice(&jpeg_bytes[0..2]);
+        oriented_jpeg.extend_from_slice(exif_app1);
+        oriented_jpeg.extend_from_slice(&jpeg_bytes[2..]);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rotated.jpg");
+        std::fs::write(&path, &oriented_jpeg).unwrap();
+
+        let decoded = decode_image_for_ocr(&path).expect("should decode oriented JPEG");
+        assert_eq!(decoded.dimensions(), (8, 16));
+        let top_px = decoded.to_rgb8().get_pixel(4, 2).0;
+        let bottom_px = decoded.to_rgb8().get_pixel(4, 13).0;
+        assert!(top_px[0] > 180 && top_px[2] < 80, "expected red top half, got {top_px:?}");
+        assert!(
+            bottom_px[2] > 180 && bottom_px[0] < 80,
+            "expected blue bottom half, got {bottom_px:?}"
+        );
+    }
+
+    #[test]
+    fn decode_image_for_ocr_rejects_policy_violating_dimensions() {
+        use tempfile::tempdir;
+
+        // Minimal PNG signature + IHDR claiming 50000x50000 RGB8 (well above Crop policy limits).
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        png.extend_from_slice(&13u32.to_be_bytes()); // IHDR length
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&50_000u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&50_000u32.to_be_bytes()); // height
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        let crc = crc32_ieee(&ihdr);
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc.to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bomb.png");
+        std::fs::write(&path, &png).unwrap();
+
+        let err = decode_image_for_ocr(&path).expect_err("oversized image must be rejected");
+        assert!(
+            err.contains("limits") || err.contains("dimension") || err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_bounded_jpeg_bytes_for_ocr_prefers_container_orientation_over_embedded_exif() {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, Rgb, RgbImage};
+
+        let img = RgbImage::from_pixel(16, 8, Rgb([200, 100, 50]));
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .encode(img.as_raw(), 16, 8, ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+
+        // Embed EXIF Orientation = 6 (90 CW) inside the JPEG bytes.
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut embedded = Vec::with_capacity(jpeg_bytes.len() + exif_app1.len());
+        embedded.extend_from_slice(&jpeg_bytes[0..2]);
+        embedded.extend_from_slice(exif_app1);
+        embedded.extend_from_slice(&jpeg_bytes[2..]);
+
+        // Container IFD0 Orientation = 1 (NoTransforms) must take precedence over stale embedded EXIF 6.
+        let decoded = decode_bounded_jpeg_bytes_for_ocr(
+            &embedded,
+            OperationClass::Crop,
+            Some(image::metadata::Orientation::NoTransforms),
+            "RAW preview",
+        )
+        .expect("should decode with container orientation precedence");
+        assert_eq!(decoded.dimensions(), (16, 8));
+    }
+
+    #[test]
+    fn decode_image_for_ocr_rejects_crop_dimension_limit_without_wic_fallback() {
+        use image::{ExtendedColorType, ImageEncoder};
+        use tempfile::tempdir;
+
+        // 40_000 x 16 valid PNG: exceeds OperationClass::Crop max_dimension (32_768)
+        // but is within OperationClass::Preview max_dimension (65_535).
+        // Must be rejected cleanly without falling through to Windows WIC.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wide_crop_limit.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let pixels = vec![128u8; 40_000 * 16];
+        image::codecs::png::PngEncoder::new(file)
+            .write_image(&pixels, 40_000, 16, ExtendedColorType::L8)
+            .expect("encode wide png");
+
+        let err = decode_image_for_ocr(&path)
+            .expect_err("40000x16 PNG must be rejected by Crop policy without WIC fallback");
+        assert!(
+            err.contains("limits") || err.contains("dimension") || err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
     }
 }

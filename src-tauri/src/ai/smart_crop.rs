@@ -14,6 +14,7 @@ use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{face_model_file_path, is_face_detection_ready, runtime_file_path};
 use super::similarity::load_bounded_thumbnail;
 use super::SmartCropSuggestion;
+use crate::authority::{run_captured, Operation};
 use image::imageops::FilterType;
 use image::DynamicImage;
 use std::path::{Path, PathBuf};
@@ -288,6 +289,7 @@ pub fn run_suggest_smart_crops_job(
     app_cache_dir: &Path,
     target_path: PathBuf,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     if handle.is_cancelled() {
@@ -303,7 +305,9 @@ pub fn run_suggest_smart_crops_job(
     );
 
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
-    let thumb_image = match load_bounded_thumbnail(&target_path, &thumbnail_cache_dir) {
+    let thumb_image = match run_captured(operation, || {
+        load_bounded_thumbnail(&target_path, &thumbnail_cache_dir)
+    }) {
         Ok(img) => img,
         Err(err) => {
             handle.finish_failed(format!("Could not decode image for smart crop: {err}"));

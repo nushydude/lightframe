@@ -7,6 +7,7 @@ use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{face_model_file_path, runtime_file_path};
 use super::similarity::{ensure_ort_environment, load_bounded_thumbnail};
 use super::{DetectedFace, ImageFaceAnalysis};
+use crate::authority::{run_captured, Operation};
 use crate::image_analysis::compute_sharpness_score;
 use image::imageops::FilterType;
 use image::DynamicImage;
@@ -513,6 +514,7 @@ pub fn run_detect_faces_job(
     app_cache_dir: &Path,
     candidate_paths: Vec<PathBuf>,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -558,39 +560,51 @@ pub fn run_detect_faces_job(
             return;
         }
 
-        if let Ok(thumb_image) = load_bounded_thumbnail(candidate_path, &thumbnail_cache_dir) {
-            match detector.detect_faces(&thumb_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle) {
-                Ok((raw_detections, transform)) => {
-                    let path_str = candidate_path.to_string_lossy().into_owned();
-                    let Some(analysis) = build_image_face_analysis(
-                        path_str,
-                        &thumb_image,
-                        raw_detections,
-                        &transform,
-                        DEFAULT_FACE_NMS_IOU_THRESHOLD,
-                        Some(&cancel_flag),
-                    ) else {
+        match run_captured(operation.clone(), || {
+            load_bounded_thumbnail(candidate_path, &thumbnail_cache_dir)
+        }) {
+            Ok(thumb_image) => {
+                match detector.detect_faces(&thumb_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle) {
+                    Ok((raw_detections, transform)) => {
+                        let path_str = candidate_path.to_string_lossy().into_owned();
+                        let Some(analysis) = build_image_face_analysis(
+                            path_str,
+                            &thumb_image,
+                            raw_detections,
+                            &transform,
+                            DEFAULT_FACE_NMS_IOU_THRESHOLD,
+                            Some(&cancel_flag),
+                        ) else {
+                            drop(thumb_image);
+                            drop(detector);
+                            handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
+                            return;
+                        };
+                        if analysis.face_count > 0 {
+                            photos_with_faces += 1;
+                        }
+                        analyses.push(analysis);
+                    }
+                    Err(err) if err == "AI_JOB_CANCELLED" => {
                         drop(thumb_image);
                         drop(detector);
                         handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
                         return;
-                    };
-                    if analysis.face_count > 0 {
-                        photos_with_faces += 1;
                     }
-                    analyses.push(analysis);
+                    Err(_) => {
+                        // Skip individual decode/inference failures so one bad file doesn't abort the scan.
+                    }
                 }
-                Err(err) if err == "AI_JOB_CANCELLED" => {
-                    drop(thumb_image);
-                    drop(detector);
-                    handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
-                    return;
-                }
-                Err(_) => {
-                    // Skip individual decode/inference failures so one bad file doesn't abort the scan.
-                }
+                drop(thumb_image);
             }
-            drop(thumb_image);
+            Err(err) if err.starts_with("AUTHORITY_") => {
+                drop(detector);
+                handle.finish_failed(err);
+                return;
+            }
+            Err(_) => {
+                // Skip unreadable individual files.
+            }
         }
 
         let completed = index + 1;

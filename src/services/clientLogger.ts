@@ -112,6 +112,7 @@ function startsPathOrUrlAt(text: string, pos: number): boolean {
   if (
     startsWithIgnoreCase(text, pos, 'file://') ||
     startsWithIgnoreCase(text, pos, 'asset://') ||
+    startsWithIgnoreCase(text, pos, 'lightframe-media://') ||
     startsWithIgnoreCase(text, pos, 'http://') ||
     startsWithIgnoreCase(text, pos, 'https://') ||
     text.startsWith('\\\\', pos) ||
@@ -435,7 +436,10 @@ function matchUrlSpan(
   if (
     startsWithIgnoreCase(text, start, 'asset://') ||
     startsWithIgnoreCase(text, start, 'http://asset.localhost') ||
-    startsWithIgnoreCase(text, start, 'https://asset.localhost')
+    startsWithIgnoreCase(text, start, 'https://asset.localhost') ||
+    startsWithIgnoreCase(text, start, 'lightframe-media://') ||
+    startsWithIgnoreCase(text, start, 'http://lightframe-media.localhost') ||
+    startsWithIgnoreCase(text, start, 'https://lightframe-media.localhost')
   ) {
     return { end: scanTokenEnd(text, start, quotedDelim), replacement: '[redacted-asset-url]' };
   }

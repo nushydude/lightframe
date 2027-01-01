@@ -74,6 +74,7 @@ export interface CropRect {
 export interface GeneratedImageAsset {
   file_path: string;
   cache_key: string;
+  media_path?: string | null;
   width?: number | null;
   height?: number | null;
   file_size_bytes?: number | null;
@@ -796,14 +797,66 @@ export async function openUrlExternal(url: string): Promise<void> {
   return openUrl(url);
 }
 
-/** Convert a local file path to a Tauri asset protocol URL */
-export function convertFileSrc(path: string): string {
-  return tauriConvertFileSrc(path);
+const MEDIA_PROTOCOL = 'lightframe-media';
+const GENERATED_MEDIA_BUCKETS = new Set([
+  'thumbnails',
+  'previews',
+  'tiles',
+  'animation-frames',
+  'temp-fallback',
+]);
+
+function mediaProtocolOrigin(): string {
+  return tauriConvertFileSrc('', MEDIA_PROTOCOL).replace(/\/+$/, '');
 }
 
-/** Convert a generated cached image asset into a URL with a stable cache-busting token */
+function buildMediaProtocolUrl(segments: readonly string[]): string {
+  const encodedPath = segments.map((segment) => encodeURIComponent(segment)).join('/');
+  return `${mediaProtocolOrigin()}/${encodedPath}`;
+}
+
+function parseGeneratedMediaSegments(asset: GeneratedImageAsset): [string, string] {
+  if (asset.media_path) {
+    const parts = asset.media_path.replace(/^\/+/, '').split('/');
+    if (
+      parts.length === 3 &&
+      parts[0] === 'generated' &&
+      GENERATED_MEDIA_BUCKETS.has(parts[1]) &&
+      parts[2]
+    ) {
+      return [parts[1], parts[2]];
+    }
+  }
+
+  const normalized = asset.file_path.replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const fileName = parts[parts.length - 1];
+    const parent = parts[parts.length - 2];
+    if (GENERATED_MEDIA_BUCKETS.has(parent)) {
+      return [parent, fileName];
+    }
+    if (
+      parent === 'lightframe-generated-assets' ||
+      parent.startsWith('lightframe-generated-assets-test-')
+    ) {
+      return ['temp-fallback', fileName];
+    }
+  }
+
+  throw new Error('Generated asset path is outside allowed media cache buckets');
+}
+
+/** Convert an authorized session image path to a session-scoped lightframe-media protocol URL */
+export function convertFileSrc(path: string): string {
+  const { sessionId, imageId } = imageReference(path);
+  return buildMediaProtocolUrl(['session', sessionId, 'image', imageId]);
+}
+
+/** Convert a generated cached image asset into a lightframe-media URL with a stable cache-busting token */
 export function generatedImageAssetToUrl(asset: GeneratedImageAsset): string {
-  const url = new URL(convertFileSrc(asset.file_path));
+  const [bucket, fileName] = parseGeneratedMediaSegments(asset);
+  const url = new URL(buildMediaProtocolUrl(['generated', bucket, fileName]));
   url.searchParams.set('v', asset.cache_key);
   return url.toString();
 }
@@ -929,6 +982,8 @@ export interface AiJobSnapshot {
   phase: string;
   completed: number;
   total: number;
+  sessionId?: string | null;
+  revision?: number;
   message?: string | null;
   error?: string | null;
   targetPath?: string | null;

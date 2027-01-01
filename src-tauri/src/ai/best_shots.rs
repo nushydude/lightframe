@@ -18,6 +18,7 @@ use super::similarity::{
     cosine_similarity, load_bounded_thumbnail, ClipVisionEncoder, EmbeddingContext,
 };
 use super::BestShotScore;
+use crate::authority::{run_captured, Operation};
 use crate::image_analysis::compute_sharpness_score;
 use crate::thumbnails::resolve_source_metadata;
 use std::path::{Path, PathBuf};
@@ -203,8 +204,16 @@ fn score_best_shot_candidate(
         return Err(CandidateScoreError::Cancelled);
     }
 
-    let source_meta = resolve_source_metadata(candidate_path, None, None)
-        .map_err(|_| CandidateScoreError::Skip)?;
+    let source_meta = run_captured(ctx.operation.cloned(), || {
+        resolve_source_metadata(candidate_path, None, None)
+    })
+    .map_err(|err| {
+        if err.starts_with("AUTHORITY_") {
+            CandidateScoreError::Fatal(err)
+        } else {
+            CandidateScoreError::Skip
+        }
+    })?;
     let key = EmbeddingKey {
         canonical_path: candidate_path,
         mtime_nanos: source_meta.modified_epoch_nanos,
@@ -214,8 +223,16 @@ fn score_best_shot_candidate(
 
     let (embedding, sharpness) = if let Some(cached) = get_cached_embedding(ctx.emb_cache_dir, &key)
     {
-        let thumb_image = load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
-            .map_err(|_| CandidateScoreError::Skip)?;
+        let thumb_image = run_captured(ctx.operation.cloned(), || {
+            load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
+        })
+        .map_err(|err| {
+            if err.starts_with("AUTHORITY_") {
+                CandidateScoreError::Fatal(err)
+            } else {
+                CandidateScoreError::Skip
+            }
+        })?;
         let sharpness = compute_sharpness_score(&thumb_image);
         drop(thumb_image);
         (cached, sharpness)
@@ -227,8 +244,16 @@ fn score_best_shot_candidate(
             *vision_encoder = Some(loaded);
         }
 
-        let thumb_image = load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
-            .map_err(|_| CandidateScoreError::Skip)?;
+        let thumb_image = run_captured(ctx.operation.cloned(), || {
+            load_bounded_thumbnail(candidate_path, ctx.thumbnail_cache_dir)
+        })
+        .map_err(|err| {
+            if err.starts_with("AUTHORITY_") {
+                CandidateScoreError::Fatal(err)
+            } else {
+                CandidateScoreError::Skip
+            }
+        })?;
         let sharpness = compute_sharpness_score(&thumb_image);
 
         let active_encoder = vision_encoder
@@ -288,6 +313,7 @@ pub fn run_rank_best_shots_job(
     app_cache_dir: &Path,
     candidate_paths: Vec<PathBuf>,
     performance_mode: &str,
+    operation: Option<Operation>,
     handle: AiJobHandle,
 ) {
     let runtime_path = runtime_file_path(app_cache_dir);
@@ -386,6 +412,7 @@ pub fn run_rank_best_shots_job(
         runtime_path: &runtime_path,
         model_path: &vision_model_path,
         intra_op_threads,
+        operation: operation.as_ref(),
     };
 
     let total = candidate_paths.len().max(1);

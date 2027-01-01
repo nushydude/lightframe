@@ -44,6 +44,17 @@ type PendingJobRequest =
   | { kind: 'extractText'; targetPath: string }
   | { kind: 'suggestSmartCrops'; imagePath: string };
 
+interface TrackedActiveJob {
+  jobId: string;
+  kind: AiJobSnapshot['kind'];
+  sessionId: string | null;
+}
+
+interface ResumeRequestContext {
+  sessionId: string | null;
+  folderPath: string | null;
+}
+
 interface SimilarityModeState {
   isActive: boolean;
   mode: 'similar' | 'semantic';
@@ -145,29 +156,64 @@ function isTerminalJobStatus(status: AiJobSnapshot['status']): boolean {
   return status === 'completed' || status === 'cancelled' || status === 'failed';
 }
 
-function isSearchJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return (
-    kind === 'findSimilar' ||
-    kind === 'semanticSearch' ||
-    kind === 'findDuplicates' ||
-    kind === 'autoTag' ||
-    kind === 'rankBestShots' ||
-    kind === 'detectFaces'
-  );
+function isSessionScopedJobKind(kind: AiJobSnapshot['kind']): boolean {
+  return kind !== 'downloadModel';
 }
 
 function isReplaceableJobKind(kind: AiJobSnapshot['kind']): boolean {
-  return (
-    isSearchJobKind(kind) ||
-    kind === 'extractText' ||
-    kind === 'suggestSmartCrops' ||
-    kind === 'removeBackground'
+  return isSessionScopedJobKind(kind);
+}
+
+function isSnapshotForCurrentSession(
+  snapshot: AiJobSnapshot,
+  currentSessionId: string | null
+): boolean {
+  if (!isSessionScopedJobKind(snapshot.kind) || snapshot.sessionId == null) {
+    return true;
+  }
+  return snapshot.sessionId === currentSessionId;
+}
+
+function shouldAcceptSnapshot(
+  existing: AiJobSnapshot | undefined,
+  incoming: AiJobSnapshot
+): boolean {
+  if (!existing) {
+    return true;
+  }
+  if (
+    typeof existing.revision === 'number' &&
+    Number.isFinite(existing.revision) &&
+    typeof incoming.revision === 'number' &&
+    Number.isFinite(incoming.revision)
+  ) {
+    if (incoming.revision !== existing.revision) {
+      return incoming.revision > existing.revision;
+    }
+    return !(isTerminalJobStatus(existing.status) && !isTerminalJobStatus(incoming.status));
+  }
+
+  if (isTerminalJobStatus(existing.status) && !isTerminalJobStatus(incoming.status)) {
+    return false;
+  }
+  if (existing.status === 'running' && incoming.status === 'queued') {
+    return false;
+  }
+  return !(
+    existing.status === 'running' &&
+    incoming.status === 'running' &&
+    incoming.total === existing.total &&
+    incoming.completed < existing.completed
   );
 }
 
 function recordSupersededJobId(existing: string[], jobId: string): string[] {
   if (existing.includes(jobId)) return existing;
   return [jobId, ...existing].slice(0, MAX_SUPERSEDED_JOB_IDS);
+}
+
+function recordSupersededJobIds(existing: string[], jobIds: string[]): string[] {
+  return jobIds.reduce((acc, jobId) => recordSupersededJobId(acc, jobId), existing);
 }
 
 function notifyAiToast(message: string, kind: 'info' | 'error') {
@@ -206,15 +252,93 @@ function compactJobSnapshot(snapshot: AiJobSnapshot): AiJobSnapshot {
   return compacted;
 }
 
-function upsertJob(jobs: AiJobSnapshot[], incoming: AiJobSnapshot): AiJobSnapshot[] {
+function upsertJob(
+  jobs: AiJobSnapshot[],
+  incoming: AiJobSnapshot
+): { jobs: AiJobSnapshot[]; accepted: boolean } {
+  const index = jobs.findIndex((job) => job.jobId === incoming.jobId);
+  if (index !== -1 && !shouldAcceptSnapshot(jobs[index], incoming)) {
+    return { jobs, accepted: false };
+  }
   const stored = compactJobSnapshot(incoming);
-  const index = jobs.findIndex((job) => job.jobId === stored.jobId);
   if (index === -1) {
-    return [stored, ...jobs].slice(0, 20);
+    return { jobs: [stored, ...jobs].slice(0, 20), accepted: true };
   }
   const next = [...jobs];
   next[index] = stored;
-  return next;
+  return { jobs: next, accepted: true };
+}
+
+function mergeHydratedJobs(
+  existingJobs: AiJobSnapshot[],
+  remoteJobs: AiJobSnapshot[],
+  currentSessionId: string | null
+): { jobs: AiJobSnapshot[]; completedJobIds: Set<string> } {
+  const byId = new Map<string, AiJobSnapshot>();
+  for (const job of existingJobs) {
+    byId.set(job.jobId, job);
+  }
+
+  const completedJobIds = new Set<string>();
+  for (const snapshot of remoteJobs) {
+    if (!isSnapshotForCurrentSession(snapshot, currentSessionId)) {
+      continue;
+    }
+    if (shouldAcceptSnapshot(byId.get(snapshot.jobId), snapshot)) {
+      byId.set(snapshot.jobId, compactJobSnapshot(snapshot));
+      if (isTerminalJobStatus(snapshot.status)) {
+        completedJobIds.add(snapshot.jobId);
+      }
+    }
+  }
+
+  const active: AiJobSnapshot[] = [];
+  const terminal: AiJobSnapshot[] = [];
+  for (const job of byId.values()) {
+    if (isActiveJobStatus(job.status)) {
+      active.push(job);
+    } else {
+      terminal.push(job);
+    }
+  }
+
+  return {
+    jobs: [...active, ...terminal].slice(0, 20),
+    completedJobIds,
+  };
+}
+
+function hasActiveDownloadJob(state: AiStoreState): boolean {
+  return (
+    state.activeJob?.kind === 'downloadModel' ||
+    state.trackedActiveJobs.some((job) => job.kind === 'downloadModel')
+  );
+}
+
+function findActiveReplaceableJobId(state: AiStoreState): string | null {
+  if (state.activeJob && isReplaceableJobKind(state.activeJob.kind)) {
+    return state.activeJob.jobId;
+  }
+  const tracked = state.trackedActiveJobs.find((job) => isReplaceableJobKind(job.kind));
+  return tracked?.jobId ?? null;
+}
+
+function collectActiveSessionJobIds(state: AiStoreState): string[] {
+  const ids = new Set<string>();
+  if (state.activeJob && isSessionScopedJobKind(state.activeJob.kind)) {
+    ids.add(state.activeJob.jobId);
+  }
+  for (const job of state.jobs) {
+    if (isActiveJobStatus(job.status) && isSessionScopedJobKind(job.kind)) {
+      ids.add(job.jobId);
+    }
+  }
+  for (const tracked of state.trackedActiveJobs) {
+    if (isSessionScopedJobKind(tracked.kind)) {
+      ids.add(tracked.jobId);
+    }
+  }
+  return Array.from(ids);
 }
 
 interface AiStoreState {
@@ -225,7 +349,9 @@ interface AiStoreState {
   activeJob: AiJobSnapshot | null;
   downloadPromptRequest: PendingAiRequest | null;
   resumeRequestAfterDownload: PendingAiRequest | null;
+  resumeRequestContext: ResumeRequestContext | null;
   pendingSearchRequest: PendingJobRequest | null;
+  trackedActiveJobs: TrackedActiveJob[];
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
   duplicateMode: DuplicateModeState;
@@ -254,6 +380,7 @@ interface AiStoreState {
   clearEmbeddingCache: () => Promise<void>;
   cancelJob: (jobId: string) => Promise<void>;
   cancelActiveSimilarityJob: () => Promise<void>;
+  clearForFolderChange: () => Promise<void>;
   setSimilarityMinScore: (minScore: number) => void;
   selectAutoTag: (label: string | null) => void;
   setBestShotSlice: (slice: BestShotSlice) => void;
@@ -265,211 +392,228 @@ interface AiStoreState {
   exitFaceMode: () => void;
 }
 
-async function startFindSimilarScan(
-  targetPath: string,
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
+type AiStoreSet = (
+  partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)
+) => void;
+
+interface StartJobOptions {
+  kind: AiJobSnapshot['kind'];
+  sessionId: string | null;
+  errorPrefix: string;
+  missingModelRequest?: PendingAiRequest;
+  onMissingModel?: (request: PendingAiRequest) => void;
+  onJobStarted: (job: TrackedActiveJob) => void;
+  start: () => Promise<{ jobId: string }>;
+}
+
+async function runAiJobStart(options: StartJobOptions): Promise<void> {
   try {
-    await findSimilarImages(targetPath);
+    const response = await options.start();
+    if (response?.jobId) {
+      options.onJobStarted({
+        jobId: response.jobId,
+        kind: options.kind,
+        sessionId: options.sessionId,
+      });
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'findSimilar', targetPath });
+    if (
+      options.missingModelRequest &&
+      options.onMissingModel &&
+      message.includes('AI_MODEL_NOT_INSTALLED')
+    ) {
+      options.onMissingModel(options.missingModelRequest);
       return;
     }
-    notifyAiToast(`Could not start similarity scan: ${message}`, 'error');
+    notifyAiToast(`${options.errorPrefix}: ${message}`, 'error');
   }
 }
 
-async function startSemanticSearchScan(
-  query: string,
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
-  const sessionId = useViewerStore.getState().sessionId;
-  if (!sessionId) {
-    notifyAiToast('Open a folder before running AI search.', 'info');
+function recordStartedJob(job: TrackedActiveJob, get: () => AiStoreState, set: AiStoreSet) {
+  const currentSessionId = useViewerStore.getState().sessionId;
+  if (isSessionScopedJobKind(job.kind) && job.sessionId !== currentSessionId) {
+    set((state) => ({
+      supersededJobIds: recordSupersededJobId(state.supersededJobIds, job.jobId),
+    }));
+    void get().cancelJob(job.jobId);
     return;
   }
 
-  try {
-    await searchImagesByText(sessionId, query);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'semanticSearch', query });
-      return;
-    }
-    notifyAiToast(`Could not start AI search: ${message}`, 'error');
-  }
-}
-
-async function startFindDuplicatesScan(
-  minSimilarity: number,
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
-  const sessionId = useViewerStore.getState().sessionId;
-  if (!sessionId) {
-    notifyAiToast('Open a folder before scanning for duplicates.', 'info');
+  const existing = get().jobs.find((entry) => entry.jobId === job.jobId);
+  if (existing && isTerminalJobStatus(existing.status)) {
     return;
   }
 
-  try {
-    await findDuplicateClusters(sessionId, minSimilarity);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'findDuplicates', minSimilarity });
-      return;
-    }
-    notifyAiToast(`Could not start duplicate scan: ${message}`, 'error');
-  }
+  set((state) => ({
+    trackedActiveJobs: state.trackedActiveJobs.some((entry) => entry.jobId === job.jobId)
+      ? state.trackedActiveJobs
+      : [job, ...state.trackedActiveJobs].slice(0, MAX_SUPERSEDED_JOB_IDS),
+  }));
 }
 
-async function startAutoTagScan(
-  onMissingModel: (request: PendingAiRequest) => void
+async function runSessionAiJobStart(
+  request: PendingAiRequest,
+  emptyMessage: string,
+  errorPrefix: string,
+  start: (sessionId: string) => Promise<{ jobId: string }>,
+  onMissingModel: (missing: PendingAiRequest) => void,
+  onJobStarted: (job: TrackedActiveJob) => void
 ): Promise<void> {
   const sessionId = useViewerStore.getState().sessionId;
   if (!sessionId) {
-    notifyAiToast('Open a folder before auto-tagging photos.', 'info');
+    notifyAiToast(emptyMessage, 'info');
     return;
   }
-
-  try {
-    await autoTagImages(sessionId);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'autoTag' });
-      return;
-    }
-    notifyAiToast(`Could not start auto-tagging: ${message}`, 'error');
-  }
-}
-
-async function startRankBestShotsScan(
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
-  const sessionId = useViewerStore.getState().sessionId;
-  if (!sessionId) {
-    notifyAiToast('Open a folder before ranking best shots.', 'info');
-    return;
-  }
-
-  try {
-    await rankBestShots(sessionId);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'rankBestShots' });
-      return;
-    }
-    notifyAiToast(`Could not start best shot ranking: ${message}`, 'error');
-  }
-}
-
-async function startDetectFacesScan(
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
-  const sessionId = useViewerStore.getState().sessionId;
-  if (!sessionId) {
-    notifyAiToast('Open a folder before detecting faces.', 'info');
-    return;
-  }
-
-  try {
-    await detectFaces(sessionId);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'detectFaces' });
-      return;
-    }
-    notifyAiToast(`Could not start face detection: ${message}`, 'error');
-  }
-}
-
-async function startExtractTextScan(targetPath: string): Promise<void> {
-  try {
-    await extractTextFromImage(targetPath);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    notifyAiToast(`Could not extract text: ${message}`, 'error');
-  }
-}
-
-async function startSuggestSmartCropsScan(imagePath: string): Promise<void> {
-  try {
-    await suggestSmartCrops(imagePath);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    notifyAiToast(`Could not suggest smart crops: ${message}`, 'error');
-  }
-}
-
-async function startRemoveBackgroundScan(
-  targetPath: string,
-  onMissingModel: (request: PendingAiRequest) => void
-): Promise<void> {
-  try {
-    await removeImageBackground(targetPath);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('AI_MODEL_NOT_INSTALLED')) {
-      onMissingModel({ kind: 'removeBackground', targetPath });
-      return;
-    }
-    notifyAiToast(`Could not start subject cutout: ${message}`, 'error');
-  }
+  await runAiJobStart({
+    kind: request.kind,
+    sessionId,
+    errorPrefix,
+    missingModelRequest: request,
+    onMissingModel,
+    onJobStarted,
+    start: () => start(sessionId),
+  });
 }
 
 async function startPendingRequest(
   request: PendingJobRequest,
-  onMissingModel: (missing: PendingAiRequest) => void
+  onMissingModel: (missing: PendingAiRequest) => void,
+  onJobStarted: (job: TrackedActiveJob) => void
 ): Promise<void> {
-  if (request.kind === 'findSimilar') {
-    await startFindSimilarScan(request.targetPath, onMissingModel);
-  } else if (request.kind === 'semanticSearch') {
-    await startSemanticSearchScan(request.query, onMissingModel);
-  } else if (request.kind === 'findDuplicates') {
-    await startFindDuplicatesScan(request.minSimilarity, onMissingModel);
-  } else if (request.kind === 'autoTag') {
-    await startAutoTagScan(onMissingModel);
-  } else if (request.kind === 'rankBestShots') {
-    await startRankBestShotsScan(onMissingModel);
-  } else if (request.kind === 'detectFaces') {
-    await startDetectFacesScan(onMissingModel);
-  } else if (request.kind === 'removeBackground') {
-    await startRemoveBackgroundScan(request.targetPath, onMissingModel);
-  } else if (request.kind === 'suggestSmartCrops') {
-    await startSuggestSmartCropsScan(request.imagePath);
-  } else {
-    await startExtractTextScan(request.targetPath);
+  const currentSessionId = useViewerStore.getState().sessionId;
+  switch (request.kind) {
+    case 'findSimilar':
+      return runAiJobStart({
+        kind: 'findSimilar',
+        sessionId: currentSessionId,
+        errorPrefix: 'Could not start similarity scan',
+        missingModelRequest: request,
+        onMissingModel,
+        onJobStarted,
+        start: () => findSimilarImages(request.targetPath),
+      });
+    case 'semanticSearch':
+      return runSessionAiJobStart(
+        request,
+        'Open a folder before running AI search.',
+        'Could not start AI search',
+        (sessionId) => searchImagesByText(sessionId, request.query),
+        onMissingModel,
+        onJobStarted
+      );
+    case 'findDuplicates':
+      return runSessionAiJobStart(
+        request,
+        'Open a folder before scanning for duplicates.',
+        'Could not start duplicate scan',
+        (sessionId) => findDuplicateClusters(sessionId, request.minSimilarity),
+        onMissingModel,
+        onJobStarted
+      );
+    case 'autoTag':
+      return runSessionAiJobStart(
+        request,
+        'Open a folder before auto-tagging photos.',
+        'Could not start auto-tagging',
+        autoTagImages,
+        onMissingModel,
+        onJobStarted
+      );
+    case 'rankBestShots':
+      return runSessionAiJobStart(
+        request,
+        'Open a folder before ranking best shots.',
+        'Could not start best shot ranking',
+        rankBestShots,
+        onMissingModel,
+        onJobStarted
+      );
+    case 'detectFaces':
+      return runSessionAiJobStart(
+        request,
+        'Open a folder before detecting faces.',
+        'Could not start face detection',
+        detectFaces,
+        onMissingModel,
+        onJobStarted
+      );
+    case 'removeBackground':
+      return runAiJobStart({
+        kind: 'removeBackground',
+        sessionId: currentSessionId,
+        errorPrefix: 'Could not start subject cutout',
+        missingModelRequest: request,
+        onMissingModel,
+        onJobStarted,
+        start: () => removeImageBackground(request.targetPath),
+      });
+    case 'suggestSmartCrops':
+      return runAiJobStart({
+        kind: 'suggestSmartCrops',
+        sessionId: currentSessionId,
+        errorPrefix: 'Could not suggest smart crops',
+        onJobStarted,
+        start: () => suggestSmartCrops(request.imagePath),
+      });
+    case 'extractText':
+      return runAiJobStart({
+        kind: 'extractText',
+        sessionId: currentSessionId,
+        errorPrefix: 'Could not extract text',
+        onJobStarted,
+        start: () => extractTextFromImage(request.targetPath),
+      });
   }
+}
+
+async function supersedeOrStartRequest(
+  request: PendingJobRequest,
+  get: () => AiStoreState,
+  set: AiStoreSet
+): Promise<void> {
+  const existingJobId = findActiveReplaceableJobId(get());
+  if (existingJobId) {
+    set((state) => ({
+      pendingSearchRequest: request,
+      supersededJobIds: recordSupersededJobId(state.supersededJobIds, existingJobId),
+    }));
+    await get().cancelJob(existingJobId);
+    return;
+  }
+
+  await startPendingRequest(
+    request,
+    (missing) => set({ downloadPromptRequest: missing }),
+    (job) => recordStartedJob(job, get, set)
+  );
 }
 
 async function queueOrStartSearchRequest(
   request: PendingAiRequest,
   isReady: (status: AiStatus | null) => boolean,
   get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+  set: AiStoreSet
 ): Promise<void> {
   const status = get().status ?? (await get().refreshStatus());
   if (!isReady(status)) {
     set({ downloadPromptRequest: request });
     return;
   }
+  await supersedeOrStartRequest(request, get, set);
+}
 
-  const existing = get().activeJob;
-  if (existing && isReplaceableJobKind(existing.kind)) {
-    set((state) => ({
-      pendingSearchRequest: request,
-      supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
-    }));
-    await get().cancelJob(existing.jobId);
+async function queueOrStartNonModelRequest(
+  request:
+    { kind: 'extractText'; targetPath: string } | { kind: 'suggestSmartCrops'; imagePath: string },
+  get: () => AiStoreState,
+  set: AiStoreSet
+): Promise<void> {
+  if (hasActiveDownloadJob(get())) {
+    notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
     return;
   }
-
-  await startPendingRequest(request, (missing) => set({ downloadPromptRequest: missing }));
+  await supersedeOrStartRequest(request, get, set);
 }
 
 export const useAiStore = create<AiStoreState>((set, get) => ({
@@ -480,7 +624,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   activeJob: null,
   downloadPromptRequest: null,
   resumeRequestAfterDownload: null,
+  resumeRequestContext: null,
   pendingSearchRequest: null,
+  trackedActiveJobs: [],
   supersededJobIds: [],
   similarityMode: EMPTY_SIMILARITY_MODE,
   duplicateMode: EMPTY_DUPLICATE_MODE,
@@ -506,18 +652,47 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   hydrateJobs: async () => {
     try {
-      const jobs = (await getAiJobs()).map(compactJobSnapshot);
-      const activeJob = jobs.find((job) => isActiveJobStatus(job.status)) ?? null;
-      set({ jobs, activeJob });
+      const remoteJobs = await getAiJobs();
+      const currentSessionId = useViewerStore.getState().sessionId;
+      set((state) => {
+        const { jobs, completedJobIds } = mergeHydratedJobs(
+          state.jobs,
+          remoteJobs,
+          currentSessionId
+        );
+        return {
+          jobs,
+          trackedActiveJobs: state.trackedActiveJobs.filter(
+            (item) => !completedJobIds.has(item.jobId)
+          ),
+          activeJob: jobs.find((job) => isActiveJobStatus(job.status)) ?? null,
+        };
+      });
     } catch {
       // Ignore hydration errors in secondary windows or non-Tauri environments.
     }
   },
 
   applyJobUpdate: (snapshot) => {
-    const nextJobs = upsertJob(get().jobs, snapshot);
+    const currentSessionId = useViewerStore.getState().sessionId;
+    if (!isSnapshotForCurrentSession(snapshot, currentSessionId)) {
+      return;
+    }
+
+    const result = upsertJob(get().jobs, snapshot);
+    if (!result.accepted) {
+      return;
+    }
+
+    const nextJobs = result.jobs;
     const activeJob = nextJobs.find((job) => isActiveJobStatus(job.status)) ?? null;
-    set({ jobs: nextJobs, activeJob });
+    set((state) => ({
+      jobs: nextJobs,
+      activeJob,
+      trackedActiveJobs: isTerminalJobStatus(snapshot.status)
+        ? state.trackedActiveJobs.filter((item) => item.jobId !== snapshot.jobId)
+        : state.trackedActiveJobs,
+    }));
 
     if (snapshot.kind === 'downloadModel') {
       handleDownloadJobUpdate(snapshot, get, set);
@@ -597,37 +772,11 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   requestExtractText: async (targetPath) => {
-    const existing = get().activeJob;
-    if (existing && existing.kind === 'downloadModel') {
-      notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
-      return;
-    }
-    if (existing && isReplaceableJobKind(existing.kind)) {
-      set((state) => ({
-        pendingSearchRequest: { kind: 'extractText', targetPath },
-        supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
-      }));
-      await get().cancelJob(existing.jobId);
-      return;
-    }
-    await startExtractTextScan(targetPath);
+    await queueOrStartNonModelRequest({ kind: 'extractText', targetPath }, get, set);
   },
 
   requestSmartCrops: async (imagePath) => {
-    const existing = get().activeJob;
-    if (existing && existing.kind === 'downloadModel') {
-      notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
-      return;
-    }
-    if (existing && isReplaceableJobKind(existing.kind)) {
-      set((state) => ({
-        pendingSearchRequest: { kind: 'suggestSmartCrops', imagePath },
-        supersededJobIds: recordSupersededJobId(state.supersededJobIds, existing.jobId),
-      }));
-      await get().cancelJob(existing.jobId);
-      return;
-    }
-    await startSuggestSmartCropsScan(imagePath);
+    await queueOrStartNonModelRequest({ kind: 'suggestSmartCrops', imagePath }, get, set);
   },
 
   requestRemoveBackground: async (targetPath) => {
@@ -648,23 +797,36 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   confirmDownloadAndContinue: async () => {
     const request = get().downloadPromptRequest;
+    const { sessionId, folderPath } = useViewerStore.getState();
     set({
       downloadPromptRequest: null,
       resumeRequestAfterDownload: request,
+      resumeRequestContext: request ? { sessionId, folderPath } : null,
     });
     await get().startDownloadModel();
   },
 
   dismissDownloadPrompt: () => {
-    set({ downloadPromptRequest: null, resumeRequestAfterDownload: null });
+    set({
+      downloadPromptRequest: null,
+      resumeRequestAfterDownload: null,
+      resumeRequestContext: null,
+    });
   },
 
   startDownloadModel: async () => {
     try {
-      await downloadAiModel();
+      const response = await downloadAiModel();
+      if (response?.jobId) {
+        recordStartedJob(
+          { jobId: response.jobId, kind: 'downloadModel', sessionId: null },
+          get,
+          set
+        );
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      set({ resumeRequestAfterDownload: null });
+      set({ resumeRequestAfterDownload: null, resumeRequestContext: null });
       notifyAiToast(`Could not start AI download: ${message}`, 'error');
     }
   },
@@ -684,6 +846,16 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       notifyAiToast(`Could not remove AI model: ${message}`, 'error');
+      const refreshed = await get().refreshStatus();
+      if (refreshed && !refreshed.ready) {
+        set({
+          similarityMode: EMPTY_SIMILARITY_MODE,
+          duplicateMode: EMPTY_DUPLICATE_MODE,
+          autoTagMode: EMPTY_AUTO_TAG_MODE,
+          bestShotMode: EMPTY_BEST_SHOT_MODE,
+          faceMode: EMPTY_FACE_MODE,
+        });
+      }
     }
   },
 
@@ -700,7 +872,24 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   cancelJob: async (jobId) => {
     try {
-      await cancelAiJob(jobId);
+      const cancelled = await cancelAiJob(jobId);
+      if (!cancelled) {
+        set((state) => ({
+          trackedActiveJobs: state.trackedActiveJobs.filter((job) => job.jobId !== jobId),
+          jobs: state.jobs.filter((job) => !(job.jobId === jobId && isActiveJobStatus(job.status))),
+          activeJob: state.activeJob?.jobId === jobId ? null : state.activeJob,
+        }));
+        await get().hydrateJobs();
+        const pending = get().pendingSearchRequest;
+        if (pending && !findActiveReplaceableJobId(get()) && !hasActiveDownloadJob(get())) {
+          set({ pendingSearchRequest: null });
+          void startPendingRequest(
+            pending,
+            (missing) => set({ downloadPromptRequest: missing }),
+            (job) => recordStartedJob(job, get, set)
+          );
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       notifyAiToast(`Could not cancel AI job: ${message}`, 'error');
@@ -708,17 +897,41 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   cancelActiveSimilarityJob: async () => {
-    const active = get().activeJob;
+    const jobIds = collectActiveSessionJobIds(get());
     set((state) => ({
       pendingSearchRequest: null,
-      supersededJobIds:
-        active && isSearchJobKind(active.kind)
-          ? recordSupersededJobId(state.supersededJobIds, active.jobId)
-          : state.supersededJobIds,
+      resumeRequestAfterDownload: null,
+      resumeRequestContext: null,
+      trackedActiveJobs: state.trackedActiveJobs.filter((job) => !isSessionScopedJobKind(job.kind)),
+      supersededJobIds: recordSupersededJobIds(state.supersededJobIds, jobIds),
     }));
-    if (active && isSearchJobKind(active.kind)) {
-      await get().cancelJob(active.jobId);
-    }
+    await Promise.all(jobIds.map((jobId) => get().cancelJob(jobId)));
+  },
+
+  clearForFolderChange: async () => {
+    const jobIds = collectActiveSessionJobIds(get());
+    set((state) => {
+      const remainingJobs = state.jobs.filter((job) => !isSessionScopedJobKind(job.kind));
+      return {
+        pendingSearchRequest: null,
+        resumeRequestAfterDownload: null,
+        resumeRequestContext: null,
+        downloadPromptRequest: null,
+        trackedActiveJobs: state.trackedActiveJobs.filter(
+          (job) => !isSessionScopedJobKind(job.kind)
+        ),
+        supersededJobIds: recordSupersededJobIds(state.supersededJobIds, jobIds),
+        similarityMode: EMPTY_SIMILARITY_MODE,
+        duplicateMode: EMPTY_DUPLICATE_MODE,
+        autoTagMode: EMPTY_AUTO_TAG_MODE,
+        bestShotMode: EMPTY_BEST_SHOT_MODE,
+        faceMode: EMPTY_FACE_MODE,
+        smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS,
+        jobs: remainingJobs,
+        activeJob: remainingJobs.find((job) => isActiveJobStatus(job.status)) ?? null,
+      };
+    });
+    await Promise.all(jobIds.map((jobId) => get().cancelJob(jobId)));
   },
 
   setSimilarityMinScore: (minScore) => {
@@ -786,11 +999,25 @@ function handleDownloadJobUpdate(
 ) {
   if (snapshot.status === 'completed') {
     const resumeRequest = get().resumeRequestAfterDownload;
-    set({ resumeRequestAfterDownload: null, downloadPromptRequest: null });
+    const resumeContext = get().resumeRequestContext;
+    set({
+      resumeRequestAfterDownload: null,
+      resumeRequestContext: null,
+      downloadPromptRequest: null,
+    });
     void get()
       .refreshStatus()
       .then(() => {
         if (!resumeRequest) return;
+        if (resumeContext) {
+          const current = useViewerStore.getState();
+          if (
+            current.sessionId !== resumeContext.sessionId ||
+            current.folderPath !== resumeContext.folderPath
+          ) {
+            return;
+          }
+        }
         if (resumeRequest.kind === 'findSimilar') {
           void get().requestFindSimilar(resumeRequest.targetPath);
         } else if (resumeRequest.kind === 'semanticSearch') {
@@ -811,7 +1038,7 @@ function handleDownloadJobUpdate(
   }
 
   if (snapshot.status === 'cancelled' || snapshot.status === 'failed') {
-    set({ resumeRequestAfterDownload: null });
+    set({ resumeRequestAfterDownload: null, resumeRequestContext: null });
     if (snapshot.status === 'failed' && snapshot.error) {
       notifyAiToast(`AI download failed: ${snapshot.error}`, 'error');
     }
@@ -1050,8 +1277,10 @@ function handleSearchTerminalUpdate(
 
   if (pendingSearchRequest) {
     set({ pendingSearchRequest: null });
-    void startPendingRequest(pendingSearchRequest, (missing) =>
-      set({ downloadPromptRequest: missing })
+    void startPendingRequest(
+      pendingSearchRequest,
+      (missing) => set({ downloadPromptRequest: missing }),
+      (job) => recordStartedJob(job, get, set)
     );
     return;
   }

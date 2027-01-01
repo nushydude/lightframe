@@ -59,6 +59,7 @@ struct ActiveJobControl {
 struct ManagerState {
     active: Option<ActiveJobControl>,
     history: VecDeque<AiJobSnapshot>,
+    next_revision: u64,
 }
 
 #[derive(Clone, Default)]
@@ -408,11 +409,13 @@ impl AiJobManager {
         self.inner.lock().map(|state| state.active.is_some()).unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn try_start_job(
         &self,
         kind: AiJobKind,
         initial_phase: impl Into<String>,
         total: usize,
+        session_id: Option<String>,
         target_path: Option<String>,
         query: Option<String>,
         app: Option<AppHandle>,
@@ -421,28 +424,7 @@ impl AiJobManager {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let terminate_hook = Arc::new(Mutex::new(None));
 
-        let snapshot = AiJobSnapshot {
-            job_id: job_id.clone(),
-            kind,
-            status: AiJobStatus::Queued,
-            phase: initial_phase.into(),
-            completed: 0,
-            total,
-            message: None,
-            error: None,
-            target_path,
-            query,
-            results: None,
-            extracted_text: None,
-            duplicate_clusters: None,
-            auto_tags: None,
-            best_shot_scores: None,
-            face_analyses: None,
-            smart_crop_suggestions: None,
-            cutout_path: None,
-        };
-
-        {
+        let snapshot = {
             let mut state = self.inner.lock().map_err(|_| "AI job manager lock poisoned")?;
             if state.active.is_some() {
                 return Err(
@@ -450,6 +432,29 @@ impl AiJobManager {
                         .to_string(),
                 );
             }
+            state.next_revision = state.next_revision.saturating_add(1);
+            let snapshot = AiJobSnapshot {
+                job_id: job_id.clone(),
+                session_id,
+                revision: state.next_revision,
+                kind,
+                status: AiJobStatus::Queued,
+                phase: initial_phase.into(),
+                completed: 0,
+                total,
+                message: None,
+                error: None,
+                target_path,
+                query,
+                results: None,
+                extracted_text: None,
+                duplicate_clusters: None,
+                auto_tags: None,
+                best_shot_scores: None,
+                face_analyses: None,
+                smart_crop_suggestions: None,
+                cutout_path: None,
+            };
             state.active = Some(ActiveJobControl {
                 job_id: job_id.clone(),
                 cancel_flag: Arc::clone(&cancel_flag),
@@ -460,7 +465,8 @@ impl AiJobManager {
                 state.history.pop_back();
             }
             prune_older_history_payloads(&mut state.history);
-        }
+            snapshot
+        };
 
         if let Some(app_handle) = &app {
             let _ = app_handle.emit(AI_JOB_UPDATE_EVENT, &snapshot);
@@ -532,9 +538,13 @@ impl AiJobManager {
         update: impl FnOnce(&mut AiJobSnapshot),
     ) -> Option<AiJobSnapshot> {
         let mut state = self.inner.lock().ok()?;
+        let next_revision = state.next_revision.saturating_add(1);
         let job = state.history.iter_mut().find(|entry| entry.job_id == job_id)?;
         update(job);
-        Some(job.clone())
+        job.revision = next_revision;
+        let snapshot = job.clone();
+        state.next_revision = next_revision;
+        Some(snapshot)
     }
 
     fn finish_job(
@@ -546,11 +556,14 @@ impl AiJobManager {
         if state.active.as_ref().is_some_and(|active| active.job_id == job_id) {
             state.active = None;
         }
+        let next_revision = state.next_revision.saturating_add(1);
         let snapshot = {
             let job = state.history.iter_mut().find(|entry| entry.job_id == job_id)?;
             update(job);
+            job.revision = next_revision;
             job.clone()
         };
+        state.next_revision = next_revision;
         prune_older_history_payloads(&mut state.history);
         Some(snapshot)
     }
@@ -606,29 +619,71 @@ mod tests {
     fn enforces_single_active_job_concurrency() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None, None)
+            .try_start_job(
+                AiJobKind::FindSimilar,
+                "Starting",
+                10,
+                Some("sess-1".into()),
+                None,
+                None,
+                None,
+            )
             .expect("first job should start");
 
         assert!(manager.has_active_job());
-        let second =
-            manager.try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None, None);
+        let second = manager.try_start_job(
+            AiJobKind::DownloadModel,
+            "Downloading",
+            100,
+            None,
+            None,
+            None,
+            None,
+        );
         assert!(second.is_err());
 
         handle.finish_completed("Done", 10, 10, None, None);
         assert!(!manager.has_active_job());
 
         let next = manager
-            .try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None, None)
+            .try_start_job(AiJobKind::DownloadModel, "Downloading", 100, None, None, None, None)
             .expect("second job should start after first completes");
         next.finish_cancelled(None);
         assert!(!manager.has_active_job());
     }
 
     #[test]
+    fn tracks_session_id_and_monotonic_revisions() {
+        let manager = AiJobManager::default();
+        let handle = manager
+            .try_start_job(
+                AiJobKind::FindSimilar,
+                "Starting",
+                10,
+                Some("session-abc".into()),
+                None,
+                None,
+                None,
+            )
+            .expect("job should start");
+        let r1 = manager.list_jobs()[0].revision;
+        assert_eq!(manager.list_jobs()[0].session_id.as_deref(), Some("session-abc"));
+        assert!(r1 >= 1);
+
+        handle.update_progress("Scanning", 3, 10, None);
+        let r2 = manager.list_jobs()[0].revision;
+        assert!(r2 > r1);
+
+        handle.finish_completed("Done", 10, 10, None, None);
+        let r3 = manager.list_jobs()[0].revision;
+        assert!(r3 > r2);
+    }
+
+    #[test]
     fn cancel_triggers_flag_and_terminate_hook() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::FindSimilar, "Embedding", 5, None, None, None)
+            .try_start_job(AiJobKind::FindSimilar, "Embedding", 5, None, None, None, None)
             .expect("job should start");
         let job_id = handle.job_id().to_string();
 
@@ -654,7 +709,7 @@ mod tests {
         let manager = AiJobManager::default();
         {
             let _handle = manager
-                .try_start_job(AiJobKind::FindSimilar, "Running", 3, None, None, None)
+                .try_start_job(AiJobKind::FindSimilar, "Running", 3, None, None, None, None)
                 .expect("job should start");
             assert!(manager.has_active_job());
         }
@@ -667,7 +722,7 @@ mod tests {
     fn progress_throttles_rapid_same_phase_emits_while_updating_snapshot() {
         let manager = AiJobManager::default();
         let handle = manager
-            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None, None)
+            .try_start_job(AiJobKind::FindSimilar, "Starting", 10, None, None, None, None)
             .expect("job should start");
 
         assert!(handle.should_emit_progress("Scanning folder", 1, 10));
@@ -691,7 +746,7 @@ mod tests {
         let manager = AiJobManager::default();
 
         let first = manager
-            .try_start_job(AiJobKind::FindSimilar, "Scanning", 2, None, None, None)
+            .try_start_job(AiJobKind::FindSimilar, "Scanning", 2, None, None, None, None)
             .expect("first job should start");
         first.finish_completed(
             "Complete",
@@ -703,7 +758,7 @@ mod tests {
         assert!(manager.list_jobs()[0].results.is_some());
 
         let second = manager
-            .try_start_job(AiJobKind::FindDuplicates, "Indexing", 2, None, None, None)
+            .try_start_job(AiJobKind::FindDuplicates, "Indexing", 2, None, None, None, None)
             .expect("second job should start");
         // While second job is running, first completed job retains its payload.
         assert!(manager.list_jobs()[1].results.is_some());
