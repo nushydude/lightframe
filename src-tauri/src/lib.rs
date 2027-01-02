@@ -162,6 +162,7 @@ pub fn run() {
                 {
                     ai_jobs.cancel_all_jobs();
                 }
+                ai::trim_idle_ai_caches();
                 if let Some(executor) =
                     window.app_handle().try_state::<media_executor::MediaExecutor>()
                 {
@@ -277,6 +278,7 @@ pub fn run() {
                 if let Some(ai_jobs) = app.try_state::<ai::job_manager::AiJobManager>() {
                     ai_jobs.cancel_all_jobs();
                 }
+                ai::trim_idle_ai_caches();
                 app.state::<media_executor::MediaExecutor>().shutdown();
                 folder_watcher::signal_unwatch_active_folder();
                 app.state::<authority::Authority>().begin_revoke_window("main");

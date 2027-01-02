@@ -48,6 +48,7 @@ interface TrackedActiveJob {
   jobId: string;
   kind: AiJobSnapshot['kind'];
   sessionId: string | null;
+  minSimilarity?: number;
 }
 
 interface ResumeRequestContext {
@@ -351,6 +352,7 @@ interface AiStoreState {
   resumeRequestAfterDownload: PendingAiRequest | null;
   resumeRequestContext: ResumeRequestContext | null;
   pendingSearchRequest: PendingJobRequest | null;
+  pendingDuplicateThreshold: number | null;
   trackedActiveJobs: TrackedActiveJob[];
   supersededJobIds: string[];
   similarityMode: SimilarityModeState;
@@ -399,9 +401,11 @@ type AiStoreSet = (
 interface StartJobOptions {
   kind: AiJobSnapshot['kind'];
   sessionId: string | null;
+  minSimilarity?: number;
   errorPrefix: string;
   missingModelRequest?: PendingAiRequest;
   onMissingModel?: (request: PendingAiRequest) => void;
+  onStartFailed?: () => void;
   onJobStarted: (job: TrackedActiveJob) => void;
   start: () => Promise<{ jobId: string }>;
 }
@@ -414,9 +418,13 @@ async function runAiJobStart(options: StartJobOptions): Promise<void> {
         jobId: response.jobId,
         kind: options.kind,
         sessionId: options.sessionId,
+        minSimilarity: options.minSimilarity,
       });
+    } else {
+      options.onStartFailed?.();
     }
   } catch (error) {
+    options.onStartFailed?.();
     const message = error instanceof Error ? error.message : String(error);
     if (
       options.missingModelRequest &&
@@ -435,6 +443,8 @@ function recordStartedJob(job: TrackedActiveJob, get: () => AiStoreState, set: A
   if (isSessionScopedJobKind(job.kind) && job.sessionId !== currentSessionId) {
     set((state) => ({
       supersededJobIds: recordSupersededJobId(state.supersededJobIds, job.jobId),
+      pendingDuplicateThreshold:
+        job.kind === 'findDuplicates' ? null : state.pendingDuplicateThreshold,
     }));
     void get().cancelJob(job.jobId);
     return;
@@ -458,19 +468,23 @@ async function runSessionAiJobStart(
   errorPrefix: string,
   start: (sessionId: string) => Promise<{ jobId: string }>,
   onMissingModel: (missing: PendingAiRequest) => void,
-  onJobStarted: (job: TrackedActiveJob) => void
+  onJobStarted: (job: TrackedActiveJob) => void,
+  onStartFailed?: () => void
 ): Promise<void> {
   const sessionId = useViewerStore.getState().sessionId;
   if (!sessionId) {
+    onStartFailed?.();
     notifyAiToast(emptyMessage, 'info');
     return;
   }
   await runAiJobStart({
     kind: request.kind,
     sessionId,
+    minSimilarity: request.kind === 'findDuplicates' ? request.minSimilarity : undefined,
     errorPrefix,
     missingModelRequest: request,
     onMissingModel,
+    onStartFailed,
     onJobStarted,
     start: () => start(sessionId),
   });
@@ -479,7 +493,8 @@ async function runSessionAiJobStart(
 async function startPendingRequest(
   request: PendingJobRequest,
   onMissingModel: (missing: PendingAiRequest) => void,
-  onJobStarted: (job: TrackedActiveJob) => void
+  onJobStarted: (job: TrackedActiveJob) => void,
+  set: AiStoreSet
 ): Promise<void> {
   const currentSessionId = useViewerStore.getState().sessionId;
   switch (request.kind) {
@@ -503,13 +518,15 @@ async function startPendingRequest(
         onJobStarted
       );
     case 'findDuplicates':
+      set({ pendingDuplicateThreshold: request.minSimilarity });
       return runSessionAiJobStart(
         request,
         'Open a folder before scanning for duplicates.',
         'Could not start duplicate scan',
         (sessionId) => findDuplicateClusters(sessionId, request.minSimilarity),
         onMissingModel,
-        onJobStarted
+        onJobStarted,
+        () => set({ pendingDuplicateThreshold: null })
       );
     case 'autoTag':
       return runSessionAiJobStart(
@@ -585,7 +602,8 @@ async function supersedeOrStartRequest(
   await startPendingRequest(
     request,
     (missing) => set({ downloadPromptRequest: missing }),
-    (job) => recordStartedJob(job, get, set)
+    (job) => recordStartedJob(job, get, set),
+    set
   );
 }
 
@@ -626,6 +644,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   resumeRequestAfterDownload: null,
   resumeRequestContext: null,
   pendingSearchRequest: null,
+  pendingDuplicateThreshold: null,
   trackedActiveJobs: [],
   supersededJobIds: [],
   similarityMode: EMPTY_SIMILARITY_MODE,
@@ -684,6 +703,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       return;
     }
 
+    const trackedBeforeUpdate = get().trackedActiveJobs.find(
+      (item) => item.jobId === snapshot.jobId
+    );
     const nextJobs = result.jobs;
     const activeJob = nextJobs.find((job) => isActiveJobStatus(job.status)) ?? null;
     set((state) => ({
@@ -700,7 +722,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     }
 
     if (isReplaceableJobKind(snapshot.kind) && isTerminalJobStatus(snapshot.status)) {
-      handleSearchTerminalUpdate(snapshot, get, set);
+      handleSearchTerminalUpdate(snapshot, trackedBeforeUpdate?.minSimilarity, get, set);
     }
   },
 
@@ -729,12 +751,6 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   requestFindDuplicates: async (minSimilarity) => {
     const threshold = clampDuplicateThreshold(minSimilarity ?? get().duplicateMode.minSimilarity);
-    set((state) => ({
-      duplicateMode: {
-        ...state.duplicateMode,
-        minSimilarity: threshold,
-      },
-    }));
 
     await queueOrStartSearchRequest(
       { kind: 'findDuplicates', minSimilarity: threshold },
@@ -836,6 +852,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       const status = await deleteAiModel();
       set({
         status,
+        pendingDuplicateThreshold: null,
         similarityMode: EMPTY_SIMILARITY_MODE,
         duplicateMode: EMPTY_DUPLICATE_MODE,
         autoTagMode: EMPTY_AUTO_TAG_MODE,
@@ -874,11 +891,25 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     try {
       const cancelled = await cancelAiJob(jobId);
       if (!cancelled) {
-        set((state) => ({
-          trackedActiveJobs: state.trackedActiveJobs.filter((job) => job.jobId !== jobId),
-          jobs: state.jobs.filter((job) => !(job.jobId === jobId && isActiveJobStatus(job.status))),
-          activeJob: state.activeJob?.jobId === jobId ? null : state.activeJob,
-        }));
+        set((state) => {
+          const remainingTracked = state.trackedActiveJobs.filter((job) => job.jobId !== jobId);
+          const remainingJobs = state.jobs.filter(
+            (job) => !(job.jobId === jobId && isActiveJobStatus(job.status))
+          );
+          const stillHasDuplicateJob =
+            remainingTracked.some((job) => job.kind === 'findDuplicates') ||
+            remainingJobs.some(
+              (job) => job.kind === 'findDuplicates' && isActiveJobStatus(job.status)
+            );
+          return {
+            trackedActiveJobs: remainingTracked,
+            jobs: remainingJobs,
+            activeJob: state.activeJob?.jobId === jobId ? null : state.activeJob,
+            pendingDuplicateThreshold: stillHasDuplicateJob
+              ? state.pendingDuplicateThreshold
+              : null,
+          };
+        });
         await get().hydrateJobs();
         const pending = get().pendingSearchRequest;
         if (pending && !findActiveReplaceableJobId(get()) && !hasActiveDownloadJob(get())) {
@@ -886,7 +917,8 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           void startPendingRequest(
             pending,
             (missing) => set({ downloadPromptRequest: missing }),
-            (job) => recordStartedJob(job, get, set)
+            (job) => recordStartedJob(job, get, set),
+            set
           );
         }
       }
@@ -900,6 +932,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     const jobIds = collectActiveSessionJobIds(get());
     set((state) => ({
       pendingSearchRequest: null,
+      pendingDuplicateThreshold: null,
       resumeRequestAfterDownload: null,
       resumeRequestContext: null,
       trackedActiveJobs: state.trackedActiveJobs.filter((job) => !isSessionScopedJobKind(job.kind)),
@@ -914,6 +947,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       const remainingJobs = state.jobs.filter((job) => !isSessionScopedJobKind(job.kind));
       return {
         pendingSearchRequest: null,
+        pendingDuplicateThreshold: null,
         resumeRequestAfterDownload: null,
         resumeRequestContext: null,
         downloadPromptRequest: null,
@@ -976,7 +1010,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   exitDuplicateMode: () => {
-    set({ duplicateMode: EMPTY_DUPLICATE_MODE });
+    set({ duplicateMode: EMPTY_DUPLICATE_MODE, pendingDuplicateThreshold: null });
   },
 
   exitAutoTagMode: () => {
@@ -1106,8 +1140,8 @@ function handleSmartCropTerminalUpdate(
 
 function handleFindDuplicatesTerminalUpdate(
   snapshot: AiJobSnapshot,
-  get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+  trackedMinSimilarity: number | undefined,
+  set: AiStoreSet
 ) {
   if (snapshot.status === 'completed') {
     const clusters = snapshot.duplicateClusters ?? [];
@@ -1116,30 +1150,31 @@ function handleFindDuplicatesTerminalUpdate(
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
       faceMode: EMPTY_FACE_MODE,
+      pendingDuplicateThreshold: null,
       duplicateMode: {
         isActive: true,
         clusters,
-        minSimilarity: state.duplicateMode.minSimilarity,
+        minSimilarity: clampDuplicateThreshold(
+          trackedMinSimilarity ??
+            state.pendingDuplicateThreshold ??
+            state.duplicateMode.minSimilarity
+        ),
       },
     }));
     useViewerStore.getState().setViewMode('grid');
     if (clusters.length === 0) {
       notifyAiToast('No near-duplicates found at this threshold.', 'info');
     }
-    void get().refreshStatus();
     return;
   }
 
+  set({ pendingDuplicateThreshold: null });
   if (snapshot.status === 'failed' && snapshot.error) {
     notifyAiToast(`Duplicate scan failed: ${snapshot.error}`, 'error');
   }
 }
 
-function handleAutoTagTerminalUpdate(
-  snapshot: AiJobSnapshot,
-  get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
-) {
+function handleAutoTagTerminalUpdate(snapshot: AiJobSnapshot, set: AiStoreSet) {
   if (snapshot.status === 'completed') {
     const results = snapshot.autoTags ?? [];
     set({
@@ -1147,6 +1182,7 @@ function handleAutoTagTerminalUpdate(
       duplicateMode: EMPTY_DUPLICATE_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
       faceMode: EMPTY_FACE_MODE,
+      pendingDuplicateThreshold: null,
       autoTagMode: {
         isActive: true,
         results,
@@ -1157,7 +1193,6 @@ function handleAutoTagTerminalUpdate(
     if (!results.some((entry) => entry.tags.length > 0)) {
       notifyAiToast('No matching categories found.', 'info');
     }
-    void get().refreshStatus();
     return;
   }
 
@@ -1166,11 +1201,7 @@ function handleAutoTagTerminalUpdate(
   }
 }
 
-function handleBestShotTerminalUpdate(
-  snapshot: AiJobSnapshot,
-  get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
-) {
+function handleBestShotTerminalUpdate(snapshot: AiJobSnapshot, set: AiStoreSet) {
   if (snapshot.status === 'completed') {
     const results = snapshot.bestShotScores ?? [];
     set({
@@ -1178,6 +1209,7 @@ function handleBestShotTerminalUpdate(
       duplicateMode: EMPTY_DUPLICATE_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       faceMode: EMPTY_FACE_MODE,
+      pendingDuplicateThreshold: null,
       bestShotMode: {
         isActive: true,
         results,
@@ -1188,7 +1220,6 @@ function handleBestShotTerminalUpdate(
     if (results.length === 0) {
       notifyAiToast('No readable photos to rank.', 'info');
     }
-    void get().refreshStatus();
     return;
   }
 
@@ -1197,11 +1228,7 @@ function handleBestShotTerminalUpdate(
   }
 }
 
-function handleDetectFacesTerminalUpdate(
-  snapshot: AiJobSnapshot,
-  get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
-) {
+function handleDetectFacesTerminalUpdate(snapshot: AiJobSnapshot, set: AiStoreSet) {
   if (snapshot.status === 'completed') {
     const results = snapshot.faceAnalyses ?? [];
     set({
@@ -1209,6 +1236,7 @@ function handleDetectFacesTerminalUpdate(
       duplicateMode: EMPTY_DUPLICATE_MODE,
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
+      pendingDuplicateThreshold: null,
       faceMode: {
         isActive: true,
         results,
@@ -1219,7 +1247,6 @@ function handleDetectFacesTerminalUpdate(
     if (!results.some((entry) => entry.faceCount > 0)) {
       notifyAiToast('No faces detected in this folder.', 'info');
     }
-    void get().refreshStatus();
     return;
   }
 
@@ -1228,11 +1255,7 @@ function handleDetectFacesTerminalUpdate(
   }
 }
 
-function handleSimilarityTerminalUpdate(
-  snapshot: AiJobSnapshot,
-  get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
-) {
+function handleSimilarityTerminalUpdate(snapshot: AiJobSnapshot, set: AiStoreSet) {
   if (snapshot.status === 'completed' && snapshot.results) {
     const nextMode = snapshot.kind === 'semanticSearch' ? 'semantic' : 'similar';
     const defaultMinScore =
@@ -1243,6 +1266,7 @@ function handleSimilarityTerminalUpdate(
       autoTagMode: EMPTY_AUTO_TAG_MODE,
       bestShotMode: EMPTY_BEST_SHOT_MODE,
       faceMode: EMPTY_FACE_MODE,
+      pendingDuplicateThreshold: null,
       similarityMode: {
         isActive: true,
         mode: nextMode,
@@ -1257,7 +1281,6 @@ function handleSimilarityTerminalUpdate(
       },
     }));
     useViewerStore.getState().setViewMode('grid');
-    void get().refreshStatus();
     return;
   }
 
@@ -1269,23 +1292,32 @@ function handleSimilarityTerminalUpdate(
 
 function handleSearchTerminalUpdate(
   snapshot: AiJobSnapshot,
+  trackedMinSimilarity: number | undefined,
   get: () => AiStoreState,
-  set: (partial: Partial<AiStoreState> | ((state: AiStoreState) => Partial<AiStoreState>)) => void
+  set: AiStoreSet
 ) {
   const { supersededJobIds, pendingSearchRequest } = get();
   const isSuperseded = supersededJobIds.includes(snapshot.jobId);
 
   if (pendingSearchRequest) {
-    set({ pendingSearchRequest: null });
+    set({
+      pendingSearchRequest: null,
+      pendingDuplicateThreshold:
+        pendingSearchRequest.kind === 'findDuplicates' ? pendingSearchRequest.minSimilarity : null,
+    });
     void startPendingRequest(
       pendingSearchRequest,
       (missing) => set({ downloadPromptRequest: missing }),
-      (job) => recordStartedJob(job, get, set)
+      (job) => recordStartedJob(job, get, set),
+      set
     );
     return;
   }
 
   if (isSuperseded) {
+    if (snapshot.kind === 'findDuplicates') {
+      set({ pendingDuplicateThreshold: null });
+    }
     return;
   }
 
@@ -1300,20 +1332,20 @@ function handleSearchTerminalUpdate(
       handleSmartCropTerminalUpdate(snapshot, set);
       return;
     case 'findDuplicates':
-      handleFindDuplicatesTerminalUpdate(snapshot, get, set);
+      handleFindDuplicatesTerminalUpdate(snapshot, trackedMinSimilarity, set);
       return;
     case 'autoTag':
-      handleAutoTagTerminalUpdate(snapshot, get, set);
+      handleAutoTagTerminalUpdate(snapshot, set);
       return;
     case 'rankBestShots':
-      handleBestShotTerminalUpdate(snapshot, get, set);
+      handleBestShotTerminalUpdate(snapshot, set);
       return;
     case 'detectFaces':
-      handleDetectFacesTerminalUpdate(snapshot, get, set);
+      handleDetectFacesTerminalUpdate(snapshot, set);
       return;
     case 'findSimilar':
     case 'semanticSearch':
-      handleSimilarityTerminalUpdate(snapshot, get, set);
+      handleSimilarityTerminalUpdate(snapshot, set);
       return;
     case 'downloadModel':
       return;

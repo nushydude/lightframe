@@ -3,22 +3,39 @@
 //! embeddings from `embedding_cache.rs` (`DEFAULT_MODEL_ID`), computes missing embeddings
 //! via `ClipVisionEncoder`, and ranks candidate images by cosine similarity.
 
-use super::clip_tokenizer::{ClipEncodedText, ClipTokenizer};
+use super::clip_tokenizer::{
+    file_fingerprint, load_cached_tokenizer, ClipEncodedText, FileFingerprint,
+};
 use super::embedding_cache::embedding_cache_dir;
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{
     model_file_path, runtime_file_path, text_model_file_path, tokenizer_file_path,
 };
 use super::similarity::{
-    cosine_similarity, ensure_ort_environment, get_or_compute_embedding, l2_normalize,
-    sort_similarity_matches, ClipVisionEncoder, EmbeddingContext, EmbeddingError,
+    cosine_similarity, current_ai_cache_generation, ensure_ort_environment,
+    get_or_compute_embedding, l2_normalize, return_cached_session, should_retain_session_cache,
+    sort_similarity_matches, take_cached_session, ClipVisionEncoder, EmbeddingContext,
+    EmbeddingError, SessionCacheEntry,
 };
 use super::SimilarityMatch;
 use crate::authority::Operation;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_SEMANTIC_QUERY_CHARS: usize = 512;
+
+static TEXT_ENCODER_CACHE: OnceLock<Mutex<Option<SessionCacheEntry<ClipTextEncoder>>>> =
+    OnceLock::new();
+
+fn text_encoder_cache() -> &'static Mutex<Option<SessionCacheEntry<ClipTextEncoder>>> {
+    TEXT_ENCODER_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_cached_text_encoder() {
+    if let Ok(mut guard) = text_encoder_cache().lock() {
+        *guard = None;
+    }
+}
 
 /// Validates and normalizes a user-supplied natural-language search query.
 pub fn normalize_semantic_query(query: &str) -> Result<String, String> {
@@ -35,6 +52,9 @@ pub struct ClipTextEncoder {
     input_ids_name: String,
     attention_mask_name: Option<String>,
     output_index: usize,
+    fingerprint: Option<FileFingerprint>,
+    intra_op_threads: usize,
+    cache_generation: u64,
 }
 
 impl ClipTextEncoder {
@@ -43,10 +63,21 @@ impl ClipTextEncoder {
         model_path: &Path,
         intra_op_threads: usize,
     ) -> Result<Self, String> {
+        let threads = intra_op_threads.max(1);
+        let generation = current_ai_cache_generation();
+        let fingerprint = file_fingerprint(model_path).ok();
+
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some(cached) = take_cached_session(text_encoder_cache(), fp, threads, generation)
+            {
+                return Ok(cached);
+            }
+        }
+
         let env = ensure_ort_environment(runtime_path)?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| format!("Failed to create ONNX text session builder: {e}"))?
-            .with_intra_threads(intra_op_threads.max(1))
+            .with_intra_threads(threads)
             .map_err(|e| format!("Failed to configure ONNX text intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX text inter-op threads: {e}"))?
@@ -74,7 +105,27 @@ impl ClipTextEncoder {
         let output_index =
             session.outputs().iter().position(|output| output.name() == "text_embeds").unwrap_or(0);
 
-        Ok(Self { session, input_ids_name, attention_mask_name, output_index })
+        Ok(Self {
+            session,
+            input_ids_name,
+            attention_mask_name,
+            output_index,
+            fingerprint,
+            intra_op_threads: threads,
+            cache_generation: generation,
+        })
+    }
+
+    pub fn release(self, retain_in_cache: bool) {
+        if retain_in_cache {
+            if let Some(fp) = self.fingerprint.clone() {
+                let threads = self.intra_op_threads;
+                let generation = self.cache_generation;
+                return_cached_session(text_encoder_cache(), fp, threads, generation, self);
+                return;
+            }
+        }
+        drop(self);
     }
 
     pub fn embed_tokens(
@@ -165,10 +216,11 @@ pub fn run_semantic_search_job(
 
     let total = candidate_paths.len().max(1);
     let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
 
     handle.update_progress("Encoding query", 0, total, Some(format!("Understanding “{query}”…")));
 
-    let tokenizer = match ClipTokenizer::from_file(&tokenizer_path) {
+    let tokenizer = match load_cached_tokenizer(&tokenizer_path) {
         Ok(tokenizer) => tokenizer,
         Err(err) => {
             handle.finish_failed(err);
@@ -187,7 +239,9 @@ pub fn run_semantic_search_job(
                     return;
                 }
             };
-        match text_encoder.embed_tokens(&encoded_query, &handle) {
+        let embed_result = text_encoder.embed_tokens(&encoded_query, &handle);
+        text_encoder.release(retain_session);
+        match embed_result {
             Ok(embedding) => embedding,
             Err(err) if err == "AI_JOB_CANCELLED" => {
                 handle.finish_cancelled(Some("AI search cancelled.".to_string()));
@@ -200,6 +254,7 @@ pub fn run_semantic_search_job(
         }
     };
 
+    let expected_dim = Some(text_embedding.len());
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
     let ctx = EmbeddingContext {
@@ -215,12 +270,21 @@ pub fn run_semantic_search_job(
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
+            if let Some(enc) = vision_encoder.take() {
+                enc.release(retain_session);
+            }
             handle.finish_cancelled(Some("AI search cancelled.".to_string()));
             return;
         }
 
         let completed = index + 1;
-        match get_or_compute_embedding(candidate_path, &ctx, &mut vision_encoder, &handle) {
+        match get_or_compute_embedding(
+            candidate_path,
+            &ctx,
+            &mut vision_encoder,
+            expected_dim,
+            &handle,
+        ) {
             Ok(emb) => {
                 ranked.push(SimilarityMatch {
                     path: candidate_path.to_string_lossy().into_owned(),
@@ -228,10 +292,16 @@ pub fn run_semantic_search_job(
                 });
             }
             Err(EmbeddingError::Cancelled) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_cancelled(Some("AI search cancelled.".to_string()));
                 return;
             }
             Err(EmbeddingError::Fatal(err)) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_failed(err);
                 return;
             }
@@ -248,7 +318,9 @@ pub fn run_semantic_search_job(
         );
     }
 
-    drop(vision_encoder);
+    if let Some(enc) = vision_encoder.take() {
+        enc.release(retain_session);
+    }
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("AI search cancelled.".to_string()));

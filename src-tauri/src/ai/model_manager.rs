@@ -47,6 +47,60 @@ pub const RUNTIME_LIB_FILE_NAME: &str = "libonnxruntime.so";
 
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DOWNLOAD_REDIRECTS: usize = 10;
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_STALL_PER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_RECV_BODY_TIMEOUT: Duration = Duration::from_secs(540);
+const DOWNLOAD_GLOBAL_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Validates that a model download URL uses HTTPS and has a host.
+pub fn validate_https_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw_url.trim())
+        .map_err(|e| format!("Invalid AI download URL '{}': {e}", raw_url.trim()))?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "Refusing non-HTTPS AI download URL with scheme '{}': HTTPS is required.",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.has_host() {
+        return Err("AI download URL is missing a host.".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Resolves an HTTP redirect `Location` header against `current` and strictly rejects any
+/// downgrade to `http://` or any non-HTTPS scheme.
+pub fn resolve_https_redirect_url(current: &url::Url, location: &str) -> Result<url::Url, String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return Err("AI download redirect was missing a Location URL.".to_string());
+    }
+    let next = current
+        .join(trimmed)
+        .map_err(|e| format!("Invalid AI download redirect target '{trimmed}': {e}"))?;
+    if !next.scheme().eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "Refusing insecure redirect from HTTPS to '{}' scheme during AI model download.",
+            next.scheme()
+        ));
+    }
+    if !next.has_host() {
+        return Err("AI download redirect target is missing a host.".to_string());
+    }
+    Ok(next)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiArtifactSpec {
@@ -355,12 +409,14 @@ fn compute_reader_sha256<R: Read>(reader: &mut R, path: &Path) -> Result<String,
     Ok(hex)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let mut file = File::open(path)
         .map_err(|e| format!("Failed to open '{}' for hashing: {e}", path.display()))?;
     compute_reader_sha256(&mut file, path)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
     let actual = compute_file_sha256(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
@@ -520,8 +576,10 @@ fn finalize_atomic(temp_path: &Path, destination: &Path) -> Result<(), String> {
     }
 }
 
-/// Streams bytes from `reader` into a temp file, checking `cancel_flag` between chunks,
-/// verifying the SHA-256 digest, and placing the artifact (or extracted zip member) atomically.
+/// Streams bytes from `reader` into a temp file while incrementally computing SHA-256
+/// (avoiding a full second disk read of 189+ MB after download), checking `cancel_flag`
+/// between chunks, verifying the SHA-256 digest, and placing the artifact (or extracted
+/// zip member) atomically.
 pub fn stream_verify_and_install_from_reader<R: Read>(
     reader: &mut R,
     destination: &Path,
@@ -534,6 +592,7 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
     let (download_temp, mut temp_file) = create_temp_sibling(destination, "lightframe-ai-dl")?;
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
 
     let stream_res = (|| -> Result<(), String> {
         loop {
@@ -548,6 +607,7 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
             if downloaded > MAX_ARTIFACT_BYTES {
                 return Err("Downloaded AI artifact exceeds safe size limit".to_string());
             }
+            hasher.update(&buf[..n]);
             temp_file
                 .write_all(&buf[..n])
                 .map_err(|e| format!("Failed to write AI artifact chunk: {e}"))?;
@@ -562,9 +622,15 @@ pub fn stream_verify_and_install_from_reader<R: Read>(
         return Err(err);
     }
 
-    if let Err(err) = verify_file_sha256(&download_temp, expected_sha256) {
+    let actual_sha256 = digest_to_hex(hasher.finalize());
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
         let _ = fs::remove_file(&download_temp);
-        return Err(err);
+        return Err(format!(
+            "SHA-256 verification failed for '{}': expected {}, got {}",
+            destination.display(),
+            expected_sha256.trim(),
+            actual_sha256
+        ));
     }
 
     if let Some(member_suffix) = archive_member_suffix {
@@ -619,6 +685,7 @@ pub fn extract_zip_member_atomically(
     let (extract_temp, mut out_file) = create_temp_sibling(destination, "lightframe-ai-extract")?;
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut written: u64 = 0;
+    let mut hasher = expected_extracted_sha256.map(|_| Sha256::new());
 
     let copy_res = (|| -> Result<(), String> {
         loop {
@@ -635,6 +702,9 @@ pub fn extract_zip_member_atomically(
             if written > MAX_ARTIFACT_BYTES {
                 return Err("Extracted runtime library exceeds safe size limit".to_string());
             }
+            if let Some(h) = hasher.as_mut() {
+                h.update(&buf[..n]);
+            }
             out_file
                 .write_all(&buf[..n])
                 .map_err(|e| format!("Failed writing extracted runtime library: {e}"))?;
@@ -648,15 +718,36 @@ pub fn extract_zip_member_atomically(
         return Err(err);
     }
 
-    if let Some(expected_member_sha256) = expected_extracted_sha256 {
-        if let Err(err) = verify_file_sha256(&extract_temp, expected_member_sha256) {
+    if let (Some(expected_member_sha256), Some(h)) = (expected_extracted_sha256, hasher) {
+        let actual_sha256 = digest_to_hex(h.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(expected_member_sha256.trim()) {
             let _ = fs::remove_file(&extract_temp);
-            return Err(err);
+            return Err(format!(
+                "SHA-256 verification failed for '{}': expected {}, got {}",
+                destination.display(),
+                expected_member_sha256.trim(),
+                actual_sha256
+            ));
         }
     }
 
     finalize_atomic(&extract_temp, destination)?;
     Ok(written)
+}
+
+fn build_download_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(DOWNLOAD_GLOBAL_TIMEOUT))
+        .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(DOWNLOAD_SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(DOWNLOAD_RECV_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(DOWNLOAD_RECV_BODY_TIMEOUT))
+        .timeout_per_read(Some(DOWNLOAD_STALL_PER_READ_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build();
+    config.into()
 }
 
 fn download_single_artifact(
@@ -669,16 +760,58 @@ fn download_single_artifact(
     if handle.is_cancelled() {
         return Err("AI_JOB_CANCELLED".to_string());
     }
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .build();
-    let agent: ureq::Agent = config.into();
-    let response = agent
-        .get(spec.url)
-        .header("User-Agent", "LightFrame-CPU-AI")
-        .call()
-        .map_err(|e| format!("Failed to download {}: {e}", spec.display_name))?;
+    let mut current_url = validate_https_download_url(spec.url)?;
+    let agent = build_download_agent();
+
+    let response = {
+        let mut hops = 0usize;
+        loop {
+            if handle.is_cancelled() {
+                return Err("AI_JOB_CANCELLED".to_string());
+            }
+            let resp = agent
+                .get(current_url.as_str())
+                .header("User-Agent", "LightFrame-CPU-AI")
+                .call()
+                .map_err(|e| {
+                    if handle.is_cancelled() {
+                        "AI_JOB_CANCELLED".to_string()
+                    } else {
+                        format!("Failed to download {}: {e}", spec.display_name)
+                    }
+                })?;
+
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                hops += 1;
+                if hops > MAX_DOWNLOAD_REDIRECTS {
+                    return Err(format!(
+                        "Failed to download {}: exceeded maximum redirect hops ({MAX_DOWNLOAD_REDIRECTS})",
+                        spec.display_name
+                    ));
+                }
+                let location =
+                    resp.headers().get("location").and_then(|val| val.to_str().ok()).ok_or_else(
+                        || {
+                            format!(
+                                "Failed to download {}: redirect response missing Location header",
+                                spec.display_name
+                            )
+                        },
+                    )?;
+                current_url = resolve_https_redirect_url(&current_url, location)?;
+                continue;
+            }
+
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "Failed to download {}: server returned HTTP {status}",
+                    spec.display_name
+                ));
+            }
+            break resp;
+        }
+    };
 
     let cancel_flag = handle.cancel_flag();
     let mut reader = response.into_body().into_reader();
@@ -891,6 +1024,9 @@ fn delete_ai_models_with_runtime_remover(
 }
 
 pub fn delete_ai_models(app_cache_dir: &Path) -> Result<AiStatus, String> {
+    // Release any cached in-memory ONNX sessions, tokenizer, and prompt embeddings
+    // before unlinking model artifacts from disk.
+    super::trim_idle_ai_caches();
     delete_ai_models_with_runtime_remover(app_cache_dir, |path| fs::remove_file(path))
 }
 
@@ -1016,6 +1152,7 @@ mod tests {
 
     #[test]
     fn is_ai_ready_requires_non_empty_model_and_runtime_files() {
+        let _lock = crate::ai::ai_cache_test_lock();
         let dir = tempdir().unwrap();
         assert!(!is_ai_ready(dir.path()));
 
@@ -1278,5 +1415,62 @@ mod tests {
         let err = verify_runtime_library_integrity_with_expected(&runtime_path, Some(&expected))
             .expect_err("symlinked/junctioned ai-models parent directory must be rejected");
         assert!(err.contains("parent directory symlinks and reparse points are not permitted"));
+    }
+
+    #[test]
+    fn enforces_https_only_download_and_redirect_urls() {
+        let base =
+            validate_https_download_url("https://huggingface.co/Xenova/clip/resolve/main/m.onnx")
+                .expect("HTTPS URL should be accepted");
+        assert_eq!(base.scheme(), "https");
+
+        // Reject HTTP initial URLs and non-HTTPS schemes.
+        assert!(validate_https_download_url("http://example.com/model.onnx").is_err());
+        assert!(validate_https_download_url("file:///C:/model.onnx").is_err());
+        assert!(validate_https_download_url("ftp://example.com/model.onnx").is_err());
+
+        // Accept HTTPS absolute and relative redirects.
+        let abs_ok = resolve_https_redirect_url(&base, "https://cdn-lfs.huggingface.co/blob/123")
+            .expect("HTTPS absolute redirect should pass");
+        assert_eq!(abs_ok.as_str(), "https://cdn-lfs.huggingface.co/blob/123");
+
+        let rel_ok = resolve_https_redirect_url(&base, "/blobs/456")
+            .expect("relative redirect on HTTPS host should pass");
+        assert_eq!(rel_ok.as_str(), "https://huggingface.co/blobs/456");
+
+        // Reject HTTP downgrade redirects and other schemes.
+        let downgrade_err =
+            resolve_https_redirect_url(&base, "http://cdn-lfs.huggingface.co/blob/123")
+                .expect_err("HTTP downgrade redirect must be rejected");
+        assert!(downgrade_err.contains("Refusing insecure redirect"));
+        assert!(resolve_https_redirect_url(&base, "file:///etc/passwd").is_err());
+        assert!(resolve_https_redirect_url(&base, "   ").is_err());
+    }
+
+    #[test]
+    fn all_artifact_specs_use_https_and_valid_sha256_digests() {
+        let mut specs = vec![
+            vision_model_spec(),
+            text_model_spec(),
+            tokenizer_spec(),
+            face_model_spec(),
+            cutout_model_spec(),
+        ];
+        if let Some(rt) = runtime_library_spec() {
+            specs.push(rt);
+        }
+        for spec in specs {
+            validate_https_download_url(spec.url).expect("spec URL must be valid HTTPS");
+            assert_eq!(spec.expected_sha256.len(), 64, "SHA-256 length for {}", spec.id);
+            assert!(
+                spec.expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "SHA-256 must be hex for {}",
+                spec.id
+            );
+            if let Some(extracted) = spec.expected_extracted_sha256 {
+                assert_eq!(extracted.len(), 64);
+                assert!(extracted.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
     }
 }

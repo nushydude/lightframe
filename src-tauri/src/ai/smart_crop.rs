@@ -12,9 +12,12 @@ use super::faces::{
 };
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{face_model_file_path, is_face_detection_ready, runtime_file_path};
-use super::similarity::load_bounded_thumbnail;
+use super::similarity::{
+    load_bounded_preview, should_retain_session_cache, AI_ANALYSIS_PREVIEW_MAX_DIM,
+};
 use super::SmartCropSuggestion;
 use crate::authority::{run_captured, Operation};
+use crate::thumbnails::oriented_image_dimensions;
 use image::imageops::FilterType;
 use image::DynamicImage;
 use std::path::{Path, PathBuf};
@@ -304,11 +307,15 @@ pub fn run_suggest_smart_crops_job(
         Some("Loading preview for smart crop…".to_string()),
     );
 
-    let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
-    let thumb_image = match run_captured(operation, || {
-        load_bounded_thumbnail(&target_path, &thumbnail_cache_dir)
+    let preview_cache_dir = app_cache_dir.join("previews");
+    let (preview_image, source_dimensions) = match run_captured(operation, || {
+        let preview =
+            load_bounded_preview(&target_path, &preview_cache_dir, AI_ANALYSIS_PREVIEW_MAX_DIM)?;
+        let exact_dims =
+            oriented_image_dimensions(&target_path).unwrap_or((preview.width(), preview.height()));
+        Ok((preview, exact_dims))
     }) {
-        Ok(img) => img,
+        Ok(res) => res,
         Err(err) => {
             handle.finish_failed(format!("Could not decode image for smart crop: {err}"));
             return;
@@ -316,19 +323,19 @@ pub fn run_suggest_smart_crops_job(
     };
 
     if handle.is_cancelled() {
-        drop(thumb_image);
+        drop(preview_image);
         handle.finish_cancelled(Some("Smart crop cancelled.".to_string()));
         return;
     }
 
-    let img_w = thumb_image.width();
-    let img_h = thumb_image.height();
+    let (img_w, img_h) = source_dimensions;
     let mut face_anchor: Option<FocalAnchor> = None;
 
     if is_face_detection_ready(app_cache_dir) {
         let runtime_path = runtime_file_path(app_cache_dir);
         let face_model_path = face_model_file_path(app_cache_dir);
         let intra_op_threads = recommended_intra_op_threads(performance_mode);
+        let retain_session = should_retain_session_cache(performance_mode);
 
         handle.update_progress(
             "Detecting faces",
@@ -341,8 +348,8 @@ pub fn run_suggest_smart_crops_job(
             YuNetFaceDetector::load_cpu(&runtime_path, &face_model_path, intra_op_threads)
         {
             let detect_result =
-                detector.detect_faces(&thumb_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle);
-            drop(detector);
+                detector.detect_faces(&preview_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle);
+            detector.release(retain_session);
 
             match detect_result {
                 Ok((raw_detections, transform)) => {
@@ -355,7 +362,7 @@ pub fn run_suggest_smart_crops_job(
                     face_anchor = compute_face_anchor(&boxes);
                 }
                 Err(err) if err == "AI_JOB_CANCELLED" => {
-                    drop(thumb_image);
+                    drop(preview_image);
                     handle.finish_cancelled(Some("Smart crop cancelled.".to_string()));
                     return;
                 }
@@ -376,17 +383,17 @@ pub fn run_suggest_smart_crops_job(
             1,
             Some("Computing saliency focal point…".to_string()),
         );
-        match compute_saliency_anchor(&thumb_image, Some(&cancel_flag)) {
+        match compute_saliency_anchor(&preview_image, Some(&cancel_flag)) {
             Some(anchor) => anchor,
             None => {
-                drop(thumb_image);
+                drop(preview_image);
                 handle.finish_cancelled(Some("Smart crop cancelled.".to_string()));
                 return;
             }
         }
     };
 
-    drop(thumb_image);
+    drop(preview_image);
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Smart crop cancelled.".to_string()));

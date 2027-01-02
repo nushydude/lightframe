@@ -1,10 +1,13 @@
 //! CPU-only CLIP vision embedding & similarity search pipeline using `ort` (`load-dynamic`).
-//! Reuses `thumbnails.rs` for bounded thumbnail decoding, preprocesses to 224x224 CLIP
-//! normalized RGB NCHW tensors, caches L2-normalized embeddings on disk, and ranks
-//! candidates by cosine similarity.
+//! Reuses `thumbnails.rs` for bounded thumbnail/preview decoding, preprocesses to 224x224
+//! aspect-preserving center-cropped CLIP RGB NCHW tensors, caches L2-normalized embeddings
+//! (and thumbnail sharpness) on disk, caches ONNX sessions with idle unloading, and ranks
+//! candidates by NaN-guarded cosine similarity.
 
+use super::clip_tokenizer::{file_fingerprint, FileFingerprint};
 use super::embedding_cache::{
-    embedding_cache_dir, get_cached_embedding, put_cached_embedding, EmbeddingKey,
+    embedding_cache_dir, get_cached_embedding_entry, put_cached_embedding_with_sharpness,
+    CachedEmbeddingEntry, EmbeddingKey,
 };
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{
@@ -13,27 +16,137 @@ use super::model_manager::{
 };
 use super::SimilarityMatch;
 use crate::authority::{run_captured, Operation};
+use crate::image_analysis::compute_sharpness_score;
 use crate::thumbnails::{
-    get_or_create_thumbnail_with_generation, resolve_source_metadata, CacheGeneration,
+    get_or_create_preview_with_generation, get_or_create_thumbnail_with_generation,
+    resolve_source_metadata, CacheGeneration,
 };
 use image::imageops::FilterType;
 use image::DynamicImage;
-use std::cmp::Ordering as CmpOrdering;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const CLIP_IMAGE_SIZE: u32 = 224;
 pub const CLIP_TENSOR_LEN: usize = 3 * (CLIP_IMAGE_SIZE as usize) * (CLIP_IMAGE_SIZE as usize);
+
+/// Bounded longest-edge preview resolution used for YuNet face detection, face ROI sharpness,
+/// and smart-crop saliency/aspect-ratio analysis (avoids 160px thumbnail degradation).
+pub const AI_ANALYSIS_PREVIEW_MAX_DIM: u32 = 1024;
+
+/// Maximum idle lifetime for cached in-memory ONNX sessions before automatic reload.
+pub(crate) const AI_SESSION_IDLE_TTL: Duration = Duration::from_secs(120);
 
 const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
 static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+static AI_CACHE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Preprocess an image into a 224x224 CLIP RGB normalized NCHW `f32` tensor (`[1, 3, 224, 224]`).
+pub(crate) fn current_ai_cache_generation() -> u64 {
+    AI_CACHE_GENERATION.load(Ordering::SeqCst)
+}
+
+pub(crate) fn bump_ai_cache_generation() -> u64 {
+    AI_CACHE_GENERATION.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+}
+
+pub(crate) fn should_retain_session_cache(performance_mode: &str) -> bool {
+    !matches!(performance_mode, "lowMemory" | "low_memory")
+}
+
+/// Reusable single-slot cache for an ONNX Runtime session keyed by model file fingerprint,
+/// thread count, cache generation, and idle TTL.
+pub(crate) struct SessionCacheEntry<T> {
+    pub(crate) fingerprint: FileFingerprint,
+    pub(crate) intra_op_threads: usize,
+    pub(crate) generation: u64,
+    pub(crate) last_used: Instant,
+    pub(crate) value: T,
+}
+
+pub(crate) fn take_cached_session<T>(
+    slot: &Mutex<Option<SessionCacheEntry<T>>>,
+    fingerprint: &FileFingerprint,
+    intra_op_threads: usize,
+    generation: u64,
+) -> Option<T> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.take()?;
+    if entry.generation == generation
+        && entry.intra_op_threads == intra_op_threads
+        && entry.fingerprint == *fingerprint
+        && entry.last_used.elapsed() <= AI_SESSION_IDLE_TTL
+    {
+        Some(entry.value)
+    } else {
+        // Stale, expired, or invalidated session is dropped outside further use.
+        drop(entry);
+        None
+    }
+}
+
+pub(crate) fn return_cached_session<T>(
+    slot: &Mutex<Option<SessionCacheEntry<T>>>,
+    fingerprint: FileFingerprint,
+    intra_op_threads: usize,
+    generation: u64,
+    value: T,
+) {
+    if current_ai_cache_generation() != generation {
+        drop(value);
+        return;
+    }
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if current_ai_cache_generation() != generation {
+        drop(value);
+        return;
+    }
+    *guard = Some(SessionCacheEntry {
+        fingerprint,
+        intra_op_threads,
+        generation,
+        last_used: Instant::now(),
+        value,
+    });
+}
+
+static VISION_ENCODER_CACHE: OnceLock<Mutex<Option<SessionCacheEntry<ClipVisionEncoder>>>> =
+    OnceLock::new();
+
+fn vision_encoder_cache() -> &'static Mutex<Option<SessionCacheEntry<ClipVisionEncoder>>> {
+    VISION_ENCODER_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_cached_vision_encoder() {
+    if let Ok(mut guard) = vision_encoder_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Preprocess an image into a 224x224 CLIP RGB normalized NCHW `f32` tensor (`[1, 3, 224, 224]`)
+/// using CLIP's standard aspect-preserving center-crop + resize (avoiding aspect distortion
+/// and large intermediate allocations on panoramic images).
 pub fn preprocess_clip_image(image: &DynamicImage) -> Vec<f32> {
-    let resized =
-        image.resize_exact(CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE, FilterType::Triangle).into_rgba8();
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return vec![0.0_f32; CLIP_TENSOR_LEN];
+    }
+
+    let side = width.min(height);
+    let crop_x = (width - side) / 2;
+    let crop_y = (height - side) / 2;
+    let resized = if width == height {
+        image.resize_exact(CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE, FilterType::Triangle).into_rgba8()
+    } else {
+        image
+            .crop_imm(crop_x, crop_y, side, side)
+            .resize_exact(CLIP_IMAGE_SIZE, CLIP_IMAGE_SIZE, FilterType::Triangle)
+            .into_rgba8()
+    };
+
     let plane_size = (CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE) as usize;
     let mut tensor = vec![0.0_f32; CLIP_TENSOR_LEN];
 
@@ -49,37 +162,73 @@ pub fn preprocess_clip_image(image: &DynamicImage) -> Vec<f32> {
     tensor
 }
 
-/// L2-normalizes a vector in-place. Returns `false` if the vector has near-zero norm.
+/// L2-normalizes a vector in-place. Returns `false` if the vector contains non-finite values
+/// or has near-zero norm.
 pub fn l2_normalize(values: &mut [f32]) -> bool {
-    let sum_sq: f64 = values.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let mut sum_sq = 0.0_f64;
+    for &v in values.iter() {
+        if !v.is_finite() {
+            return false;
+        }
+        let vf = f64::from(v);
+        sum_sq += vf * vf;
+    }
     let norm = sum_sq.sqrt();
     if !norm.is_finite() || norm <= 1e-12 {
         return false;
     }
-    let inv = (1.0 / norm) as f32;
+    let inv = 1.0 / norm;
     for value in values.iter_mut() {
-        *value *= inv;
+        let normalized = (f64::from(*value) * inv) as f32;
+        if !normalized.is_finite() {
+            return false;
+        }
+        *value = normalized;
     }
     true
 }
 
-/// Computes cosine similarity for two L2-normalized vectors, clamped to `[-1.0, 1.0]`.
+/// Computes cosine similarity for two vectors, returning a guaranteed finite `f32` in `[-1.0, 1.0]`.
+/// Returns `0.0` for empty, mismatched-length, zero-norm, or non-finite (`NaN`/`Inf`) inputs.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
     }
-    let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
-    (dot as f32).clamp(-1.0, 1.0)
+    let mut dot = 0.0_f64;
+    let mut norm_a_sq = 0.0_f64;
+    let mut norm_b_sq = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_a_sq += xf * xf;
+        norm_b_sq += yf * yf;
+    }
+    let denom = (norm_a_sq * norm_b_sq).sqrt();
+    if !dot.is_finite() || !denom.is_finite() || denom <= 1e-12 {
+        return 0.0;
+    }
+    let cos = if (norm_a_sq - 1.0).abs() <= 1e-5 && (norm_b_sq - 1.0).abs() <= 1e-5 {
+        dot
+    } else {
+        dot / denom
+    };
+    if !cos.is_finite() {
+        return 0.0;
+    }
+    (cos as f32).clamp(-1.0, 1.0)
 }
 
-/// Sorts similarity matches descending by score with deterministic ascending path tie-break.
+/// Sorts similarity matches descending by score with strict weak ordering (non-finite scores
+/// sort last) and deterministic ascending path tie-break.
 pub(crate) fn sort_similarity_matches(matches: &mut [SimilarityMatch]) {
     matches.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(CmpOrdering::Equal)
-            .then_with(|| left.path.cmp(&right.path))
+        let left_score = if left.score.is_finite() { left.score } else { f32::NEG_INFINITY };
+        let right_score = if right.score.is_finite() { right.score } else { f32::NEG_INFINITY };
+        right_score.total_cmp(&left_score).then_with(|| left.path.cmp(&right.path))
     });
 }
 
@@ -125,6 +274,9 @@ pub struct ClipVisionEncoder {
     session: ort::session::Session,
     input_name: String,
     output_index: usize,
+    fingerprint: Option<FileFingerprint>,
+    intra_op_threads: usize,
+    cache_generation: u64,
 }
 
 impl ClipVisionEncoder {
@@ -133,10 +285,22 @@ impl ClipVisionEncoder {
         model_path: &Path,
         intra_op_threads: usize,
     ) -> Result<Self, String> {
+        let threads = intra_op_threads.max(1);
+        let generation = current_ai_cache_generation();
+        let fingerprint = file_fingerprint(model_path).ok();
+
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some(cached) =
+                take_cached_session(vision_encoder_cache(), fp, threads, generation)
+            {
+                return Ok(cached);
+            }
+        }
+
         let env = ensure_ort_environment(runtime_path)?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
-            .with_intra_threads(intra_op_threads.max(1))
+            .with_intra_threads(threads)
             .map_err(|e| format!("Failed to configure ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX inter-op threads: {e}"))?
@@ -159,7 +323,26 @@ impl ClipVisionEncoder {
             .position(|output| output.name() == "image_embeds")
             .unwrap_or(0);
 
-        Ok(Self { session, input_name, output_index })
+        Ok(Self {
+            session,
+            input_name,
+            output_index,
+            fingerprint,
+            intra_op_threads: threads,
+            cache_generation: generation,
+        })
+    }
+
+    pub fn release(self, retain_in_cache: bool) {
+        if retain_in_cache {
+            if let Some(fp) = self.fingerprint.clone() {
+                let threads = self.intra_op_threads;
+                let generation = self.cache_generation;
+                return_cached_session(vision_encoder_cache(), fp, threads, generation, self);
+                return;
+            }
+        }
+        drop(self);
     }
 
     pub fn embed_image(
@@ -231,6 +414,30 @@ pub(crate) fn load_bounded_thumbnail(
     image::open(thumb_path).map_err(|e| format!("Failed to decode thumbnail: {e}"))
 }
 
+/// Loads an EXIF-oriented, resource-policy-bounded preview image (supporting RAW embedded
+/// previews and Windows WIC native codecs) capped at `max_dimension` on the longest edge.
+pub(crate) fn load_bounded_preview(
+    image_path: &Path,
+    preview_cache_dir: &Path,
+    max_dimension: u32,
+) -> Result<DynamicImage, String> {
+    let metadata = resolve_source_metadata(image_path, None, None)?;
+    let generation = CacheGeneration::capture(preview_cache_dir)?;
+    let asset = get_or_create_preview_with_generation(
+        image_path,
+        &metadata,
+        preview_cache_dir,
+        max_dimension,
+        None,
+        generation,
+    )?;
+    let preview_path = Path::new(&asset.file_path);
+    if preview_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        return Err("Unsupported non-raster placeholder preview".to_string());
+    }
+    image::open(preview_path).map_err(|e| format!("Failed to decode preview: {e}"))
+}
+
 pub(crate) struct EmbeddingContext<'a> {
     pub(crate) thumbnail_cache_dir: &'a Path,
     pub(crate) emb_cache_dir: &'a Path,
@@ -247,12 +454,13 @@ pub(crate) enum EmbeddingError {
     PerImage(String),
 }
 
-pub(crate) fn get_or_compute_embedding(
+pub(crate) fn get_or_compute_embedding_entry(
     image_path: &Path,
     ctx: &EmbeddingContext<'_>,
     encoder: &mut Option<ClipVisionEncoder>,
+    expected_dim: Option<usize>,
     handle: &AiJobHandle,
-) -> Result<Vec<f32>, EmbeddingError> {
+) -> Result<CachedEmbeddingEntry, EmbeddingError> {
     if handle.is_cancelled() {
         return Err(EmbeddingError::Cancelled);
     }
@@ -273,7 +481,7 @@ pub(crate) fn get_or_compute_embedding(
         model_id: DEFAULT_MODEL_ID,
     };
 
-    if let Some(cached) = get_cached_embedding(ctx.emb_cache_dir, &key) {
+    if let Some(cached) = get_cached_embedding_entry(ctx.emb_cache_dir, &key, expected_dim) {
         return Ok(cached);
     }
 
@@ -294,6 +502,10 @@ pub(crate) fn get_or_compute_embedding(
             EmbeddingError::PerImage(err)
         }
     })?;
+    let sharpness = compute_sharpness_score(&thumb_image);
+    let sharpness_opt =
+        if sharpness.is_finite() && sharpness >= 0.0 { Some(sharpness) } else { None };
+
     let active_encoder =
         encoder.as_mut().ok_or_else(|| EmbeddingError::Fatal("Encoder not initialized".into()))?;
     let embedding = match active_encoder.embed_image(&thumb_image, handle) {
@@ -301,7 +513,9 @@ pub(crate) fn get_or_compute_embedding(
         Err(err) if err == "AI_JOB_CANCELLED" => return Err(EmbeddingError::Cancelled),
         Err(err) => return Err(EmbeddingError::PerImage(err)),
     };
-    if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+    if let Err(err) =
+        put_cached_embedding_with_sharpness(ctx.emb_cache_dir, &key, &embedding, sharpness_opt)
+    {
         crate::logging::warn!(
             "ai",
             "Failed to cache CLIP embedding for '{}': {}",
@@ -309,7 +523,18 @@ pub(crate) fn get_or_compute_embedding(
             err
         );
     }
-    Ok(embedding)
+    Ok(CachedEmbeddingEntry { embedding, sharpness_score: sharpness_opt })
+}
+
+pub(crate) fn get_or_compute_embedding(
+    image_path: &Path,
+    ctx: &EmbeddingContext<'_>,
+    encoder: &mut Option<ClipVisionEncoder>,
+    expected_dim: Option<usize>,
+    handle: &AiJobHandle,
+) -> Result<Vec<f32>, EmbeddingError> {
+    get_or_compute_embedding_entry(image_path, ctx, encoder, expected_dim, handle)
+        .map(|entry| entry.embedding)
 }
 
 /// Runs the full CPU Find Similar Images pipeline on the worker thread.
@@ -330,6 +555,7 @@ pub fn run_find_similar_job(
 
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
+    let retain_session = should_retain_session_cache(performance_mode);
     let ctx = EmbeddingContext {
         thumbnail_cache_dir: &thumbnail_cache_dir,
         emb_cache_dir: &emb_cache_dir,
@@ -348,24 +574,34 @@ pub fn run_find_similar_job(
         Some("Computing visual embedding for target image…".to_string()),
     );
 
-    let target_embedding = match get_or_compute_embedding(&target_path, &ctx, &mut encoder, &handle)
-    {
-        Ok(emb) => emb,
-        Err(EmbeddingError::Cancelled) => {
-            handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
-            return;
-        }
-        Err(EmbeddingError::Fatal(err) | EmbeddingError::PerImage(err)) => {
-            handle.finish_failed(err);
-            return;
-        }
-    };
+    let target_embedding =
+        match get_or_compute_embedding(&target_path, &ctx, &mut encoder, None, &handle) {
+            Ok(emb) => emb,
+            Err(EmbeddingError::Cancelled) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
+                handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
+                return;
+            }
+            Err(EmbeddingError::Fatal(err) | EmbeddingError::PerImage(err)) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
+                handle.finish_failed(err);
+                return;
+            }
+        };
 
+    let expected_dim = Some(target_embedding.len());
     let target_key = crate::authority::path_key(&target_path);
     let mut ranked: Vec<SimilarityMatch> = Vec::with_capacity(candidate_paths.len());
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
+            if let Some(enc) = encoder.take() {
+                enc.release(retain_session);
+            }
             handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
             return;
         }
@@ -385,7 +621,7 @@ pub fn run_find_similar_job(
             continue;
         }
 
-        match get_or_compute_embedding(candidate_path, &ctx, &mut encoder, &handle) {
+        match get_or_compute_embedding(candidate_path, &ctx, &mut encoder, expected_dim, &handle) {
             Ok(emb) => {
                 ranked.push(SimilarityMatch {
                     path: candidate_path.to_string_lossy().into_owned(),
@@ -393,10 +629,16 @@ pub fn run_find_similar_job(
                 });
             }
             Err(EmbeddingError::Cancelled) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
                 return;
             }
             Err(EmbeddingError::Fatal(err)) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_failed(err);
                 return;
             }
@@ -413,7 +655,9 @@ pub fn run_find_similar_job(
         );
     }
 
-    drop(encoder);
+    if let Some(enc) = encoder.take() {
+        enc.release(retain_session);
+    }
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Similarity search cancelled.".to_string()));
@@ -433,6 +677,7 @@ pub fn run_find_similar_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::embedding_cache::put_cached_embedding;
     use image::{Rgb, RgbImage};
 
     #[test]
@@ -455,7 +700,32 @@ mod tests {
     }
 
     #[test]
-    fn l2_normalizes_and_computes_cosine_similarity() {
+    fn preprocess_clip_image_center_crops_instead_of_squashing_non_square_images() {
+        // 400x200 landscape image: outer margins [0..100) and [300..400) are pure red,
+        // centered 200x200 square [100..300) is pure green.
+        let mut img = RgbImage::new(400, 200);
+        for y in 0..200 {
+            for x in 0..400 {
+                let pixel =
+                    if (100..300).contains(&x) { Rgb([0, 255, 0]) } else { Rgb([255, 0, 0]) };
+                img.put_pixel(x, y, pixel);
+            }
+        }
+        let tensor = preprocess_clip_image(&DynamicImage::ImageRgb8(img));
+        let plane = (CLIP_IMAGE_SIZE * CLIP_IMAGE_SIZE) as usize;
+        let expected_r = (0.0 - CLIP_MEAN[0]) / CLIP_STD[0];
+        let expected_g = (1.0 - CLIP_MEAN[1]) / CLIP_STD[1];
+
+        // Even the far-left and far-right columns of the 224x224 tensor must be pure green,
+        // proving the red side margins were center-cropped out instead of squashed in.
+        for idx in [0, 223, plane / 2, plane - 1] {
+            assert!((tensor[idx] - expected_r).abs() < 1e-3, "expected 0 red at {idx}");
+            assert!((tensor[plane + idx] - expected_g).abs() < 1e-3, "expected 255 green at {idx}");
+        }
+    }
+
+    #[test]
+    fn l2_normalizes_and_computes_cosine_similarity_with_nan_and_zero_guards() {
         let mut a = vec![3.0_f32, 4.0];
         assert!(l2_normalize(&mut a));
         assert!((a[0] - 0.6).abs() < 1e-6);
@@ -464,10 +734,36 @@ mod tests {
         let mut zero = vec![0.0_f32, 0.0];
         assert!(!l2_normalize(&mut zero));
 
+        let mut with_nan = vec![f32::NAN, 1.0];
+        assert!(!l2_normalize(&mut with_nan));
+
         let b = vec![0.6_f32, 0.8];
         let c = vec![-0.8_f32, 0.6];
         assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-6);
         assert!(cosine_similarity(&a, &c).abs() < 1e-6);
+
+        // NaN, Inf, zero-norm, empty, and mismatched lengths all return finite 0.0.
+        assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(cosine_similarity(&[f32::INFINITY, 0.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(cosine_similarity(&[], &[]), 0.0);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
+        // Non-unit vectors compute true normalized cosine similarity in [-1.0, 1.0].
+        assert!((cosine_similarity(&[3.0, 4.0], &[6.0, 8.0]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sort_similarity_matches_maintains_strict_weak_ordering_with_nan_scores() {
+        let mut matches = vec![
+            SimilarityMatch { path: "nan_b.jpg".into(), score: f32::NAN },
+            SimilarityMatch { path: "mid.jpg".into(), score: 0.5 },
+            SimilarityMatch { path: "inf.jpg".into(), score: f32::INFINITY },
+            SimilarityMatch { path: "high.jpg".into(), score: 0.9 },
+            SimilarityMatch { path: "nan_a.jpg".into(), score: f32::NAN },
+        ];
+        sort_similarity_matches(&mut matches);
+        let paths: Vec<&str> = matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["high.jpg", "mid.jpg", "inf.jpg", "nan_a.jpg", "nan_b.jpg"]);
     }
 
     #[test]
@@ -485,6 +781,21 @@ mod tests {
         assert_eq!(paths, vec!["d.jpg", "a.jpg", "c.jpg", "b.jpg"]);
         assert!((ranked[0].score - 1.0).abs() < 1e-6);
         assert!((ranked[3].score - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_bounded_preview_decodes_at_higher_resolution_than_160px_thumbnail() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("panorama.png");
+        let preview_cache = dir.path().join("previews");
+        RgbImage::new(1200, 300).save(&img_path).unwrap();
+
+        let preview = load_bounded_preview(&img_path, &preview_cache, AI_ANALYSIS_PREVIEW_MAX_DIM)
+            .expect("preview decode should succeed");
+        assert_eq!(preview.width(), 1024);
+        assert_eq!(preview.height(), 256);
     }
 
     #[test]

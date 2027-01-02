@@ -1,10 +1,11 @@
 //! CPU-only CLIP zero-shot auto-tagging pipeline.
-//! Encodes a curated bank of photography category prompts once with `ClipTextEncoder`,
+//! Encodes a curated bank of photography category prompts once with `ClipTextEncoder`
+//! (and caches the encoded prompt vectors across scans until idle trim or model deletion),
 //! reuses cached image embeddings from `embedding_cache.rs` (`DEFAULT_MODEL_ID`),
 //! computes missing embeddings lazily via `ClipVisionEncoder`, and assigns top
 //! matching category tags per image with cooperative and mid-inference cancellation.
 
-use super::clip_tokenizer::ClipTokenizer;
+use super::clip_tokenizer::{file_fingerprint, load_cached_tokenizer, FileFingerprint};
 use super::embedding_cache::embedding_cache_dir;
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{
@@ -12,13 +13,13 @@ use super::model_manager::{
 };
 use super::semantic_search::ClipTextEncoder;
 use super::similarity::{
-    cosine_similarity, get_or_compute_embedding, ClipVisionEncoder, EmbeddingContext,
-    EmbeddingError,
+    cosine_similarity, current_ai_cache_generation, get_or_compute_embedding,
+    should_retain_session_cache, ClipVisionEncoder, EmbeddingContext, EmbeddingError,
 };
 use super::{AutoTagScore, ImageAutoTags};
 use crate::authority::Operation;
-use std::cmp::Ordering as CmpOrdering;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_AUTO_TAG_MIN_SCORE: f32 = 0.22;
 pub const DEFAULT_MAX_TAGS_PER_IMAGE: usize = 3;
@@ -42,10 +43,68 @@ pub const DEFAULT_AUTO_TAG_LABELS: &[(&str, &str)] = &[
     ("Art & Illustration", "a digital illustration, painting, or drawing"),
 ];
 
+type AutoTagPromptBank = Vec<(String, Vec<f32>)>;
+
+struct CachedAutoTagPrompts {
+    text_model_fp: FileFingerprint,
+    tokenizer_fp: FileFingerprint,
+    generation: u64,
+    embeddings: Arc<AutoTagPromptBank>,
+}
+
+static AUTO_TAG_PROMPT_CACHE: OnceLock<Mutex<Option<CachedAutoTagPrompts>>> = OnceLock::new();
+
+fn auto_tag_prompt_cache() -> &'static Mutex<Option<CachedAutoTagPrompts>> {
+    AUTO_TAG_PROMPT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears cached static auto-tag prompt embeddings (called on idle trim and model deletion).
+pub fn clear_cached_auto_tag_prompts() {
+    if let Ok(mut guard) = auto_tag_prompt_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn get_or_encode_auto_tag_prompts(
+    text_model_path: &Path,
+    tokenizer_path: &Path,
+    encode_fn: impl FnOnce() -> Result<AutoTagPromptBank, String>,
+) -> Result<Arc<AutoTagPromptBank>, String> {
+    let text_fp = file_fingerprint(text_model_path)?;
+    let tok_fp = file_fingerprint(tokenizer_path)?;
+    let generation = current_ai_cache_generation();
+
+    {
+        let guard = auto_tag_prompt_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.generation == generation
+                && cached.text_model_fp == text_fp
+                && cached.tokenizer_fp == tok_fp
+            {
+                return Ok(Arc::clone(&cached.embeddings));
+            }
+        }
+    }
+
+    let computed = Arc::new(encode_fn()?);
+    if current_ai_cache_generation() == generation {
+        let mut guard = auto_tag_prompt_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if current_ai_cache_generation() == generation {
+            *guard = Some(CachedAutoTagPrompts {
+                text_model_fp: text_fp,
+                tokenizer_fp: tok_fp,
+                generation,
+                embeddings: Arc::clone(&computed),
+            });
+        }
+    }
+    Ok(computed)
+}
+
 /// Assigns up to `max_tags` zero-shot category tags whose cosine similarity with
 /// `image_embedding` is finite and at least `min_score`.
 /// Scores are clamped to `[0.0, 1.0]`, sorted descending by score with a
-/// deterministic ascending tie-break on `label`.
+/// strict weak ordering and deterministic ascending tie-break on `label`.
 pub fn assign_zero_shot_tags(
     image_embedding: &[f32],
     label_embeddings: &[(String, Vec<f32>)],
@@ -68,11 +127,9 @@ pub fn assign_zero_shot_tags(
         .collect();
 
     matched.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(CmpOrdering::Equal)
-            .then_with(|| left.label.cmp(&right.label))
+        let left_score = if left.score.is_finite() { left.score } else { f32::NEG_INFINITY };
+        let right_score = if right.score.is_finite() { right.score } else { f32::NEG_INFINITY };
+        right_score.total_cmp(&left_score).then_with(|| left.label.cmp(&right.label))
     });
     matched.truncate(max_tags);
     matched
@@ -106,62 +163,58 @@ pub fn run_auto_tag_job(
     }
 
     let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
     let label_total = DEFAULT_AUTO_TAG_LABELS.len().max(1);
     handle.update_progress(
         "Encoding category labels",
         0,
         label_total,
-        Some("Loading CLIP text encoder…".to_string()),
+        Some("Preparing CLIP category labels…".to_string()),
     );
 
-    let tokenizer = match ClipTokenizer::from_file(&tokenizer_path) {
-        Ok(tokenizer) => tokenizer,
-        Err(err) => {
-            handle.finish_failed(err);
-            return;
-        }
-    };
+    let label_embeddings =
+        match get_or_encode_auto_tag_prompts(&text_model_path, &tokenizer_path, || {
+            let tokenizer = load_cached_tokenizer(&tokenizer_path)?;
+            let mut text_encoder =
+                ClipTextEncoder::load_cpu(&runtime_path, &text_model_path, intra_op_threads)?;
 
-    let label_embeddings: Vec<(String, Vec<f32>)> = {
-        let mut text_encoder =
-            match ClipTextEncoder::load_cpu(&runtime_path, &text_model_path, intra_op_threads) {
-                Ok(encoder) => encoder,
-                Err(err) => {
-                    handle.finish_failed(err);
-                    return;
+            let mut embeddings = Vec::with_capacity(DEFAULT_AUTO_TAG_LABELS.len());
+            for (idx, &(label, prompt)) in DEFAULT_AUTO_TAG_LABELS.iter().enumerate() {
+                if handle.is_cancelled() {
+                    text_encoder.release(retain_session);
+                    return Err("AI_JOB_CANCELLED".to_string());
                 }
-            };
-
-        let mut embeddings = Vec::with_capacity(DEFAULT_AUTO_TAG_LABELS.len());
-        for (idx, &(label, prompt)) in DEFAULT_AUTO_TAG_LABELS.iter().enumerate() {
-            if handle.is_cancelled() {
+                let encoded = tokenizer.encode(prompt);
+                match text_encoder.embed_tokens(&encoded, &handle) {
+                    Ok(emb) => embeddings.push((label.to_string(), emb)),
+                    Err(err) => {
+                        text_encoder.release(retain_session);
+                        return Err(err);
+                    }
+                }
+                let completed = idx + 1;
+                handle.update_progress(
+                    "Encoding category labels",
+                    completed,
+                    label_total,
+                    Some(format!("Prepared {completed} of {label_total} categories")),
+                );
+            }
+            text_encoder.release(retain_session);
+            Ok(embeddings)
+        }) {
+            Ok(embeddings) => embeddings,
+            Err(err) if err == "AI_JOB_CANCELLED" => {
                 handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
                 return;
             }
-            let encoded = tokenizer.encode(prompt);
-            match text_encoder.embed_tokens(&encoded, &handle) {
-                Ok(emb) => embeddings.push((label.to_string(), emb)),
-                Err(err) if err == "AI_JOB_CANCELLED" => {
-                    handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
-                    return;
-                }
-                Err(err) => {
-                    handle.finish_failed(err);
-                    return;
-                }
+            Err(err) => {
+                handle.finish_failed(err);
+                return;
             }
-            let completed = idx + 1;
-            handle.update_progress(
-                "Encoding category labels",
-                completed,
-                label_total,
-                Some(format!("Prepared {completed} of {label_total} categories")),
-            );
-        }
-        embeddings
-    };
-    drop(tokenizer);
+        };
 
+    let expected_dim = label_embeddings.first().map(|(_, emb)| emb.len());
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
     let ctx = EmbeddingContext {
@@ -180,12 +233,21 @@ pub fn run_auto_tag_job(
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
+            if let Some(enc) = vision_encoder.take() {
+                enc.release(retain_session);
+            }
             handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
             return;
         }
 
         let completed = index + 1;
-        match get_or_compute_embedding(candidate_path, &ctx, &mut vision_encoder, &handle) {
+        match get_or_compute_embedding(
+            candidate_path,
+            &ctx,
+            &mut vision_encoder,
+            expected_dim,
+            &handle,
+        ) {
             Ok(emb) => {
                 let tags = assign_zero_shot_tags(
                     &emb,
@@ -202,10 +264,16 @@ pub fn run_auto_tag_job(
                 }
             }
             Err(EmbeddingError::Cancelled) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
                 return;
             }
             Err(EmbeddingError::Fatal(err)) => {
+                if let Some(enc) = vision_encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_failed(err);
                 return;
             }
@@ -222,7 +290,9 @@ pub fn run_auto_tag_job(
         );
     }
 
-    drop(vision_encoder);
+    if let Some(enc) = vision_encoder.take() {
+        enc.release(retain_session);
+    }
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Auto-tagging cancelled.".to_string()));
@@ -241,6 +311,8 @@ pub fn run_auto_tag_job(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
 
     #[test]
     fn assign_zero_shot_tags_filters_sorts_and_caps() {
@@ -310,5 +382,41 @@ mod tests {
             assert!(!prompt.trim().is_empty(), "prompt must not be empty");
             assert!(seen.insert(label), "duplicate auto-tag label: {label}");
         }
+    }
+
+    #[test]
+    fn auto_tag_prompt_cache_reuses_encoded_prompts_and_invalidates_on_clear() {
+        let _lock = crate::ai::ai_cache_test_lock();
+        let dir = tempdir().unwrap();
+        let text_path = dir.path().join("text.onnx");
+        let tok_path = dir.path().join("tok.json");
+        std::fs::write(&text_path, b"text-model-v1").unwrap();
+        std::fs::write(&tok_path, b"tok-v1").unwrap();
+
+        clear_cached_auto_tag_prompts();
+        let calls = AtomicUsize::new(0);
+
+        let first = get_or_encode_auto_tag_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("Nature".to_string(), vec![1.0, 0.0])])
+        })
+        .expect("first encode");
+        let second = get_or_encode_auto_tag_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("Nature".to_string(), vec![0.0, 1.0])])
+        })
+        .expect("cached hit");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        clear_cached_auto_tag_prompts();
+        let third = get_or_encode_auto_tag_prompts(&text_path, &tok_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("Nature".to_string(), vec![0.0, 1.0])])
+        })
+        .expect("re-encoded after clear");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &third));
     }
 }

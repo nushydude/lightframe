@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAiStore } from '../state/aiStore';
 
 interface DuplicateModeBarProps {
@@ -17,6 +17,17 @@ function formatDuplicateSummary(clusterCount: number, totalClusteredCount: numbe
   return `${clusterCount} ${clusterLabel} · ${totalClusteredCount} ${photoLabel}`;
 }
 
+function hasPendingDuplicateRescan(state: ReturnType<typeof useAiStore.getState>): boolean {
+  return (
+    state.pendingDuplicateThreshold !== null ||
+    state.activeJob?.kind === 'findDuplicates' ||
+    state.trackedActiveJobs.some((job) => job.kind === 'findDuplicates') ||
+    state.pendingSearchRequest?.kind === 'findDuplicates' ||
+    state.downloadPromptRequest?.kind === 'findDuplicates' ||
+    state.resumeRequestAfterDownload?.kind === 'findDuplicates'
+  );
+}
+
 export function DuplicateModeBar({
   clusterCount,
   duplicatePaths,
@@ -24,15 +35,70 @@ export function DuplicateModeBar({
   onSelectDuplicates,
 }: DuplicateModeBarProps) {
   const duplicateMode = useAiStore((state) => state.duplicateMode);
+  const rescanPending = useAiStore(hasPendingDuplicateRescan);
+  const latestTerminalJobKey = useAiStore((state) => {
+    const job = state.jobs.find((entry) => entry.kind === 'findDuplicates');
+    if (!job || (job.status !== 'cancelled' && job.status !== 'failed')) {
+      return null;
+    }
+    return `${job.jobId}:${job.status}`;
+  });
   const requestFindDuplicates = useAiStore((state) => state.requestFindDuplicates);
   const exitDuplicateMode = useAiStore((state) => state.exitDuplicateMode);
 
   const syncedPercent = Math.round(duplicateMode.minSimilarity * 100);
   const [draftPercent, setDraftPercent] = useState(syncedPercent);
+  const wasRescanPendingRef = useRef(rescanPending);
+  const lastHandledTerminalJobKeyRef = useRef<string | null>(latestTerminalJobKey);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setDraftPercent(syncedPercent);
-  }, [syncedPercent]);
+  }, [syncedPercent, duplicateMode.isActive]);
+
+  useEffect(() => {
+    const wasPending = wasRescanPendingRef.current;
+    wasRescanPendingRef.current = rescanPending;
+    if (wasPending && !rescanPending) {
+      setDraftPercent(syncedPercent);
+    }
+  }, [rescanPending, syncedPercent]);
+
+  useEffect(() => {
+    if (
+      latestTerminalJobKey !== null &&
+      latestTerminalJobKey !== lastHandledTerminalJobKeyRef.current
+    ) {
+      lastHandledTerminalJobKeyRef.current = latestTerminalJobKey;
+      if (!rescanPending) {
+        setDraftPercent(syncedPercent);
+      }
+    }
+  }, [latestTerminalJobKey, rescanPending, syncedPercent]);
+
+  const handleRescan = async () => {
+    try {
+      await requestFindDuplicates(draftPercent / 100);
+    } catch {
+      if (isMountedRef.current) {
+        setDraftPercent(Math.round(useAiStore.getState().duplicateMode.minSimilarity * 100));
+      }
+      return;
+    }
+
+    if (!isMountedRef.current) return;
+    const currentState = useAiStore.getState();
+    if (!hasPendingDuplicateRescan(currentState)) {
+      setDraftPercent(Math.round(currentState.duplicateMode.minSimilarity * 100));
+    }
+  };
 
   if (!duplicateMode.isActive) return null;
 
@@ -62,11 +128,7 @@ export function DuplicateModeBar({
             onChange={(event) => setDraftPercent(Number(event.target.value))}
           />
         </label>
-        <button
-          type="button"
-          className="top-bar-menu-item"
-          onClick={() => void requestFindDuplicates(draftPercent / 100)}
-        >
+        <button type="button" className="top-bar-menu-item" onClick={() => void handleRescan()}>
           Rescan
         </button>
       </div>
