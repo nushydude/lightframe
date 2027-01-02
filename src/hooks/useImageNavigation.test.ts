@@ -1,8 +1,15 @@
 import { useRef } from 'react';
 import { renderHook, act, waitFor } from '@testing-library/react';
-import { useImageNavigation } from './useImageNavigation';
+import {
+  beginSessionIngress,
+  installOpenedSession,
+  useImageNavigation,
+} from './useImageNavigation';
 import { useMarkedSelectionPersistence } from './useAppWindowEffects';
-import { resetMarkedSelectionHydrationForTests } from '../services/markedSelectionHydration';
+import {
+  isMarkedSelectionHydrated,
+  resetMarkedSelectionHydrationForTests,
+} from '../services/markedSelectionHydration';
 import { useViewerStore } from '../state/viewerStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { DEFAULT_SETTINGS } from '../types/settings';
@@ -2702,5 +2709,191 @@ describe('useImageNavigation', () => {
     } finally {
       setSessionSpy.mockRestore();
     }
+  });
+
+  it('installOpenedSession with needsRefresh preserves sibling persisted marks until refreshFolderFromDisk loads full folder', async () => {
+    vi.useFakeTimers();
+    const persistedFolders = [
+      {
+        folderPath: 'c:/startup-refresh',
+        markedPaths: ['c:/startup-refresh/a.jpg', 'c:/startup-refresh/c.jpg'],
+        updatedAt: 100,
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: persistedFolders,
+      },
+      isLoaded: true,
+      loadStatus: 'loaded',
+      loadError: null,
+    });
+    const updateSpy = vi.spyOn(useSettingsStore.getState(), 'updateSettings');
+
+    const fullImages = ['a', 'b', 'c'].map((name, idx) => ({
+      image_id: `id-${name}`,
+      path: `c:/startup-refresh/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 100,
+      modified_at: String(1000 + idx),
+    }));
+    let resolveRefresh: ((images: typeof fullImages) => void) | undefined;
+    vi.mocked(refreshFolderIndex).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+
+    renderHook(() => {
+      const nav = useImageNavigation();
+      const folderPath = useViewerStore((state) => state.folderPath);
+      const markedPaths = useViewerStore((state) => state.markedPaths);
+      const isLoaded = useSettingsStore((state) => state.isLoaded);
+      const updateSettings = useSettingsStore((state) => state.updateSettings);
+      const settingsRef = useRef(useSettingsStore.getState().settings);
+      useMarkedSelectionPersistence({
+        isMainWindow: true,
+        isLoaded,
+        folderPath,
+        markedPaths,
+        settingsRef,
+        updateSettings,
+      });
+      return nav;
+    });
+
+    await act(async () => {
+      await installOpenedSession(
+        {
+          sessionId: 'sess-startup',
+          folderPath: 'c:/startup-refresh',
+          images: [fullImages[1]],
+          selectedImageId: 'id-b',
+          needsRefresh: true,
+        },
+        beginSessionIngress()
+      );
+    });
+
+    expect(isMarkedSelectionHydrated('c:/startup-refresh')).toBe(false);
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ persistedMarkedFolders: expect.anything() })
+    );
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+
+    await act(async () => {
+      resolveRefresh?.(fullImages);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(isMarkedSelectionHydrated('c:/startup-refresh')).toBe(true);
+    expect(useViewerStore.getState().markedPaths).toEqual([
+      'c:/startup-refresh/a.jpg',
+      'c:/startup-refresh/c.jpg',
+    ]);
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+    updateSpy.mockRestore();
+  });
+
+  it('defers marked selection hydration when installOpenedSession runs before settings finish loading', async () => {
+    vi.useFakeTimers();
+    const persistedFolders = [
+      {
+        folderPath: 'c:/deferred-settings',
+        markedPaths: ['c:/deferred-settings/a.jpg', 'c:/deferred-settings/b.jpg'],
+        updatedAt: 200,
+      },
+    ];
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        persistedMarkedFolders: [],
+      },
+      isLoaded: false,
+      loadStatus: 'loading',
+      loadError: null,
+    });
+    const updateSpy = vi.spyOn(useSettingsStore.getState(), 'updateSettings');
+
+    const fullImages = ['a', 'b', 'c'].map((name, idx) => ({
+      image_id: `id-${name}`,
+      path: `c:/deferred-settings/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 100,
+      modified_at: String(1000 + idx),
+    }));
+
+    renderHook(() => {
+      const nav = useImageNavigation();
+      const folderPath = useViewerStore((state) => state.folderPath);
+      const markedPaths = useViewerStore((state) => state.markedPaths);
+      const isLoaded = useSettingsStore((state) => state.isLoaded);
+      const updateSettings = useSettingsStore((state) => state.updateSettings);
+      const settingsRef = useRef(useSettingsStore.getState().settings);
+      useMarkedSelectionPersistence({
+        isMainWindow: true,
+        isLoaded,
+        folderPath,
+        markedPaths,
+        settingsRef,
+        updateSettings,
+      });
+      return nav;
+    });
+
+    await act(async () => {
+      await installOpenedSession(
+        {
+          sessionId: 'sess-deferred',
+          folderPath: 'c:/deferred-settings',
+          images: fullImages,
+          selectedImageId: 'id-a',
+          needsRefresh: false,
+        },
+        beginSessionIngress()
+      );
+    });
+
+    expect(isMarkedSelectionHydrated('c:/deferred-settings')).toBe(false);
+    expect(useViewerStore.getState().markedPaths).toEqual([]);
+
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ persistedMarkedFolders: expect.anything() })
+    );
+
+    // Once settings finish loading, hydration restores the persisted marks cleanly.
+    await act(async () => {
+      useSettingsStore.setState({
+        settings: {
+          ...DEFAULT_SETTINGS,
+          persistedMarkedFolders: persistedFolders,
+        },
+        isLoaded: true,
+        loadStatus: 'loaded',
+        loadError: null,
+      });
+      await Promise.resolve();
+    });
+
+    expect(isMarkedSelectionHydrated('c:/deferred-settings')).toBe(true);
+    expect(useViewerStore.getState().markedPaths).toEqual([
+      'c:/deferred-settings/a.jpg',
+      'c:/deferred-settings/b.jpg',
+    ]);
+    expect(useSettingsStore.getState().settings.persistedMarkedFolders).toEqual(persistedFolders);
+    updateSpy.mockRestore();
   });
 });

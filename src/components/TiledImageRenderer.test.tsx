@@ -327,4 +327,72 @@ describe('TiledImageRenderer', () => {
     expect(renderer).not.toBeNull();
     expect(renderer!.style.filter).toBe('brightness(1.2) contrast(1.1)');
   });
+
+  it('re-requests tiles with a fresh scheduler key when cacheBuster increments', async () => {
+    let tileSeq = 0;
+    getImageTileMock.mockImplementation(async () => ({
+      file_path: `C:/cache/tile-${++tileSeq}.png`,
+      cache_key: `cb-${tileSeq}`,
+    }));
+
+    function CacheBustedHarness({ cacheBuster }: { cacheBuster: number }) {
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={containerRef}>
+          <TiledImageRenderer
+            containerRef={containerRef}
+            filePath="C:/images/huge-edited.jpg"
+            metadata={metadata()}
+            cacheBuster={cacheBuster}
+            previewSrc="asset://localhost/preview.jpg"
+            zoomMode="custom"
+            zoomLevel={1.5}
+            panX={0}
+            panY={0}
+            onPreviewLoad={vi.fn()}
+            onPreviewError={vi.fn()}
+            onTileError={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    const { rerender } = render(<CacheBustedHarness cacheBuster={1} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const firstBatchCount = getImageTileMock.mock.calls.length;
+    expect(firstBatchCount).toBeGreaterThan(0);
+
+    rerender(<CacheBustedHarness cacheBuster={2} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getImageTileMock.mock.calls.length).toBeGreaterThan(firstBatchCount);
+  });
+
+  it('sets crossOrigin="anonymous" on both preview and tile img elements', async () => {
+    let tileSeq = 0;
+    getImageTileMock.mockImplementation(async () => ({
+      file_path: `C:/cache/cors-tile-${++tileSeq}.png`,
+      cache_key: `cors-${tileSeq}`,
+    }));
+
+    const { container } = render(<Harness panX={0} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const previewImg = container.querySelector('.tiled-image-preview');
+    expect(previewImg).toHaveAttribute('crossOrigin', 'anonymous');
+
+    const tileImgs = container.querySelectorAll('.tiled-image-tile');
+    expect(tileImgs.length).toBeGreaterThan(0);
+    for (const tileImg of tileImgs) {
+      expect(tileImg).toHaveAttribute('crossOrigin', 'anonymous');
+    }
+  });
 });

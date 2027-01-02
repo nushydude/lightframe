@@ -77,8 +77,18 @@ export function useRecentFoldersJumpList({
   }, [isLoaded, isMainWindow, recentFolders, updateSettings]);
 }
 
-export function useDragAndDrop({ setIsDragOver }: { setIsDragOver: (value: boolean) => void }) {
+export function useDragAndDrop({
+  enabled = true,
+  setIsDragOver,
+}: {
+  enabled?: boolean;
+  setIsDragOver: (value: boolean) => void;
+}) {
   useEffect(() => {
+    if (!enabled) {
+      setIsDragOver(false);
+      return;
+    }
     let disposed = false;
     let pendingIngress: ReturnType<typeof beginSessionIngress> | undefined;
     const unlistenDrag = listen('tauri://drag-drop', async () => {
@@ -111,7 +121,7 @@ export function useDragAndDrop({ setIsDragOver }: { setIsDragOver: (value: boole
       void unlistenDragEnter.then((fn) => fn());
       void unlistenDragLeave.then((fn) => fn());
     };
-  }, [setIsDragOver]);
+  }, [enabled, setIsDragOver]);
 }
 
 export function useControlsVisibility({

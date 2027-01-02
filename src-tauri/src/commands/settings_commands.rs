@@ -444,9 +444,7 @@ fn write_settings_to_paths(
             } else if !settings.persisted_marked_folders.is_empty() {
                 settings.persisted_marked_folders.clone()
             } else if settings_file.is_file() {
-                read_settings_from_path(settings_file)
-                    .map(|existing| existing.persisted_marked_folders)
-                    .unwrap_or_default()
+                read_settings_from_path(settings_file)?.persisted_marked_folders
             } else {
                 Vec::new()
             };
@@ -554,7 +552,6 @@ pub async fn write_settings(
     tokio::task::spawn_blocking(move || {
         let _settings_lock = lock_settings_io()?;
         let _marked_lock = lock_marked_selections_io()?;
-        apply_runtime_settings(&app, &settings);
         let settings_file = settings_path(&app)?;
         let marked_file = marked_selections_path(&app)?;
         let cached_marked = CACHED_SETTINGS
@@ -563,6 +560,7 @@ pub async fn write_settings(
             .ok()
             .and_then(|guard| guard.as_ref().map(|s| s.persisted_marked_folders.clone()));
         write_settings_to_paths(&settings_file, &marked_file, &settings, cached_marked.as_deref())?;
+        apply_runtime_settings(&app, &settings);
 
         // Atomically preserve cached marked selections under a single write lock
         // so concurrent `write_marked_selections` updates cannot be lost.
@@ -821,6 +819,41 @@ mod tests {
         assert!(!err.is_empty());
 
         // Original settings.json with legacy marks is completely preserved.
+        let preserved = read_settings_from_path(&settings_file).unwrap();
+        assert_eq!(preserved.persisted_marked_folders, legacy.persisted_marked_folders);
+        assert_eq!(preserved.theme, legacy.theme);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_settings_to_paths_fails_closed_when_unreadable_settings_precedes_marked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let marked_file = dir.path().join("marked-selections.json");
+
+        let mut legacy = AppSettings::default();
+        legacy.persisted_marked_folders = vec![PersistedMarkedFolder {
+            folder_path: r"C:\Photos\Legacy".to_string(),
+            marked_paths: vec![r"C:\Photos\Legacy\keep-me.jpg".to_string()],
+            updated_at: 99,
+        }];
+        let original_json = serde_json::to_string_pretty(&legacy).unwrap();
+        fs::write(&settings_file, &original_json).unwrap();
+
+        // Hold an exclusive lock on settings.json to simulate a transient read error.
+        let lock_handle =
+            fs::OpenOptions::new().read(true).share_mode(0).open(&settings_file).unwrap();
+
+        let mut updated = AppSettings::default();
+        updated.theme = "light".to_string();
+        let err =
+            write_settings_to_paths(&settings_file, &marked_file, &updated, None).unwrap_err();
+        assert!(err.contains("Failed to read settings"), "{err}");
+        drop(lock_handle);
+
+        assert!(!marked_file.exists());
         let preserved = read_settings_from_path(&settings_file).unwrap();
         assert_eq!(preserved.persisted_marked_folders, legacy.persisted_marked_folders);
         assert_eq!(preserved.theme, legacy.theme);

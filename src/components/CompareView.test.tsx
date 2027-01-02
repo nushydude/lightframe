@@ -410,4 +410,111 @@ describe('CompareView', () => {
     expect(diffImg).toBeInTheDocument();
     expect(diffImg?.style.mixBlendMode).toBe('difference');
   });
+
+  it('guards Split Wipe divider drag with primary button, pointer capture, and separator ARIA values', async () => {
+    const images = ['a', 'b'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Split Wipe' }));
+
+    const separator = await screen.findByRole('separator', { name: 'Split wipe divider' });
+    expect(separator).toHaveAttribute('aria-valuemin', '0');
+    expect(separator).toHaveAttribute('aria-valuemax', '100');
+    expect(separator).toHaveAttribute('aria-valuenow', '50');
+
+    const stage = document.querySelector<HTMLDivElement>('.compare-wipe-canvas')!;
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 200,
+      height: 100,
+      right: 200,
+      bottom: 100,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const setPointerCapture = vi.fn();
+    const hasPointerCapture = vi.fn(() => true);
+    const releasePointerCapture = vi.fn();
+    Object.assign(separator, { setPointerCapture, hasPointerCapture, releasePointerCapture });
+
+    // Non-primary button does not start drag.
+    fireEvent.pointerDown(separator, { button: 2, pointerId: 1, clientX: 40 });
+    expect(setPointerCapture).not.toHaveBeenCalled();
+    expect(separator).toHaveAttribute('aria-valuenow', '50');
+
+    // Primary button captures pointer and updates across pointerLeave until pointerCancel.
+    fireEvent.pointerDown(separator, { button: 0, pointerId: 7, clientX: 40 });
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+    expect(separator).toHaveAttribute('aria-valuenow', '20');
+
+    fireEvent.pointerLeave(stage, { pointerId: 7 });
+    fireEvent.pointerMove(separator, { pointerId: 7, clientX: 160 });
+    expect(separator).toHaveAttribute('aria-valuenow', '80');
+
+    fireEvent.pointerCancel(separator, { pointerId: 7 });
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+
+    // Further pointerMove after cancel does not move wipe.
+    fireEvent.pointerMove(separator, { pointerId: 7, clientX: 100 });
+    expect(separator).toHaveAttribute('aria-valuenow', '80');
+  });
+
+  it('sets crossOrigin="anonymous" on preview img elements across 2-Up, Split Wipe, and Flicker modes', async () => {
+    const images = ['a', 'b'].map((name) => ({
+      path: `c:/test/${name}.jpg`,
+      file_name: `${name}.jpg`,
+      extension: 'jpg',
+      size_bytes: 1,
+      modified_at: '1',
+    }));
+    useViewerStore.setState({ images, currentImagePath: images[0].path, currentIndex: 0 });
+    useViewerStore.getState().enterCompareMode();
+
+    render(<CompareView />);
+    await waitFor(() => {
+      expect(document.querySelectorAll('.compare-pane-canvas img')).toHaveLength(2);
+    });
+    for (const img of document.querySelectorAll('.compare-pane-canvas img')) {
+      expect(img).toHaveAttribute('crossOrigin', 'anonymous');
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Split Wipe' }));
+    await waitFor(() => {
+      expect(document.querySelector('.compare-wipe-primary')).toBeInTheDocument();
+      expect(document.querySelector('.compare-wipe-secondary')).toBeInTheDocument();
+    });
+    expect(document.querySelector('.compare-wipe-primary')).toHaveAttribute(
+      'crossOrigin',
+      'anonymous'
+    );
+    expect(document.querySelector('.compare-wipe-secondary')).toHaveAttribute(
+      'crossOrigin',
+      'anonymous'
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Flicker / Diff' }));
+    await waitFor(() => {
+      expect(document.querySelector('.compare-flicker-primary')).toBeInTheDocument();
+      expect(document.querySelector('.compare-flicker-secondary')).toBeInTheDocument();
+    });
+    expect(document.querySelector('.compare-flicker-primary')).toHaveAttribute(
+      'crossOrigin',
+      'anonymous'
+    );
+    expect(document.querySelector('.compare-flicker-secondary')).toHaveAttribute(
+      'crossOrigin',
+      'anonymous'
+    );
+  });
 });

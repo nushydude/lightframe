@@ -2,8 +2,14 @@ import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { Window } from '@tauri-apps/api/window';
 import { useViewerStore } from '../state/viewerStore';
-import { emitStateSync, getParentFolder, requestStateSync } from '../services/tauriCommands';
+import {
+  emitMediaInvalidated,
+  emitStateSync,
+  getParentFolder,
+  requestStateSync,
+} from '../services/tauriCommands';
 import { getSessionImage, type FolderSessionSnapshot } from '../services/folderSession';
+import { invalidateImageAsset } from '../services/imageAssetCache';
 
 type ProjectorSyncLifecycleOptions = {
   appWindow: Window;
@@ -13,6 +19,12 @@ type ProjectorSyncLifecycleOptions = {
 type SyncPayload = {
   sessionId: string | null;
   imageId: string | null;
+  source: 'main' | 'secondary';
+};
+type MediaInvalidatedPayload = {
+  sessionId: string | null;
+  imageId: string | null;
+  cacheBuster: number;
   source: 'main' | 'secondary';
 };
 
@@ -88,7 +100,10 @@ export function useProjectorSyncLifecycle({
   currentImagePath,
 }: ProjectorSyncLifecycleOptions) {
   const isSecondary = appWindow.label === 'secondary';
+  const cacheBuster = useViewerStore((state) => state.cacheBuster);
   const lastSyncedPathRef = useRef<string | null>(null);
+  const lastEmittedCacheBusterRef = useRef<number>(cacheBuster);
+  const lastAppliedInvalidationRef = useRef<Map<string, number>>(new Map());
   const suppressedEchoPathRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
@@ -136,6 +151,49 @@ export function useProjectorSyncLifecycle({
       void unlisten.then((fn) => fn()).catch(() => undefined);
     };
   }, [isSecondary]);
+
+  useEffect(() => {
+    if (!isSecondary) return;
+    let disposed = false;
+    const unlisten = listen<MediaInvalidatedPayload>('media-invalidated', ({ payload }) => {
+      if (disposed || payload.source === 'secondary' || !payload.sessionId || !payload.imageId) {
+        return;
+      }
+      const state = useViewerStore.getState();
+      if (state.sessionId !== payload.sessionId) {
+        return;
+      }
+      const key = `${payload.sessionId}::${payload.imageId}`;
+      const previousCacheBuster = lastAppliedInvalidationRef.current.get(key) ?? -1;
+      if (payload.cacheBuster <= previousCacheBuster) {
+        return;
+      }
+      lastAppliedInvalidationRef.current.set(key, payload.cacheBuster);
+      const matched = state.images.find((image) => image.image_id === payload.imageId);
+      if (!matched) {
+        return;
+      }
+      invalidateImageAsset(matched.path);
+      if (state.currentImagePath === matched.path) {
+        state.incrementCacheBuster();
+      }
+    });
+    return () => {
+      disposed = true;
+      void unlisten.then((fn) => fn()).catch(() => undefined);
+    };
+  }, [isSecondary]);
+
+  useEffect(() => {
+    if (lastEmittedCacheBusterRef.current === cacheBuster) {
+      return;
+    }
+    lastEmittedCacheBusterRef.current = cacheBuster;
+    if (isSecondary || !currentImagePath) {
+      return;
+    }
+    void emitMediaInvalidated(currentImagePath, cacheBuster, 'main').catch(console.error);
+  }, [cacheBuster, currentImagePath, isSecondary]);
 
   useEffect(() => {
     if (isSecondary) return;

@@ -590,4 +590,74 @@ describe('useKeyboardShortcuts', () => {
     });
     expect(useViewerStore.getState().showSettings).toBe(false);
   });
+
+  it('restricts secondary projector windows to F11 fullscreen and Escape exit/close shortcuts', async () => {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    const setFullscreenSpy = vi.fn().mockResolvedValue(undefined);
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(getCurrentWindow).mockReturnValue({
+      setFullscreen: setFullscreenSpy,
+      setTitle: vi.fn(),
+      close: closeSpy,
+    } as never);
+
+    renderHook(() => useKeyboardShortcuts(handlers, { isSecondary: true }));
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true })
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true })
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true })
+      );
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '4', altKey: true, bubbles: true }));
+    });
+
+    expect(useViewerStore.getState().showSettings).toBe(false);
+    expect(useViewerStore.getState().rotation).toBe(0);
+    expect(handlers.openCommandPalette).not.toHaveBeenCalled();
+    expect(handlers.openFilePicker).not.toHaveBeenCalled();
+    expect(handlers.deleteCurrentImage).not.toHaveBeenCalled();
+    expect(handlers.toggleGridView).not.toHaveBeenCalled();
+    expect(handlers.toggleFavoriteCurrent).not.toHaveBeenCalled();
+    expect(handlers.toggleMarkedCurrent).not.toHaveBeenCalled();
+    expect(handlers.setRatingCurrent).not.toHaveBeenCalled();
+
+    // F11 toggles fullscreen on secondary window.
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'F11', bubbles: true, cancelable: true })
+      );
+    });
+    expect(setFullscreenSpy).toHaveBeenCalledWith(true);
+    expect(useViewerStore.getState().isFullscreen).toBe(true);
+
+    // Escape exits fullscreen first, then double Escape closes the secondary window.
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(setFullscreenSpy).toHaveBeenCalledWith(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });

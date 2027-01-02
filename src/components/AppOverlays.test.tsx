@@ -14,6 +14,22 @@ vi.mock('./ToastViewport', () => ({
   ToastViewport: () => null,
 }));
 
+vi.mock('./SettingsPanel', () => ({
+  SettingsPanel: () => <div data-testid="settings-panel" />,
+}));
+
+vi.mock('./CommandPalette', () => ({
+  CommandPalette: () => <div data-testid="command-palette" />,
+}));
+
+vi.mock('./PerformanceTelemetryOverlay', () => ({
+  PerformanceTelemetryOverlay: () => <div data-testid="telemetry-overlay" />,
+}));
+
+vi.mock('./CurationPersistenceAlert', () => ({
+  CurationPersistenceAlert: () => <div data-testid="curation-alert" />,
+}));
+
 const baseProps = {
   showSettings: false,
   showCommandPalette: false,
@@ -39,9 +55,24 @@ describe('AppOverlays', () => {
     expect(screen.getByTestId('ai-job-bar')).toBeInTheDocument();
   });
 
-  it('skips mounting UpdateNotification and AiJobBar in the secondary projector window', () => {
-    render(<AppOverlays {...baseProps} isSecondary={true} />);
+  it('skips mounting UpdateNotification, AiJobBar, AppPanels, CurationPersistenceAlert, and drop-overlay in the secondary projector window', () => {
+    render(
+      <AppOverlays
+        {...baseProps}
+        showSettings={true}
+        showCommandPalette={true}
+        showPerformanceTelemetry={true}
+        curationError="Failed to save curation"
+        isDragOver={true}
+        isSecondary={true}
+      />
+    );
     expect(screen.queryByTestId('update-notification')).not.toBeInTheDocument();
     expect(screen.queryByTestId('ai-job-bar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('settings-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('command-palette')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('telemetry-overlay')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('curation-alert')).not.toBeInTheDocument();
+    expect(document.querySelector('.drop-overlay')).not.toBeInTheDocument();
   });
 });

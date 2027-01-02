@@ -17,6 +17,7 @@ type TiledImageRendererProps = {
   containerRef: RefObject<HTMLDivElement | null>;
   filePath: string;
   metadata: ImageMetadata;
+  cacheBuster?: number;
   previewSrc: string;
   zoomMode: ZoomMode;
   zoomLevel: number;
@@ -60,7 +61,8 @@ function tileWorkKey(
   filePath: string,
   metadata: ImageMetadata,
   tileSize: number,
-  request: TileRequest
+  request: TileRequest,
+  cacheBuster = 0
 ): string {
   return [
     'tile',
@@ -68,14 +70,15 @@ function tileWorkKey(
     metadata.file_size_bytes,
     metadata.width,
     metadata.height,
+    cacheBuster,
     tileSize,
     request.tileX,
     request.tileY,
   ].join('::');
 }
 
-function tileSourceKey(filePath: string, metadata: ImageMetadata): string {
-  return `${filePath}::${metadata.file_size_bytes}::${metadata.width}::${metadata.height}`;
+function tileSourceKey(filePath: string, metadata: ImageMetadata, cacheBuster = 0): string {
+  return `${filePath}::${metadata.file_size_bytes}::${metadata.width}::${metadata.height}::${cacheBuster}`;
 }
 
 function createAbortError(message: string): Error {
@@ -116,6 +119,7 @@ export function TiledImageRenderer({
   containerRef,
   filePath,
   metadata,
+  cacheBuster = 0,
   previewSrc,
   zoomMode,
   zoomLevel,
@@ -135,12 +139,12 @@ export function TiledImageRenderer({
   );
   const [tileUrls, setTileUrls] = useState<Record<string, string>>({});
   const tileUrlsRef = useRef<Record<string, string>>({});
-  const activeSourceKeyRef = useRef<string | null>(tileSourceKey(filePath, metadata));
+  const activeSourceKeyRef = useRef<string | null>(tileSourceKey(filePath, metadata, cacheBuster));
   const sourceGenerationRef = useRef(0);
   const inFlightTileWorkRef = useRef<Map<string, TileWorkState>>(new Map());
   const tileRequestsRef = useRef<TileRequest[]>([]);
   const visibleTileKeysRef = useRef<Set<string>>(new Set());
-  const sourceKey = tileSourceKey(filePath, metadata);
+  const sourceKey = tileSourceKey(filePath, metadata, cacheBuster);
 
   useEffect(() => {
     const element = containerRef.current;
@@ -284,7 +288,7 @@ export function TiledImageRenderer({
         continue;
       }
 
-      const workKey = tileWorkKey(filePath, metadata, TILE_SIZE, request);
+      const workKey = tileWorkKey(filePath, metadata, TILE_SIZE, request, cacheBuster);
       const controller = new AbortController();
       inFlightTileWorkRef.current.set(request.key, {
         controller,
@@ -373,6 +377,7 @@ export function TiledImageRenderer({
         });
     }
   }, [
+    cacheBuster,
     filePath,
     maxRetainedTiles,
     metadata,
@@ -403,6 +408,7 @@ export function TiledImageRenderer({
         <img
           src={previewSrc}
           alt=""
+          crossOrigin="anonymous"
           className="tiled-image-preview"
           decoding="async"
           onLoad={onPreviewLoad}
@@ -421,6 +427,7 @@ export function TiledImageRenderer({
             key={request.key}
             src={tileUrl}
             alt=""
+            crossOrigin="anonymous"
             className="tiled-image-tile"
             decoding="async"
             style={{

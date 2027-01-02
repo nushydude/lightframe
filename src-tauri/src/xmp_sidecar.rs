@@ -26,6 +26,31 @@ fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
     (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
 }
 
+#[cfg(any(windows, test))]
+fn is_verbatim_drive_root_wide(wide: &[u16]) -> bool {
+    wide.len() == 7
+        && wide[0] == b'\\' as u16
+        && wide[1] == b'\\' as u16
+        && wide[2] == b'?' as u16
+        && wide[3] == b'\\' as u16
+        && wide[4] <= 0x7f
+        && (wide[4] as u8).is_ascii_alphabetic()
+        && wide[5] == b':' as u16
+        && wide[6] == b'\\' as u16
+}
+
+#[cfg(any(windows, test))]
+fn trim_trailing_backslashes_for_find_first(wide: &mut Vec<u16>) {
+    // `FindFirstFileW` fails when a directory path has a trailing backslash,
+    // except for drive roots (`C:\` or `\\?\C:\`).
+    while wide.len() > 3
+        && !is_verbatim_drive_root_wide(wide)
+        && wide.last() == Some(&(b'\\' as u16))
+    {
+        wide.pop();
+    }
+}
+
 #[cfg(windows)]
 fn reparse_tag_for_path(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
@@ -37,10 +62,7 @@ fn reparse_tag_for_path(path: &Path) -> Option<u32> {
 
     let absolute = std::path::absolute(path).ok()?;
     let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
-    // `FindFirstFileW` fails when a directory path has a trailing backslash.
-    while wide.len() > 3 && wide.last() == Some(&(b'\\' as u16)) {
-        wide.pop();
-    }
+    trim_trailing_backslashes_for_find_first(&mut wide);
     let verbatim_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
     let device_prefix = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
     let unc_prefix = [b'\\' as u16, b'\\' as u16];
@@ -572,6 +594,16 @@ fn upsert_tag_attribute(tag: &str, attr_name: &str, attr_value: &str) -> String 
     updated
 }
 
+fn remove_tag_attribute(tag: &str, attr_name: &str) -> String {
+    let Some((start, end, _)) = find_attr_span(tag, attr_name) else {
+        return tag.to_string();
+    };
+    let mut updated = String::with_capacity(tag.len());
+    updated.push_str(&tag[..start]);
+    updated.push_str(&tag[end..]);
+    updated
+}
+
 fn remove_tag_attribute_if_value(tag: &str, attr_name: &str, expected_value: &str) -> String {
     let Some((start, end, value)) = find_attr_span(tag, attr_name) else {
         return tag.to_string();
@@ -583,6 +615,55 @@ fn remove_tag_attribute_if_value(tag: &str, attr_name: &str, expected_value: &st
     updated.push_str(&tag[..start]);
     updated.push_str(&tag[end..]);
     updated
+}
+
+fn strip_curation_from_description_body(body: &str, favorite: bool) -> String {
+    let body = remove_child_elements(body, "xmp:Rating", None);
+    if favorite {
+        remove_child_elements(&body, "xmp:Label", None)
+    } else {
+        remove_child_elements(&body, "xmp:Label", Some("Favorite"))
+    }
+}
+
+fn strip_curation_from_sibling_descriptions(remainder: &str, favorite: bool) -> String {
+    let mut out = String::with_capacity(remainder.len());
+    let mut cursor = 0usize;
+    while let Some((rel_start, rel_end, _)) =
+        find_open_tag_and_ancestors(&remainder[cursor..], "rdf:Description")
+    {
+        let start = cursor + rel_start;
+        let end = cursor + rel_end;
+        out.push_str(&remainder[cursor..start]);
+
+        let sib_tag = &remainder[start..end];
+        let cleaned_tag = remove_tag_attribute(sib_tag, "xmp:Rating");
+        let cleaned_tag = if favorite {
+            remove_tag_attribute(&cleaned_tag, "xmp:Label")
+        } else {
+            remove_tag_attribute_if_value(&cleaned_tag, "xmp:Label", "Favorite")
+        };
+        out.push_str(&cleaned_tag);
+
+        if !sib_tag.ends_with("/>") {
+            if let Some(close_start) = find_matching_close_tag(remainder, end, "rdf:Description") {
+                let cleaned_body =
+                    strip_curation_from_description_body(&remainder[end..close_start], favorite);
+                out.push_str(&cleaned_body);
+                if let Some(close_rel_end) = find_tag_end(&remainder[close_start..]) {
+                    let close_end = close_start + close_rel_end + 1;
+                    out.push_str(&remainder[close_start..close_end]);
+                    cursor = close_end;
+                    continue;
+                }
+                cursor = close_start;
+                continue;
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&remainder[cursor..]);
+    out
 }
 
 fn build_minimal_xmp(rating: u8, favorite: bool) -> String {
@@ -633,19 +714,21 @@ pub(crate) fn upsert_xmp_document(
     updated.push_str(&tag);
     if !tag.ends_with("/>") {
         if let Some(close_start) = find_matching_close_tag(content, desc_end, "rdf:Description") {
-            let body = &content[desc_end..close_start];
-            let body = remove_child_elements(body, "xmp:Rating", None);
-            let body = if favorite {
-                remove_child_elements(&body, "xmp:Label", None)
-            } else {
-                remove_child_elements(&body, "xmp:Label", Some("Favorite"))
-            };
+            let body =
+                strip_curation_from_description_body(&content[desc_end..close_start], favorite);
             updated.push_str(&body);
-            updated.push_str(&content[close_start..]);
+            let close_end = find_tag_end(&content[close_start..])
+                .map(|offset| close_start + offset + 1)
+                .unwrap_or(close_start);
+            updated.push_str(&content[close_start..close_end]);
+            updated.push_str(&strip_curation_from_sibling_descriptions(
+                &content[close_end..],
+                favorite,
+            ));
             return Ok(updated);
         }
     }
-    updated.push_str(&content[desc_end..]);
+    updated.push_str(&strip_curation_from_sibling_descriptions(&content[desc_end..], favorite));
     Ok(updated)
 }
 
@@ -1076,5 +1159,56 @@ mod tests {
         assert!(err.contains("reparse point"), "unexpected error: {err}");
         let read_err = resolve_existing_sidecar_for_read(&photo).unwrap_err();
         assert!(read_err.contains("reparse point"), "unexpected read error: {read_err}");
+    }
+
+    #[test]
+    fn trim_trailing_backslashes_preserves_verbatim_drive_roots() {
+        let mut root_wide: Vec<u16> = r"\\?\C:\".encode_utf16().collect();
+        trim_trailing_backslashes_for_find_first(&mut root_wide);
+        assert_eq!(String::from_utf16(&root_wide).unwrap(), r"\\?\C:\");
+
+        let mut root_extra: Vec<u16> = r"\\?\C:\\".encode_utf16().collect();
+        trim_trailing_backslashes_for_find_first(&mut root_extra);
+        assert_eq!(String::from_utf16(&root_extra).unwrap(), r"\\?\C:\");
+
+        let mut subdir: Vec<u16> = r"\\?\C:\Photos\".encode_utf16().collect();
+        trim_trailing_backslashes_for_find_first(&mut subdir);
+        assert_eq!(String::from_utf16(&subdir).unwrap(), r"\\?\C:\Photos");
+    }
+
+    #[test]
+    fn xmp_sidecar_clears_conflicting_rating_and_label_from_sibling_descriptions() {
+        let input = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="1"/>
+    <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmp:Rating="2" xmp:Label="Favorite" crs:Exposure2012="+0.50">
+      <xmp:Rating>3</xmp:Rating>
+      <xmp:Label>Favorite</xmp:Label>
+      <dc:subject>keep</dc:subject>
+    </rdf:Description>
+    <rdf:Description rdf:about="" xmp:Rating="1" xmp:Label="Red"/>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        let unfav = upsert_xmp_document(Some(input), 5, false).unwrap();
+        assert_eq!(unfav.matches("xmp:Rating=").count(), 1, "got:\n{unfav}");
+        assert!(unfav.contains("xmp:Rating=\"5\""), "got:\n{unfav}");
+        assert!(!unfav.contains("xmp:Rating=\"2\""), "got:\n{unfav}");
+        assert!(!unfav.contains("<xmp:Rating>3</xmp:Rating>"), "got:\n{unfav}");
+        assert!(!unfav.contains("Favorite"), "got:\n{unfav}");
+        assert!(
+            unfav.contains("xmp:Label=\"Red\""),
+            "non-Favorite custom label should survive when favorite=false:\n{unfav}"
+        );
+        assert!(unfav.contains("crs:Exposure2012=\"+0.50\""), "got:\n{unfav}");
+        assert!(unfav.contains("<dc:subject>keep</dc:subject>"), "got:\n{unfav}");
+
+        let fav = upsert_xmp_document(Some(input), 4, true).unwrap();
+        assert_eq!(fav.matches("xmp:Rating=").count(), 1, "got:\n{fav}");
+        assert_eq!(fav.matches("xmp:Label=").count(), 1, "got:\n{fav}");
+        assert!(fav.contains("xmp:Rating=\"4\""), "got:\n{fav}");
+        assert!(fav.contains("xmp:Label=\"Favorite\""), "got:\n{fav}");
+        assert!(!fav.contains("xmp:Label=\"Red\""), "got:\n{fav}");
+        assert!(!fav.contains("<xmp:Label>"), "got:\n{fav}");
     }
 }

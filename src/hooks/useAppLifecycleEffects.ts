@@ -103,7 +103,7 @@ export function useAppLifecycleEffects(options: AppLifecycleOptions) {
     updateSettings: options.updateSettings,
   });
   useAppWindowTitle({ isMainWindow, isProjectorWindow, currentImagePath, folderPath, appWindow });
-  useDragAndDrop({ setIsDragOver });
+  useDragAndDrop({ enabled: !isSecondary, setIsDragOver });
   const handleMouseMove = useControlsVisibility({
     isFullscreen,
     isSlideshowActive,

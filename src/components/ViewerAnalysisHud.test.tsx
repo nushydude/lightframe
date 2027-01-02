@@ -267,4 +267,40 @@ describe('ViewerAnalysisHud', () => {
     expect(srcY).toBeGreaterThanOrEqual(0);
     expect(srcY + sh).toBeLessThanOrEqual(300);
   });
+
+  it('keeps LookPreviewCard mounted in tiled mode while suppressing pixel sampling, histogram, overlay, and loupe', () => {
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
+    useViewerAnalysisStore.setState({
+      showHistogram: true,
+      showFocusPeaking: true,
+      showClippingOverlay: true,
+      showLoupe: true,
+      showLookPreview: true,
+    });
+
+    const img = document.createElement('img');
+    Object.defineProperty(img, 'complete', { value: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 64 });
+    Object.defineProperty(img, 'naturalHeight', { value: 64 });
+
+    render(
+      <ViewerAnalysisHud
+        imgRef={{ current: img }}
+        containerRef={{ current: document.createElement('div') }}
+        imageBounds={{ left: 0, top: 0, width: 64, height: 64 }}
+        imageKey="tiled.jpg::1"
+        isTiledRendererActive={true}
+      />
+    );
+
+    expect(screen.getByLabelText('Real-time look preview')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Live histogram')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Visual analysis overlay')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '1:1 precision loupe' })).not.toBeInTheDocument();
+    expect(getContextSpy).not.toHaveBeenCalled();
+
+    const exposureSlider = screen.getByLabelText('Exposure');
+    fireEvent.change(exposureSlider, { target: { value: '25' } });
+    expect(useViewerAnalysisStore.getState().lookAdjustments.exposure).toBe(25);
+  });
 });

@@ -12,9 +12,11 @@ const mocks = vi.hoisted(() => ({
   handlers: new Map<string, EventHandler>(),
   listenMock: vi.fn(),
   emitStateSyncMock: vi.fn(),
+  emitMediaInvalidatedMock: vi.fn(),
   requestStateSyncMock: vi.fn(),
   isSecondaryWindowOpenMock: vi.fn(),
   getSessionImageMock: vi.fn(),
+  invalidateImageAssetMock: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -24,8 +26,14 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('../services/tauriCommands', async (original) => ({
   ...(await original()),
   emitStateSync: mocks.emitStateSyncMock,
+  emitMediaInvalidated: mocks.emitMediaInvalidatedMock,
   requestStateSync: mocks.requestStateSyncMock,
   isSecondaryWindowOpen: mocks.isSecondaryWindowOpenMock,
+}));
+
+vi.mock('../services/imageAssetCache', async (original) => ({
+  ...(await original()),
+  invalidateImageAsset: mocks.invalidateImageAssetMock,
 }));
 
 vi.mock('../services/folderSession', async (original) => ({
@@ -62,6 +70,7 @@ describe('useProjectorSyncLifecycle', () => {
     vi.clearAllMocks();
     useViewerStore.getState().reset();
     mocks.emitStateSyncMock.mockResolvedValue(undefined);
+    mocks.emitMediaInvalidatedMock.mockResolvedValue(undefined);
     mocks.requestStateSyncMock.mockResolvedValue(undefined);
     mocks.isSecondaryWindowOpenMock.mockResolvedValue(false);
     mocks.listenMock.mockImplementation(async (eventName: string, handler: EventHandler) => {
@@ -213,6 +222,56 @@ describe('useProjectorSyncLifecycle', () => {
 
     expect(mocks.getSessionImageMock).not.toHaveBeenCalled();
     expect(useViewerStore.getState().currentImagePath).toBeNull();
+  });
+
+  it('propagates cacheBuster invalidation from main to secondary and invalidates secondary asset cache', async () => {
+    useViewerStore.getState().setSession(sampleSnapshot);
+
+    const { unmount: unmountMain } = renderHook(() =>
+      useProjectorSyncLifecycle({
+        appWindow: { label: 'main' } as Window,
+        currentImagePath: 'C:/Images/a.png',
+        openImage: vi.fn(),
+      })
+    );
+
+    act(() => {
+      useViewerStore.getState().incrementCacheBuster();
+    });
+
+    const nextCacheBuster = useViewerStore.getState().cacheBuster;
+    expect(mocks.emitMediaInvalidatedMock).toHaveBeenCalledWith(
+      'C:/Images/a.png',
+      nextCacheBuster,
+      'main'
+    );
+    unmountMain();
+
+    // Now simulate secondary receiving that invalidation event while displaying a.png.
+    useViewerStore.setState({ cacheBuster: 0 });
+    renderHook(() =>
+      useProjectorSyncLifecycle({
+        appWindow: { label: 'secondary' } as Window,
+        currentImagePath: 'C:/Images/a.png',
+        openImage: vi.fn(),
+      })
+    );
+
+    await waitFor(() => expect(mocks.handlers.has('media-invalidated')).toBe(true));
+
+    await act(async () => {
+      await mocks.handlers.get('media-invalidated')?.({
+        payload: {
+          sessionId: 'session-1',
+          imageId: 'img-a',
+          cacheBuster: nextCacheBuster,
+          source: 'main',
+        },
+      });
+    });
+
+    expect(mocks.invalidateImageAssetMock).toHaveBeenCalledWith('C:/Images/a.png');
+    expect(useViewerStore.getState().cacheBuster).toBeGreaterThan(0);
   });
 });
 

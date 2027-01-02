@@ -565,6 +565,7 @@ function QuickPreviewStage({
         <img
           src={displaySrc}
           alt={fileName}
+          crossOrigin="anonymous"
           decoding="async"
           draggable={false}
           className={imageClassName}
@@ -621,6 +622,7 @@ export function ContactSheetQuickPreview({
     containerRef: dialogRef,
     onClose,
     closeOnEscape: false,
+    restoreFocus: false,
   });
 
   useQuickPreviewKeyboard({

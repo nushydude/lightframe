@@ -44,6 +44,36 @@ enum ProtocolError {
     Internal(&'static str),
 }
 
+const ALLOWED_CORS_ORIGINS: &[&str] =
+    &["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];
+
+#[cfg(debug_assertions)]
+const ALLOWED_DEV_CORS_ORIGINS: &[&str] = &["http://localhost:1420", "http://127.0.0.1:1420"];
+
+const SESSION_CACHE_CONTROL: &str = "private, no-store";
+const GENERATED_CACHE_CONTROL: &str = "private, max-age=3600";
+
+fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
+    let origin = origin?;
+    if ALLOWED_CORS_ORIGINS.contains(&origin) {
+        return Some(origin);
+    }
+    #[cfg(debug_assertions)]
+    if ALLOWED_DEV_CORS_ORIGINS.contains(&origin) {
+        return Some(origin);
+    }
+    None
+}
+
+fn attach_cors_headers(response: &mut Response<Vec<u8>>, origin: Option<&str>) {
+    response.headers_mut().insert(header::VARY, tauri::http::HeaderValue::from_static("Origin"));
+    if let Some(allowed) = allowed_cors_origin(origin) {
+        if let Ok(origin_value) = tauri::http::HeaderValue::from_str(allowed) {
+            response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_value);
+        }
+    }
+}
+
 fn is_authorized_media_window(window_label: &str) -> bool {
     window_label == "main" || window_label == "secondary"
 }
@@ -70,6 +100,14 @@ pub(crate) fn generated_media_path(asset_path: &Path) -> Option<String> {
     Some(format!("generated/{bucket}/{file_name}"))
 }
 
+struct MediaRequest<'a> {
+    window_label: &'a str,
+    method: &'a Method,
+    uri_path: &'a str,
+    range_header: Option<&'a str>,
+    origin: Option<&'a str>,
+}
+
 pub(crate) fn handle_media_protocol_request<R: Runtime>(
     ctx: UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
@@ -84,95 +122,84 @@ pub(crate) fn handle_media_protocol_request<R: Runtime>(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let response = serve_app_media_request(
-            &app,
-            &window_label,
-            &method,
-            &uri_path,
-            range_header.as_deref(),
-        );
+        let req = MediaRequest {
+            window_label: &window_label,
+            method: &method,
+            uri_path: &uri_path,
+            range_header: range_header.as_deref(),
+            origin: origin.as_deref(),
+        };
+        let response = serve_app_media_request(&app, &req);
         responder.respond(response);
     });
 }
 
 fn serve_app_media_request<R: Runtime>(
     app: &tauri::AppHandle<R>,
-    window_label: &str,
-    method: &Method,
-    uri_path: &str,
-    range_header: Option<&str>,
+    req: &MediaRequest<'_>,
 ) -> Response<Vec<u8>> {
     let authority = app.state::<Authority>().inner();
     let app_cache_dir = app.path().app_cache_dir().ok();
     let temp_fallback_dir = crate::thumbnails::temp_generated_asset_root();
 
-    build_media_response(
-        authority,
-        app_cache_dir.as_deref(),
-        &temp_fallback_dir,
-        window_label,
-        method,
-        uri_path,
-        range_header,
-    )
+    build_media_response(authority, app_cache_dir.as_deref(), &temp_fallback_dir, req)
 }
 
 fn build_media_response(
     authority: &Authority,
     app_cache_dir: Option<&Path>,
     temp_fallback_dir: &Path,
-    window_label: &str,
-    method: &Method,
-    uri_path: &str,
-    range_header: Option<&str>,
+    req: &MediaRequest<'_>,
 ) -> Response<Vec<u8>> {
-    match dispatch_media_request(
-        authority,
-        app_cache_dir,
-        temp_fallback_dir,
-        window_label,
-        method,
-        uri_path,
-        range_header,
-    ) {
-        Ok(response) => response,
-        Err(error) => error_response(error),
-    }
+    let mut response =
+        match dispatch_media_request(authority, app_cache_dir, temp_fallback_dir, req) {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        };
+    attach_cors_headers(&mut response, req.origin);
+    response
 }
 
 fn dispatch_media_request(
     authority: &Authority,
     app_cache_dir: Option<&Path>,
     temp_fallback_dir: &Path,
-    window_label: &str,
-    method: &Method,
-    uri_path: &str,
-    range_header: Option<&str>,
+    req: &MediaRequest<'_>,
 ) -> Result<Response<Vec<u8>>, ProtocolError> {
-    if method != Method::GET && method != Method::HEAD {
+    if req.method != Method::GET && req.method != Method::HEAD {
         return Err(ProtocolError::MethodNotAllowed);
     }
-    if !is_authorized_media_window(window_label) {
+    if !is_authorized_media_window(req.window_label) {
         return Err(ProtocolError::Forbidden("Window not authorized"));
     }
 
-    let head_only = method == Method::HEAD;
-    match parse_media_route(uri_path)? {
+    let head_only = req.method == Method::HEAD;
+    match parse_media_route(req.uri_path)? {
         MediaRoute::SessionImage { session_id, image_id } => serve_session_image(
             authority,
-            window_label,
+            req.window_label,
             &session_id,
             &image_id,
             head_only,
-            range_header,
+            req.range_header,
         ),
         MediaRoute::Generated { bucket, file_name } => {
             let bucket_root =
                 resolve_generated_bucket_root(app_cache_dir, temp_fallback_dir, &bucket)?;
             let target = resolve_generated_file(&bucket_root, &file_name)?;
-            read_and_build_file_response(&target, head_only, range_header)
+            read_and_build_file_response(
+                &target,
+                head_only,
+                req.range_header,
+                GENERATED_CACHE_CONTROL,
+            )
         }
     }
 }
@@ -188,7 +215,12 @@ fn serve_session_image(
     let mut inner_result: Option<Result<Response<Vec<u8>>, ProtocolError>> = None;
     let authority_result =
         authority.with_authorized_image(window_label, session_id, image_id, |path| {
-            inner_result = Some(read_and_build_file_response(path, head_only, range_header));
+            inner_result = Some(read_and_build_file_response(
+                path,
+                head_only,
+                range_header,
+                SESSION_CACHE_CONTROL,
+            ));
             Ok(())
         });
 
@@ -272,14 +304,22 @@ fn read_and_build_file_response(
     path: &Path,
     head_only: bool,
     range_header: Option<&str>,
+    cache_control: &str,
 ) -> Result<Response<Vec<u8>>, ProtocolError> {
-    read_and_build_file_response_with_limit(path, head_only, range_header, MAX_MEDIA_PROTOCOL_BYTES)
+    read_and_build_file_response_with_limit(
+        path,
+        head_only,
+        range_header,
+        cache_control,
+        MAX_MEDIA_PROTOCOL_BYTES,
+    )
 }
 
 fn read_and_build_file_response_with_limit(
     path: &Path,
     head_only: bool,
     range_header: Option<&str>,
+    cache_control: &str,
     max_bytes: u64,
 ) -> Result<Response<Vec<u8>>, ProtocolError> {
     let mut file = fs::File::open(path).map_err(|err| match err.kind() {
@@ -328,7 +368,7 @@ fn read_and_build_file_response_with_limit(
             .header(header::CONTENT_LENGTH, content_length.to_string())
             .header(header::CONTENT_RANGE, content_range)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .header(header::CACHE_CONTROL, cache_control)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
         if mime == "image/svg+xml" {
             builder = builder.header(header::CONTENT_SECURITY_POLICY, SVG_SANDBOX_CSP);
@@ -357,7 +397,7 @@ fn read_and_build_file_response_with_limit(
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, content_length.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CACHE_CONTROL, cache_control)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if mime == "image/svg+xml" {
         builder = builder.header(header::CONTENT_SECURITY_POLICY, SVG_SANDBOX_CSP);
@@ -583,6 +623,15 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn get(
+        authority: &Authority,
+        app_cache_dir: Option<&Path>,
+        temp_fallback_dir: &Path,
+        req: MediaRequest<'_>,
+    ) -> Response<Vec<u8>> {
+        build_media_response(authority, app_cache_dir, temp_fallback_dir, &req)
+    }
+
     #[test]
     fn serves_authorized_session_image_for_main_and_secondary_windows() {
         let dir = tempdir().unwrap();
@@ -596,34 +645,37 @@ mod tests {
         let uri_path = format!("/session/{}/image/{}", snapshot.session_id, image_id);
 
         for window in ["main", "secondary"] {
-            let response = build_media_response(
+            let response = get(
                 &authority,
                 None,
                 dir.path(),
-                window,
-                &Method::GET,
-                &uri_path,
-                None,
+                MediaRequest {
+                    window_label: window,
+                    method: &Method::GET,
+                    uri_path: &uri_path,
+                    range_header: None,
+                    origin: None,
+                },
             );
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
             assert_eq!(response.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
-            assert_eq!(
-                response.headers().get(header::CACHE_CONTROL).unwrap(),
-                "private, max-age=3600"
-            );
+            assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "private, no-store");
             assert_eq!(response.body(), &payload);
         }
 
         // HEAD returns headers and empty body.
-        let head = build_media_response(
+        let head = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::HEAD,
-            &uri_path,
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::HEAD,
+                uri_path: &uri_path,
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(head.headers().get(header::CONTENT_LENGTH).unwrap(), &payload.len().to_string());
@@ -642,41 +694,50 @@ mod tests {
         let uri_path =
             format!("/session/{}/image/{}", snapshot.session_id, snapshot.images[0].image_id);
 
-        let partial = build_media_response(
+        let partial = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &uri_path,
-            Some("bytes=4-9"),
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &uri_path,
+                range_header: Some("bytes=4-9"),
+                origin: None,
+            },
         );
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(partial.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
         assert_eq!(partial.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 4-9/16");
         assert_eq!(partial.body(), b"456789");
 
-        let suffix = build_media_response(
+        let suffix = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &uri_path,
-            Some("bytes=-4"),
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &uri_path,
+                range_header: Some("bytes=-4"),
+                origin: None,
+            },
         );
         assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(suffix.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 12-15/16");
         assert_eq!(suffix.body(), b"cdef");
 
-        let invalid = build_media_response(
+        let invalid = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &uri_path,
-            Some("bytes=99-120"),
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &uri_path,
+                range_header: Some("bytes=99-120"),
+                origin: None,
+            },
         );
         assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(invalid.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */16");
@@ -694,26 +755,33 @@ mod tests {
             format!("/session/{}/image/{}", snapshot.session_id, snapshot.images[0].image_id);
 
         // Unauthorized window label.
-        let denied_win = build_media_response(
+        let denied_win = get(
             &authority,
             None,
             dir.path(),
-            "untrusted-popup",
-            &Method::GET,
-            &valid_uri,
-            None,
+            MediaRequest {
+                window_label: "untrusted-popup",
+                method: &Method::GET,
+                uri_path: &valid_uri,
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(denied_win.status(), StatusCode::FORBIDDEN);
 
         // Unknown image ID.
-        let unknown_img = build_media_response(
+        let unknown_uri = format!("/session/{}/image/unknown-id", snapshot.session_id);
+        let unknown_img = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &format!("/session/{}/image/unknown-id", snapshot.session_id),
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &unknown_uri,
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(unknown_img.status(), StatusCode::FORBIDDEN);
 
@@ -727,14 +795,17 @@ mod tests {
             "/generated/thumbnails/file.jpg:ads",
             "/generated/unknown-bucket/file.jpg",
         ] {
-            let res = build_media_response(
+            let res = get(
                 &authority,
                 Some(dir.path()),
                 dir.path(),
-                "main",
-                &Method::GET,
-                bad_uri,
-                None,
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: bad_uri,
+                    range_header: None,
+                    origin: None,
+                },
             );
             assert!(
                 res.status() == StatusCode::BAD_REQUEST || res.status() == StatusCode::FORBIDDEN,
@@ -745,14 +816,17 @@ mod tests {
 
         // Revoked/closed session is rejected.
         authority.close("main", &snapshot.session_id).unwrap();
-        let expired = build_media_response(
+        let expired = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &valid_uri,
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &valid_uri,
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(expired.status(), StatusCode::FORBIDDEN);
     }
@@ -778,14 +852,17 @@ mod tests {
 
         let authority = Authority::default();
 
-        let svg_res = build_media_response(
+        let svg_res = get(
             &authority,
             Some(&app_cache),
             &temp_fallback,
-            "main",
-            &Method::GET,
-            "/generated/thumbnails/abc.svg",
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: "/generated/thumbnails/abc.svg",
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(svg_res.status(), StatusCode::OK);
         assert_eq!(svg_res.headers().get(header::CONTENT_TYPE).unwrap(), "image/svg+xml");
@@ -793,40 +870,51 @@ mod tests {
             svg_res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
             SVG_SANDBOX_CSP
         );
+        assert_eq!(svg_res.headers().get(header::CACHE_CONTROL).unwrap(), "private, max-age=3600");
         assert_eq!(svg_res.body(), b"<svg/>");
 
-        let temp_res = build_media_response(
+        let temp_res = get(
             &authority,
             Some(&app_cache),
             &temp_fallback,
-            "secondary",
-            &Method::GET,
-            "/generated/temp-fallback/fallback.jpg",
-            None,
+            MediaRequest {
+                window_label: "secondary",
+                method: &Method::GET,
+                uri_path: "/generated/temp-fallback/fallback.jpg",
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(temp_res.status(), StatusCode::OK);
         assert_eq!(temp_res.headers().get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(temp_res.headers().get(header::CACHE_CONTROL).unwrap(), "private, max-age=3600");
         assert_eq!(temp_res.body(), b"temp-jpg");
 
-        let txt_res = build_media_response(
+        let txt_res = get(
             &authority,
             Some(&app_cache),
             &temp_fallback,
-            "main",
-            &Method::GET,
-            "/generated/thumbnails/secret.txt",
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: "/generated/thumbnails/secret.txt",
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(txt_res.status(), StatusCode::FORBIDDEN);
 
-        let missing_res = build_media_response(
+        let missing_res = get(
             &authority,
             Some(&app_cache),
             &temp_fallback,
-            "main",
-            &Method::GET,
-            "/generated/previews/does-not-exist.jpg",
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: "/generated/previews/does-not-exist.jpg",
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
     }
@@ -843,14 +931,17 @@ mod tests {
         let uri_path =
             format!("/session/{}/image/{}", snapshot.session_id, snapshot.images[0].image_id);
 
-        let full = build_media_response(
+        let full = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &uri_path,
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &uri_path,
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.headers().get(header::CONTENT_TYPE).unwrap(), "image/svg+xml");
@@ -860,14 +951,17 @@ mod tests {
             &full.body().len().to_string()
         );
 
-        let partial = build_media_response(
+        let partial = get(
             &authority,
             None,
             dir.path(),
-            "main",
-            &Method::GET,
-            &uri_path,
-            Some("bytes=0-3"),
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: &uri_path,
+                range_header: Some("bytes=0-3"),
+                origin: None,
+            },
         );
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
@@ -884,15 +978,151 @@ mod tests {
         let img_path = dir.path().join("bounded.png");
         fs::write(&img_path, b"0123456789").unwrap();
 
-        let ok = read_and_build_file_response_with_limit(&img_path, false, None, 10).unwrap();
+        let ok = read_and_build_file_response_with_limit(
+            &img_path,
+            false,
+            None,
+            GENERATED_CACHE_CONTROL,
+            10,
+        )
+        .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.body().len(), 10);
         assert_eq!(ok.headers().get(header::CONTENT_LENGTH).unwrap(), "10");
 
-        let too_large = read_and_build_file_response_with_limit(&img_path, false, None, 9);
+        let too_large = read_and_build_file_response_with_limit(
+            &img_path,
+            false,
+            None,
+            GENERATED_CACHE_CONTROL,
+            9,
+        );
         assert_eq!(too_large.unwrap_err(), ProtocolError::PayloadTooLarge);
         let mapped = error_response(ProtocolError::PayloadTooLarge);
         assert_eq!(mapped.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn cors_headers_allow_only_app_origins_across_200_206_and_error_responses() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("photo.jpg");
+        fs::write(&img_path, b"0123456789abcdef").unwrap();
+
+        let authority = Authority::default();
+        let snapshot = authority.open("main", dir.path(), true).unwrap();
+        let uri_path =
+            format!("/session/{}/image/{}", snapshot.session_id, snapshot.images[0].image_id);
+
+        for allowed_origin in
+            ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"]
+        {
+            let ok_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: &uri_path,
+                    range_header: None,
+                    origin: Some(allowed_origin),
+                },
+            );
+            assert_eq!(ok_res.status(), StatusCode::OK);
+            assert_eq!(
+                ok_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                allowed_origin
+            );
+            assert_eq!(ok_res.headers().get(header::VARY).unwrap(), "Origin");
+
+            let partial_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: &uri_path,
+                    range_header: Some("bytes=0-3"),
+                    origin: Some(allowed_origin),
+                },
+            );
+            assert_eq!(partial_res.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                partial_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                allowed_origin
+            );
+            assert_eq!(partial_res.headers().get(header::VARY).unwrap(), "Origin");
+
+            let err_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: "/session/missing/image/missing",
+                    range_header: None,
+                    origin: Some(allowed_origin),
+                },
+            );
+            assert_eq!(err_res.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                err_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                allowed_origin
+            );
+            assert_eq!(err_res.headers().get(header::VARY).unwrap(), "Origin");
+        }
+
+        for disallowed_origin in [None, Some("https://evil.example"), Some("null"), Some("*")] {
+            let ok_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: &uri_path,
+                    range_header: None,
+                    origin: disallowed_origin,
+                },
+            );
+            assert_eq!(ok_res.status(), StatusCode::OK);
+            assert!(ok_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert_eq!(ok_res.headers().get(header::VARY).unwrap(), "Origin");
+
+            let partial_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: &uri_path,
+                    range_header: Some("bytes=0-3"),
+                    origin: disallowed_origin,
+                },
+            );
+            assert_eq!(partial_res.status(), StatusCode::PARTIAL_CONTENT);
+            assert!(partial_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert_eq!(partial_res.headers().get(header::VARY).unwrap(), "Origin");
+
+            let err_res = get(
+                &authority,
+                None,
+                dir.path(),
+                MediaRequest {
+                    window_label: "main",
+                    method: &Method::GET,
+                    uri_path: "/session/missing/image/missing",
+                    range_header: None,
+                    origin: disallowed_origin,
+                },
+            );
+            assert_eq!(err_res.status(), StatusCode::FORBIDDEN);
+            assert!(err_res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert_eq!(err_res.headers().get(header::VARY).unwrap(), "Origin");
+        }
     }
 
     #[test]
@@ -933,14 +1163,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside, thumbs.join("escape.jpg")).unwrap();
 
         let authority = Authority::default();
-        let res = build_media_response(
+        let res = get(
             &authority,
             Some(&app_cache),
             dir.path(),
-            "main",
-            &Method::GET,
-            "/generated/thumbnails/escape.jpg",
-            None,
+            MediaRequest {
+                window_label: "main",
+                method: &Method::GET,
+                uri_path: "/generated/thumbnails/escape.jpg",
+                range_header: None,
+                origin: None,
+            },
         );
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }

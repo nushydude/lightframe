@@ -1972,4 +1972,44 @@ describe('ImageCanvas', () => {
       rectSpy.mockRestore();
     }
   });
+
+  it('sets crossOrigin="anonymous" on both active viewer and preload full-resolution img elements', async () => {
+    const rectSpy = stubCanvasRect();
+    let resolveFull!: (url: string) => void;
+    requestFullAssetMock.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveFull = resolve;
+        })
+    );
+    seedCurrentImage();
+    useViewerStore.setState({ zoomMode: 'actual', zoomLevel: 1 });
+
+    try {
+      const { container } = render(<ImageCanvas />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const activeImg = container.querySelector(
+        'img[data-active-viewer-image="true"]'
+      ) as HTMLImageElement | null;
+      expect(activeImg).not.toBeNull();
+      expect(activeImg).toHaveAttribute('crossOrigin', 'anonymous');
+
+      await act(async () => {
+        resolveFull('lightframe-media://localhost/session/s/image/full');
+        await Promise.resolve();
+      });
+
+      const preloadImg = container.querySelector(
+        'img.image-full-loader'
+      ) as HTMLImageElement | null;
+      expect(preloadImg).not.toBeNull();
+      expect(preloadImg).toHaveAttribute('crossOrigin', 'anonymous');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

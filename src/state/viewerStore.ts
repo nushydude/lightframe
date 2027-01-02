@@ -355,6 +355,7 @@ interface ViewerState {
   clearAllPendingEdits: () => void;
   commitPendingEdits: (path: string) => Promise<void>;
   undoLastEdit: (path: string) => void;
+  incrementCacheBuster: () => void;
 
   startSlideshow: () => void;
   stopSlideshow: () => void;
@@ -1431,18 +1432,31 @@ export const useViewerStore = create<ViewerState>((set, get) => {
         return existingCommit;
       }
 
-      const pendingEdit = getPendingEditForCommit(state, targetPath);
-      if (!pendingEdit || !hasPendingEdit(pendingEdit)) return;
-      const committedSnapshot = clonePendingSnapshot(pendingEdit);
+      const initialPendingEdit = getPendingEditForCommit(state, targetPath);
+      if (!initialPendingEdit || !hasPendingEdit(initialPendingEdit)) return;
 
       const runCommit = async (): Promise<void> => {
         try {
-          const didCommit = await savePendingEdit(targetPath, pendingEdit);
-          if (!didCommit) return;
+          while (true) {
+            const pendingEdit = getPendingEditForCommit(get(), targetPath);
+            if (!pendingEdit || !hasPendingEdit(pendingEdit)) {
+              break;
+            }
+            const committedSnapshot = clonePendingSnapshot(pendingEdit);
+            const didCommit = await savePendingEdit(targetPath, pendingEdit);
+            if (!didCommit) break;
 
-          invalidateImageAsset(targetPath);
-          invalidateThumbnail(targetPath);
-          set((currentState) => getCommittedEditState(currentState, targetPath, committedSnapshot));
+            invalidateImageAsset(targetPath);
+            invalidateThumbnail(targetPath);
+            set((currentState) =>
+              getCommittedEditState(currentState, targetPath, committedSnapshot)
+            );
+
+            const remaining = get().pendingEditsByPath[targetPath];
+            if (!remaining || !hasPendingEdit(remaining)) {
+              break;
+            }
+          }
         } catch (err) {
           set({ errorMessage: `Failed to save edits: ${err}` });
         }
@@ -1457,6 +1471,11 @@ export const useViewerStore = create<ViewerState>((set, get) => {
       inFlightCommitPromises.set(lockKey, commitPromise);
       return commitPromise;
     },
+
+    incrementCacheBuster: () =>
+      set((state) => ({
+        cacheBuster: Math.max(Date.now(), state.cacheBuster + 1),
+      })),
 
     undoLastEdit: (path) =>
       set((state) => {

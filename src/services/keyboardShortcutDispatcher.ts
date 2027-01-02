@@ -158,7 +158,24 @@ function dispatchEscapeShortcut(
   return true;
 }
 
-function exitFullscreen(context: ApplicationShortcutContext): Promise<void> {
+function toggleWindowFullscreen(
+  isFullscreen: boolean,
+  setFullscreen: (fullscreen: boolean) => void
+): void {
+  try {
+    const newFullscreen = !isFullscreen;
+    void getCurrentWindow()
+      .setFullscreen(newFullscreen)
+      .then(() => setFullscreen(newFullscreen))
+      .catch((error) => {
+        console.error('Failed to toggle fullscreen:', error);
+      });
+  } catch (error) {
+    console.error('Failed to toggle fullscreen:', error);
+  }
+}
+
+function exitFullscreen(context: { setFullscreen: (fullscreen: boolean) => void }): Promise<void> {
   return getCurrentWindow()
     .setFullscreen(false)
     .then(() => context.setFullscreen(false))
@@ -166,7 +183,7 @@ function exitFullscreen(context: ApplicationShortcutContext): Promise<void> {
 }
 
 function handleEscapeQuit(
-  context: ApplicationShortcutContext,
+  context: { lastUnhandledEscapeAtRef: { current: number | null } },
   clearPendingEscapeQuit: () => void
 ): void {
   const now = Date.now();
@@ -185,6 +202,36 @@ function handleEscapeQuit(
   context.lastUnhandledEscapeAtRef.current = now;
 }
 
+/** Handles display-safe shortcuts (F11 fullscreen, Escape exit/close) on secondary projector windows. */
+export function dispatchSecondaryWindowShortcut(
+  event: KeyboardEvent,
+  context: {
+    isFullscreen: boolean;
+    setFullscreen: (fullscreen: boolean) => void;
+    lastUnhandledEscapeAtRef: { current: number | null };
+  }
+): boolean {
+  if (event.key === 'F11' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    toggleWindowFullscreen(context.isFullscreen, context.setFullscreen);
+    return true;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    const clearPendingEscapeQuit = () => {
+      context.lastUnhandledEscapeAtRef.current = null;
+    };
+    if (context.isFullscreen) {
+      clearPendingEscapeQuit();
+      void exitFullscreen(context);
+    } else {
+      handleEscapeQuit(context, clearPendingEscapeQuit);
+    }
+    return true;
+  }
+  return false;
+}
+
 function dispatchWindowShortcut(
   event: KeyboardEvent,
   context: ApplicationShortcutContext
@@ -192,17 +239,7 @@ function dispatchWindowShortcut(
   const { handlers } = context;
   if (event.key === 'F11') {
     event.preventDefault();
-    try {
-      const newFullscreen = !context.isFullscreen;
-      void getCurrentWindow()
-        .setFullscreen(newFullscreen)
-        .then(() => context.setFullscreen(newFullscreen))
-        .catch((error) => {
-          console.error('Failed to toggle fullscreen:', error);
-        });
-    } catch (error) {
-      console.error('Failed to toggle fullscreen:', error);
-    }
+    toggleWindowFullscreen(context.isFullscreen, context.setFullscreen);
     return true;
   }
   if (event.key === 'F5') {
@@ -374,6 +411,13 @@ export function dispatchCropShortcut(
   return 'handled';
 }
 
+const COMPARE_ENTER_PASSTHROUGH_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="menuitem"]';
+const COMPARE_ARROW_PASSTHROUGH_SELECTOR =
+  'input[type="range"], [role="slider"], [role="separator"]';
+const COMPARE_TAB_PASSTHROUGH_SELECTOR =
+  '.compare-toolbar, .compare-header, button, a[href], summary, input, select, [role="toolbar"], [role="slider"], [role="button"]';
+
 export function dispatchCompareShortcut(
   event: KeyboardEvent,
   context: {
@@ -385,6 +429,22 @@ export function dispatchCompareShortcut(
   }
 ): boolean {
   if (!context.isCompareMode) return false;
+  const target = event.target instanceof Element ? event.target : null;
+  if (event.key === 'Enter' && target?.closest(COMPARE_ENTER_PASSTHROUGH_SELECTOR)) {
+    return false;
+  }
+  if (
+    (event.key === 'ArrowLeft' || event.key === 'ArrowRight') &&
+    target?.closest(COMPARE_ARROW_PASSTHROUGH_SELECTOR)
+  ) {
+    return false;
+  }
+  if (
+    event.key === 'Tab' &&
+    (event.shiftKey || target?.closest(COMPARE_TAB_PASSTHROUGH_SELECTOR))
+  ) {
+    return false;
+  }
   const action = {
     Escape: context.exitCompareMode,
     Tab: context.switchCompareFocus,

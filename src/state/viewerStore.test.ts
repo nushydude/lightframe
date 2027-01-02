@@ -804,14 +804,22 @@ describe('viewerStore', () => {
     }
   });
 
-  it('serializes concurrent commitPendingEdits calls per path and preserves concurrent rotations', async () => {
-    let resolveSave!: () => void;
-    saveRotatedImageMock.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveSave = resolve;
-        })
-    );
+  it('serializes concurrent commitPendingEdits calls per path and flushes concurrent rotations before resolving', async () => {
+    let resolveFirstSave!: () => void;
+    let resolveSecondSave!: () => void;
+    saveRotatedImageMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveFirstSave = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSecondSave = resolve;
+          })
+      );
 
     useViewerStore.setState({
       currentImagePath: 'test.jpg',
@@ -832,12 +840,24 @@ describe('viewerStore', () => {
     useViewerStore.getState().rotateClockwise();
     expect(useViewerStore.getState().rotation).toBe(180);
 
-    resolveSave();
-    await Promise.all([firstCommit, secondCommit]);
+    let settled = false;
+    const allCommits = Promise.all([firstCommit, secondCommit]).then(() => {
+      settled = true;
+    });
 
-    expect(saveRotatedImageMock).toHaveBeenCalledTimes(1);
-    expect(useViewerStore.getState().rotation).toBe(90);
-    expect(useViewerStore.getState().pendingEditsByPath['test.jpg']?.rotationDegrees).toBe(90);
+    resolveFirstSave();
+    await vi.waitFor(() => {
+      expect(saveRotatedImageMock).toHaveBeenCalledTimes(2);
+    });
+    expect(saveRotatedImageMock).toHaveBeenNthCalledWith(2, 'test.jpg', 90);
+    expect(settled).toBe(false);
+
+    resolveSecondSave();
+    await allCommits;
+
+    expect(settled).toBe(true);
+    expect(useViewerStore.getState().rotation).toBe(0);
+    expect(useViewerStore.getState().pendingEditsByPath['test.jpg']).toBeUndefined();
   });
 
   it('uses source image metadata dimensions when committing a crop', async () => {

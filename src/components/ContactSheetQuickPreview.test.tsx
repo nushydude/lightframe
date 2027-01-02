@@ -423,7 +423,7 @@ describe('ContactSheetQuickPreview', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('traps Tab focus within the quick preview dialog and restores focus on unmount', async () => {
+  it('traps Tab focus within the quick preview dialog without restoring focus on unmount', async () => {
     const triggerButton = document.createElement('button');
     triggerButton.textContent = 'Trigger';
     document.body.appendChild(triggerButton);
@@ -460,7 +460,7 @@ describe('ContactSheetQuickPreview', () => {
     expect(document.activeElement).toBe(closeBtn);
 
     unmount();
-    expect(document.activeElement).toBe(triggerButton);
+    expect(document.activeElement).not.toBe(triggerButton);
     triggerButton.remove();
   });
 
@@ -570,5 +570,27 @@ describe('ContactSheetQuickPreview', () => {
     fireEvent.click(nextBtn);
     expect(onStep).toHaveBeenNthCalledWith(1, -1);
     expect(onStep).toHaveBeenNthCalledWith(2, 1);
+  });
+
+  it('sets crossOrigin="anonymous" on the quick preview img element', async () => {
+    render(
+      <ContactSheetQuickPreview
+        result={createResult('cors.jpg', 0)}
+        resultIndex={0}
+        totalResults={1}
+        isFavorite={false}
+        isMarked={false}
+        onClose={vi.fn()}
+        onOpenInViewer={vi.fn()}
+        onStep={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onToggleMark={vi.fn()}
+        onCopyImage={vi.fn()}
+        onCopyPath={vi.fn()}
+      />
+    );
+
+    const img = await screen.findByRole('img', { name: 'cors.jpg' });
+    expect(img).toHaveAttribute('crossOrigin', 'anonymous');
   });
 });
