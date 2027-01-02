@@ -46,10 +46,6 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: ./src-tauri
-          # Temporary ignore (tracked in BL-002): RUSTSEC-2026-0724 affects Linux/BSD-only D-Bus crate
-          # zbus 5.19.1 pulled in by tauri-plugin-opener 2.7.3 (not compiled on Windows); upstream v2
-          # has not yet bumped zbus to >=6.9.0.
-          ignore: RUSTSEC-2026-0724
 
   frontend-quality:
     name: Frontend Quality Gate
