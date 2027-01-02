@@ -307,6 +307,32 @@ describe('ImageCanvas', () => {
     rectSpy.mockRestore();
   });
 
+  it('clears pending virtual-nav tap state on CANCEL_CANVAS_DRAG_EVENT and pointercancel', () => {
+    seedCurrentImage();
+    const rectSpy = stubCanvasRect();
+    const onPrev = vi.fn();
+    const onNext = vi.fn();
+
+    const { container } = render(
+      <ImageCanvas onVirtualNavPrev={onPrev} onVirtualNavNext={onNext} />
+    );
+    const canvas = container.querySelector('.image-canvas') as HTMLDivElement;
+
+    // First tap followed by CANCEL_CANVAS_DRAG_EVENT (long-press trigger) clears pending tap
+    firePointerTap(canvas, 760, 300, 1);
+    window.dispatchEvent(new CustomEvent('lightframe:cancel-canvas-drag'));
+    firePointerTap(canvas, 760, 300, 2);
+    expect(onNext).not.toHaveBeenCalled();
+
+    // First tap followed by pointercancel clears pending tap
+    firePointerTap(canvas, 240, 300, 3);
+    fireEvent.pointerCancel(canvas, { pointerId: 3, pointerType: 'touch' });
+    firePointerTap(canvas, 240, 300, 4);
+    expect(onPrev).not.toHaveBeenCalled();
+
+    rectSpy.mockRestore();
+  });
+
   it('does not steal crop or zoomed-pan interactions', async () => {
     seedCurrentImage();
     const rectSpy = stubCanvasRect();

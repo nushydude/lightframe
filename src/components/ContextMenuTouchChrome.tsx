@@ -21,6 +21,7 @@ export function ContextMenuBackdrop({ className, onClose }: ContextMenuBackdropP
       }}
       onContextMenu={(event) => {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       }}
     />

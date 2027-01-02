@@ -37,6 +37,7 @@ import { getPerformanceModeProfile } from '../services/performanceMode';
 import { getSharedImageMetadata } from '../services/imageMetadataCache';
 import type { ImageMetadata } from '../types/image';
 import { useZoomPan } from '../hooks/useZoomPan';
+import { CANCEL_CANVAS_DRAG_EVENT } from '../services/longPress';
 import {
   canRequestFullResolutionSafely,
   getFullResolutionSafetyMessage,
@@ -1033,6 +1034,18 @@ export function ImageCanvas({
     zoomMode !== 'custom' &&
     zoomLevel <= 1;
 
+  const clearVirtualNavGesture = useCallback(() => {
+    virtualNavPointerStartRef.current = null;
+    lastVirtualNavTapRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener(CANCEL_CANVAS_DRAG_EVENT, clearVirtualNavGesture);
+    return () => {
+      window.removeEventListener(CANCEL_CANVAS_DRAG_EVENT, clearVirtualNavGesture);
+    };
+  }, [clearVirtualNavGesture]);
+
   const handleVirtualNavPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (!isVirtualNavigationEnabled || event.pointerType !== 'touch') {
@@ -1273,6 +1286,7 @@ export function ImageCanvas({
       onMouseLeave={handleMouseUp}
       onPointerDown={handleVirtualNavPointerDown}
       onPointerUp={handleVirtualNavPointerUp}
+      onPointerCancel={clearVirtualNavGesture}
       onDoubleClick={handleVirtualNavDoubleClick}
       onWheel={handleWheel}
     >

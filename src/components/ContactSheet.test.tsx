@@ -3150,6 +3150,68 @@ describe('ContactSheet', () => {
     }
   });
 
+  it('keeps grid touch context menu open across trailing pointercancel, right-click pointerdown, contextmenu, and delayed click', () => {
+    vi.useFakeTimers();
+    try {
+      const images = createContactSheetImages(3);
+      useViewerStore.setState({
+        currentIndex: 0,
+        viewMode: 'grid',
+        images,
+      });
+
+      const { container } = render(
+        <ContactSheet
+          onExitGridView={vi.fn(async () => true)}
+          onGoHome={() => undefined}
+          onOpenFile={() => undefined}
+          onOpenFolder={() => undefined}
+          onRefreshFolder={() => undefined}
+          onStartSlideshow={() => undefined}
+        />
+      );
+
+      const content = container.querySelector('.contact-sheet-content') as HTMLElement;
+      Object.defineProperty(content, 'clientWidth', { configurable: true, value: 800 });
+      Object.defineProperty(content, 'clientHeight', { configurable: true, value: 600 });
+
+      const tile = screen.getByRole('gridcell', { name: '1.jpg' });
+
+      act(() => {
+        fireEvent.pointerDown(tile, {
+          button: 0,
+          buttons: 1,
+          pointerId: 4,
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX: 120,
+          clientY: 140,
+        });
+        vi.advanceTimersByTime(500);
+      });
+
+      expect(screen.getByRole('menu', { name: 'Actions for 1.jpg' })).toBeInTheDocument();
+      const backdrop = document.querySelector(
+        '.contact-sheet-context-menu-backdrop'
+      ) as HTMLElement;
+      expect(backdrop).not.toBeNull();
+
+      act(() => {
+        fireEvent.pointerCancel(window, { pointerId: 4, button: 0 });
+        fireEvent.pointerDown(backdrop, { button: 2, pointerId: 5 });
+        fireEvent.contextMenu(backdrop);
+        vi.advanceTimersByTime(150);
+        fireEvent.click(tile);
+      });
+
+      expect(screen.getByRole('menu', { name: 'Actions for 1.jpg' })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: /Quick preview/i })).not.toBeInTheDocument();
+      expect(useViewerStore.getState().gridPreviewPath).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not start marquee selection for touch pointers so native touch scrolling works', () => {
     const images = createContactSheetImages(6);
     useViewerStore.setState({

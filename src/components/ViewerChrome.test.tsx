@@ -3118,6 +3118,138 @@ describe('ViewerChrome', () => {
       });
       expect(screen.queryByRole('button', { name: 'Image actions' })).not.toBeInTheDocument();
     });
+
+    it('keeps touch context menu open across CRD trailing pointercancel, right-click pointerdown, contextmenu, and delayed click', async () => {
+      vi.useFakeTimers();
+      try {
+        const { canvas } = setupViewerWithCanvasAndThumbnail();
+        const copyPathSpy = vi
+          .spyOn(viewerActions, 'copyCurrentImagePath')
+          .mockResolvedValue(undefined);
+        render(<ViewerChrome {...defaultProps} />);
+
+        // Long-press and hold for 1500ms past trigger before releasing
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            buttons: 1,
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 120,
+            clientY: 160,
+          });
+          vi.advanceTimersByTime(500);
+        });
+
+        expect(screen.getByRole('menu', { name: 'Image actions' })).toBeInTheDocument();
+        const backdrop = document.querySelector('.context-menu-backdrop') as HTMLElement;
+        expect(backdrop).not.toBeNull();
+
+        act(() => {
+          vi.advanceTimersByTime(1500);
+          fireEvent.pointerCancel(window, { pointerId: 1, button: 0 });
+          fireEvent.pointerDown(backdrop, { button: 2, pointerId: 2 });
+          fireEvent.contextMenu(backdrop);
+          vi.advanceTimersByTime(150);
+          fireEvent.click(screen.getByRole('button', { name: 'Close image actions' }));
+        });
+
+        // Menu remains open and no action executed
+        expect(screen.getByRole('menu', { name: 'Image actions' })).toBeInTheDocument();
+        expect(copyPathSpy).not.toHaveBeenCalled();
+
+        // Fresh primary tap on a menuitem executes immediately
+        const copyMenuItem = screen.getByRole('menuitem', { name: /Copy Path/ });
+        await act(async () => {
+          fireEvent.pointerDown(copyMenuItem, { button: 0, pointerId: 3, isPrimary: true });
+          fireEvent.pointerUp(copyMenuItem, { button: 0, pointerId: 3 });
+          fireEvent.click(copyMenuItem);
+        });
+        expect(copyPathSpy).toHaveBeenCalledWith('C:/Images/hero.jpg');
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+
+        // After suppression expires, native contextmenu with pointerType: 'touch' opens touch menu
+        act(() => {
+          vi.advanceTimersByTime(900);
+          const touchContextEvent = new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: 100,
+            clientY: 100,
+          });
+          Object.defineProperty(touchContextEvent, 'pointerType', { value: 'touch' });
+          canvas.dispatchEvent(touchContextEvent);
+        });
+        expect(screen.getByRole('menu', { name: 'Image actions' })).toHaveAttribute(
+          'data-presentation',
+          'touch'
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not open context menu 500ms after touch double-tap navigation whose pointerup stops propagation', () => {
+      vi.useFakeTimers();
+      try {
+        const { canvas } = setupViewerWithCanvasAndThumbnail();
+        let tapCount = 0;
+        canvas.addEventListener('pointerup', (event) => {
+          tapCount += 1;
+          if (tapCount === 2) {
+            event.stopPropagation();
+            useViewerStore.setState({
+              currentIndex: 1,
+              currentImagePath: 'C:/Images/other.jpg',
+            });
+          }
+        });
+        render(<ViewerChrome {...defaultProps} />);
+
+        act(() => {
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            buttons: 1,
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 200,
+            clientY: 200,
+          });
+          fireEvent.pointerUp(canvas, {
+            button: 0,
+            pointerId: 1,
+            pointerType: 'touch',
+            clientX: 200,
+            clientY: 200,
+          });
+          vi.advanceTimersByTime(80);
+          fireEvent.pointerDown(canvas, {
+            button: 0,
+            buttons: 1,
+            pointerId: 2,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 202,
+            clientY: 201,
+          });
+          fireEvent.pointerUp(canvas, {
+            button: 0,
+            pointerId: 2,
+            pointerType: 'touch',
+            clientX: 202,
+            clientY: 201,
+          });
+          vi.advanceTimersByTime(600);
+        });
+
+        expect(useViewerStore.getState().currentImagePath).toBe('C:/Images/other.jpg');
+        expect(screen.queryByRole('menu', { name: 'Image actions' })).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it('saves in copy mode after applyCropPreview and hides Save after exitCropMode when no rotation is pending', async () => {
