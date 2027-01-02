@@ -39,12 +39,12 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-002 | P2 | cleanup | release | S | open | Remove temporary RUSTSEC-2026-0724 Cargo audit ignore once tauri-plugin-opener upgrades zbus >= 6.9.0 | .github/workflows/ci.yml, docs/LIFECYCLE.md, src-tauri/Cargo.toml — RUSTSEC-2026-0724 affects Linux/BSD-only zbus 5.19.1 via tauri-plugin-opener 2.7.3 (unused on Windows); remove ignore after upstream tauri-plugin-opener 2.x upgrades zbus >= 6.9.0 or replace tauri-plugin-opener with native Windows Shell APIs |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-002 | P2 | cleanup | release | S | done | Remove temporary RUSTSEC-2026-0724 Cargo audit ignore once tauri-plugin-opener upgrades zbus >= 6.9.0 | 2027-01-02: Removed temporary RUSTSEC-2026-0724 ignore from ci.yml and docs/LIFECYCLE.md; RustSec backported patched versions to ^5.19.1 and Cargo.lock already uses zbus 5.19.3 with zero cargo audit vulnerabilities |
 | BL-023 | P2 | perf | rust-media | M | done | Eliminate redundant disk opens/header parses in thumbnails/raw_preview/image_metadata, wire lowMemory policy, and optimize WIC COM/BGRA path | 2027-01-01: Wave 3D: Eliminated redundant disk opens/header parses and coalesced concurrent tile source loads; wired lowMemory policy and fixed 8-bit BPP/thumbnail policy accounting; optimized Windows WIC COM MTA reuse, BGRA path, and extended-length path handling. |
 | BL-021 | P1 | perf | rust-media | M | done | Route animation frame decoding and thumbnail metrics batch through MediaExecutor, fix O(N^2) stepping and 0ms GIF delay, and avoid disk double-decode | 2027-01-01: Wave 3D: Routed animation inspection/frame decoding and thumbnail metrics batch through MediaExecutor with bounded incremental stepping, 0ms GIF delay fix, direct thumbnail metrics without double-decode, and structured failure logging. |
 | BL-015 | P2 | bug | rust-media | M | done | Fix cache maintenance panic lock/LRU eviction, folder watcher overflow/debounce/non-image refresh, and curation 256-stat Bloom error caching | 2027-01-01: Wave 3D: RAII Drop guard & rate-limited single-pass sweeps + LRU/orphan-.tmp hygiene in cache maintenance; overflow wakeup, max-debounce ceiling, non-image Modify(Any) suppression & strict split-rename pairing in folder watcher; single read_dir shard presence scan & transient error retry in Windows curation alias index. |
