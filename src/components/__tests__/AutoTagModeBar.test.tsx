@@ -83,4 +83,34 @@ describe('AutoTagModeBar', () => {
     fireEvent.click(allChip);
     expect(selectAutoTag).toHaveBeenLastCalledWith(null);
   });
+
+  it('keeps the active selected tag pill visible at count 0 when no matching images remain and allows clearing it', () => {
+    const selectAutoTag = vi.fn();
+    useAiStore.setState({
+      autoTagMode: {
+        isActive: true,
+        results: [],
+        selectedTag: 'Nature',
+      },
+      selectAutoTag,
+    });
+
+    const { rerender } = render(
+      <AutoTagModeBar tagCounts={[{ label: 'People', count: 3 }]} totalCount={3} />
+    );
+
+    const natureChip = screen.getByRole('button', { name: 'Nature (0)' });
+    expect(natureChip.getAttribute('aria-pressed')).toBe('true');
+    expect(natureChip.className).toContain('active');
+    expect(screen.getByRole('button', { name: 'People (3)' })).toBeTruthy();
+
+    fireEvent.click(natureChip);
+    expect(selectAutoTag).toHaveBeenCalledWith(null);
+
+    // Also stays visible when tagCounts is completely empty
+    rerender(<AutoTagModeBar tagCounts={[]} totalCount={0} />);
+    const emptyNatureChip = screen.getByRole('button', { name: 'Nature (0)' });
+    expect(emptyNatureChip.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('No matching categories')).toBeTruthy();
+  });
 });

@@ -89,6 +89,7 @@ describe('aiStore', () => {
       resumeRequestAfterDownload: null,
       resumeRequestContext: null,
       pendingSearchRequest: null,
+      pendingDuplicateThreshold: null,
       trackedActiveJobs: [],
       supersededJobIds: [],
       similarityMode: {
@@ -1654,5 +1655,191 @@ describe('aiStore', () => {
     // Remaining 19 entries preserve newest-first order (completed-20 down to completed-2)
     expect(state.jobs[1].jobId).toBe('completed-20');
     expect(state.jobs[19].jobId).toBe('completed-2');
+  });
+
+  it('does not call getAiStatus after routine AI job completions, while preserving status refresh on download/delete/clear (BL-029)', async () => {
+    useAiStore.setState({ status: MOCK_READY_STATUS });
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sim-no-refresh',
+      kind: 'findSimilar',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      targetPath: 'C:\\Photos\\a.jpg',
+      results: [{ path: 'C:\\Photos\\a.jpg', score: 1 }],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'sem-no-refresh',
+      kind: 'semanticSearch',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      query: 'sunset',
+      results: [{ path: 'C:\\Photos\\a.jpg', score: 0.42 }],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-no-refresh',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      duplicateClusters: [],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'tag-no-refresh',
+      kind: 'autoTag',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      autoTags: [{ path: 'C:\\Photos\\a.jpg', tags: [{ label: 'Nature', score: 0.4 }] }],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'best-no-refresh',
+      kind: 'rankBestShots',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      bestShotScores: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          overallScore: 0.85,
+          aestheticScore: 0.8,
+          sharpnessScore: 0.9,
+          rank: 1,
+        },
+      ],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'face-no-refresh',
+      kind: 'detectFaces',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 2,
+      total: 2,
+      faceAnalyses: [
+        {
+          path: 'C:\\Photos\\a.jpg',
+          faceCount: 1,
+          faces: [],
+          bestFaceSharpness: 120,
+          overallSharpness: 100,
+        },
+      ],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'ocr-no-refresh',
+      kind: 'extractText',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      extractedText: 'Hello',
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'crop-no-refresh',
+      kind: 'suggestSmartCrops',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      targetPath: 'C:\\Photos\\a.jpg',
+      smartCropSuggestions: [],
+    });
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'cutout-no-refresh',
+      kind: 'removeBackground',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 1,
+      total: 1,
+      cutoutPath: 'C:\\Photos\\a_cutout.png',
+    });
+
+    expect(tauriCommands.getAiStatus).not.toHaveBeenCalled();
+
+    // Model download terminal events still refresh status
+    vi.mocked(tauriCommands.getAiStatus).mockResolvedValue(MOCK_READY_STATUS);
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dl-refresh',
+      kind: 'downloadModel',
+      status: 'completed',
+      phase: 'Ready',
+      completed: 100,
+      total: 100,
+    });
+    await vi.waitFor(() => {
+      expect(tauriCommands.getAiStatus).toHaveBeenCalledTimes(1);
+    });
+
+    // Clear cache and delete update status directly from backend command response
+    const clearedStatus: tauriCommands.AiStatus = {
+      ...MOCK_READY_STATUS,
+      embeddingCacheEntries: 0,
+      embeddingCacheSizeBytes: 0,
+    };
+    vi.mocked(tauriCommands.clearAiEmbeddingCache).mockResolvedValueOnce(clearedStatus);
+    await useAiStore.getState().clearEmbeddingCache();
+    expect(useAiStore.getState().status).toEqual(clearedStatus);
+
+    vi.mocked(tauriCommands.deleteAiModel).mockResolvedValueOnce(MOCK_NOT_READY_STATUS);
+    await useAiStore.getState().removeModel();
+    expect(useAiStore.getState().status).toEqual(MOCK_NOT_READY_STATUS);
+  });
+
+  it('commits duplicateMode.minSimilarity only when findDuplicates completes and preserves committed threshold on cancel or failure (BL-030)', async () => {
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      duplicateMode: {
+        isActive: true,
+        clusters: [],
+        minSimilarity: 0.88,
+      },
+    });
+
+    // Cancelled rescan must not overwrite committed threshold
+    vi.mocked(tauriCommands.findDuplicateClusters).mockResolvedValueOnce({ jobId: 'dup-cancel' });
+    await useAiStore.getState().requestFindDuplicates(0.94);
+    expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.88);
+    expect(useAiStore.getState().pendingDuplicateThreshold).toBe(0.94);
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-cancel',
+      kind: 'findDuplicates',
+      status: 'cancelled',
+      phase: 'Cancelled',
+      completed: 1,
+      total: 5,
+    });
+    expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.88);
+    expect(useAiStore.getState().pendingDuplicateThreshold).toBeNull();
+
+    // Failed start must clear pending threshold and preserve committed threshold
+    vi.mocked(tauriCommands.findDuplicateClusters).mockRejectedValueOnce(new Error('Backend busy'));
+    await useAiStore.getState().requestFindDuplicates(0.92);
+    expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.88);
+    expect(useAiStore.getState().pendingDuplicateThreshold).toBeNull();
+
+    // Completed rescan commits the requested threshold
+    vi.mocked(tauriCommands.findDuplicateClusters).mockResolvedValueOnce({ jobId: 'dup-ok' });
+    await useAiStore.getState().requestFindDuplicates(0.95);
+    expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.88);
+
+    useAiStore.getState().applyJobUpdate({
+      jobId: 'dup-ok',
+      kind: 'findDuplicates',
+      status: 'completed',
+      phase: 'Complete',
+      completed: 5,
+      total: 5,
+      duplicateClusters: [],
+    });
+    expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.95);
+    expect(useAiStore.getState().pendingDuplicateThreshold).toBeNull();
   });
 });

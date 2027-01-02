@@ -3,9 +3,14 @@
 //! via `ort` (`load-dynamic`) combined with Laplacian variance sharpness scoring
 //! (`crate::image_analysis::compute_sharpness_score`) over each detected face ROI.
 
+use super::clip_tokenizer::{file_fingerprint, FileFingerprint};
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{face_model_file_path, runtime_file_path};
-use super::similarity::{ensure_ort_environment, load_bounded_thumbnail};
+use super::similarity::{
+    current_ai_cache_generation, ensure_ort_environment, load_bounded_preview,
+    return_cached_session, should_retain_session_cache, take_cached_session, SessionCacheEntry,
+    AI_ANALYSIS_PREVIEW_MAX_DIM,
+};
 use super::{DetectedFace, ImageFaceAnalysis};
 use crate::authority::{run_captured, Operation};
 use crate::image_analysis::compute_sharpness_score;
@@ -13,12 +18,25 @@ use image::imageops::FilterType;
 use image::DynamicImage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const YUNET_INPUT_SIZE: u32 = 640;
 pub const DEFAULT_FACE_SCORE_THRESHOLD: f32 = 0.60;
 pub const DEFAULT_FACE_NMS_IOU_THRESHOLD: f32 = 0.30;
 const MIN_FACE_CROP_DIM: u32 = 3;
+
+static FACE_DETECTOR_CACHE: OnceLock<Mutex<Option<SessionCacheEntry<YuNetFaceDetector>>>> =
+    OnceLock::new();
+
+fn face_detector_cache() -> &'static Mutex<Option<SessionCacheEntry<YuNetFaceDetector>>> {
+    FACE_DETECTOR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_cached_face_detector() {
+    if let Ok(mut guard) = face_detector_cache().lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LetterboxTransform {
@@ -246,24 +264,32 @@ pub fn apply_nms(
 }
 
 /// Maps a letterboxed input-space detection back to normalized `[0.0, 1.0]` coordinates
-/// in the original image frame. Returns `None` if the mapped box collapses to zero area.
+/// in the original image frame using exact `f64` letterboxed content extents (`resized_width`
+/// and `resized_height`) to avoid floating-point scale rounding drift on non-integer aspect ratios.
+/// Returns `None` if the mapped box collapses to zero area.
 pub fn unletterbox_to_normalized(
     det: &RawFaceDetection,
     transform: &LetterboxTransform,
 ) -> Option<(f32, f32, f32, f32)> {
-    if transform.src_width == 0 || transform.src_height == 0 || transform.scale <= 0.0 {
+    if transform.src_width == 0
+        || transform.src_height == 0
+        || transform.resized_width == 0
+        || transform.resized_height == 0
+        || !transform.scale.is_finite()
+        || transform.scale <= 0.0
+    {
         return None;
     }
 
-    let src_w = transform.src_width as f32;
-    let src_h = transform.src_height as f32;
-    let pad_x = transform.pad_x as f32;
-    let pad_y = transform.pad_y as f32;
+    let res_w = f64::from(transform.resized_width);
+    let res_h = f64::from(transform.resized_height);
+    let pad_x = f64::from(transform.pad_x);
+    let pad_y = f64::from(transform.pad_y);
 
-    let x1 = ((det.x1 - pad_x) / transform.scale / src_w).clamp(0.0, 1.0);
-    let y1 = ((det.y1 - pad_y) / transform.scale / src_h).clamp(0.0, 1.0);
-    let x2 = ((det.x2 - pad_x) / transform.scale / src_w).clamp(0.0, 1.0);
-    let y2 = ((det.y2 - pad_y) / transform.scale / src_h).clamp(0.0, 1.0);
+    let x1 = ((f64::from(det.x1) - pad_x) / res_w).clamp(0.0, 1.0) as f32;
+    let y1 = ((f64::from(det.y1) - pad_y) / res_h).clamp(0.0, 1.0) as f32;
+    let x2 = ((f64::from(det.x2) - pad_x) / res_w).clamp(0.0, 1.0) as f32;
+    let y2 = ((f64::from(det.y2) - pad_y) / res_h).clamp(0.0, 1.0) as f32;
 
     let width = x2 - x1;
     let height = y2 - y1;
@@ -377,6 +403,9 @@ pub struct YuNetFaceDetector {
     session: ort::session::Session,
     input_name: String,
     stride_outputs: [StrideOutputIndices; 3],
+    fingerprint: Option<FileFingerprint>,
+    intra_op_threads: usize,
+    cache_generation: u64,
 }
 
 impl YuNetFaceDetector {
@@ -385,10 +414,22 @@ impl YuNetFaceDetector {
         model_path: &Path,
         intra_op_threads: usize,
     ) -> Result<Self, String> {
+        let threads = intra_op_threads.max(1);
+        let generation = current_ai_cache_generation();
+        let fingerprint = file_fingerprint(model_path).ok();
+
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some(cached) =
+                take_cached_session(face_detector_cache(), fp, threads, generation)
+            {
+                return Ok(cached);
+            }
+        }
+
         let env = ensure_ort_environment(runtime_path)?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
-            .with_intra_threads(intra_op_threads.max(1))
+            .with_intra_threads(threads)
             .map_err(|e| format!("Failed to configure ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("Failed to configure ONNX inter-op threads: {e}"))?
@@ -435,7 +476,26 @@ impl YuNetFaceDetector {
             },
         ];
 
-        Ok(Self { session, input_name, stride_outputs })
+        Ok(Self {
+            session,
+            input_name,
+            stride_outputs,
+            fingerprint,
+            intra_op_threads: threads,
+            cache_generation: generation,
+        })
+    }
+
+    pub fn release(self, retain_in_cache: bool) {
+        if retain_in_cache {
+            if let Some(fp) = self.fingerprint.clone() {
+                let threads = self.intra_op_threads;
+                let generation = self.cache_generation;
+                return_cached_session(face_detector_cache(), fp, threads, generation, self);
+                return;
+            }
+        }
+        drop(self);
     }
 
     pub fn detect_faces(
@@ -532,6 +592,7 @@ pub fn run_detect_faces_job(
 
     let total = candidate_paths.len().max(1);
     let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
     handle.update_progress(
         "Loading face detector",
         0,
@@ -548,35 +609,35 @@ pub fn run_detect_faces_job(
             }
         };
 
-    let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
+    let preview_cache_dir = app_cache_dir.join("previews");
     let cancel_flag = handle.cancel_flag();
     let mut analyses: Vec<ImageFaceAnalysis> = Vec::with_capacity(candidate_paths.len());
     let mut photos_with_faces = 0usize;
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
-            drop(detector);
+            detector.release(retain_session);
             handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
             return;
         }
 
         match run_captured(operation.clone(), || {
-            load_bounded_thumbnail(candidate_path, &thumbnail_cache_dir)
+            load_bounded_preview(candidate_path, &preview_cache_dir, AI_ANALYSIS_PREVIEW_MAX_DIM)
         }) {
-            Ok(thumb_image) => {
-                match detector.detect_faces(&thumb_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle) {
+            Ok(preview_image) => {
+                match detector.detect_faces(&preview_image, DEFAULT_FACE_SCORE_THRESHOLD, &handle) {
                     Ok((raw_detections, transform)) => {
                         let path_str = candidate_path.to_string_lossy().into_owned();
                         let Some(analysis) = build_image_face_analysis(
                             path_str,
-                            &thumb_image,
+                            &preview_image,
                             raw_detections,
                             &transform,
                             DEFAULT_FACE_NMS_IOU_THRESHOLD,
                             Some(&cancel_flag),
                         ) else {
-                            drop(thumb_image);
-                            drop(detector);
+                            drop(preview_image);
+                            detector.release(retain_session);
                             handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
                             return;
                         };
@@ -586,8 +647,8 @@ pub fn run_detect_faces_job(
                         analyses.push(analysis);
                     }
                     Err(err) if err == "AI_JOB_CANCELLED" => {
-                        drop(thumb_image);
-                        drop(detector);
+                        drop(preview_image);
+                        detector.release(retain_session);
                         handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
                         return;
                     }
@@ -595,10 +656,10 @@ pub fn run_detect_faces_job(
                         // Skip individual decode/inference failures so one bad file doesn't abort the scan.
                     }
                 }
-                drop(thumb_image);
+                drop(preview_image);
             }
             Err(err) if err.starts_with("AUTHORITY_") => {
-                drop(detector);
+                detector.release(retain_session);
                 handle.finish_failed(err);
                 return;
             }
@@ -616,7 +677,7 @@ pub fn run_detect_faces_job(
         );
     }
 
-    drop(detector);
+    detector.release(retain_session);
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Face detection cancelled.".to_string()));
@@ -821,5 +882,41 @@ mod tests {
             Some(&cancel),
         )
         .is_none());
+    }
+
+    #[test]
+    fn unletterbox_eliminates_rounding_drift_on_non_integer_and_panoramic_scales() {
+        // 1000x3 panorama -> scale = 0.64, src_h * scale = 1.92 -> resized_height rounds to 2.
+        // Using exact resized_width/resized_height must map the full content rect back to [0, 1]
+        // and the midpoint back to 0.5 with zero drift.
+        let pano = DynamicImage::ImageRgb8(RgbImage::new(1000, 3));
+        let (_, transform) =
+            preprocess_yunet_image(&pano, YUNET_INPUT_SIZE, YUNET_INPUT_SIZE).unwrap();
+        assert_eq!(transform.resized_width, 640);
+        assert_eq!(transform.resized_height, 2);
+
+        let full_content = RawFaceDetection {
+            x1: transform.pad_x as f32,
+            y1: transform.pad_y as f32,
+            x2: (transform.pad_x + transform.resized_width) as f32,
+            y2: (transform.pad_y + transform.resized_height) as f32,
+            confidence: 0.9,
+        };
+        let (x, y, w, h) = unletterbox_to_normalized(&full_content, &transform).unwrap();
+        assert!(x.abs() < 1e-6);
+        assert!(y.abs() < 1e-6);
+        assert!((w - 1.0).abs() < 1e-6);
+        assert!((h - 1.0).abs() < 1e-6);
+
+        let half_content = RawFaceDetection {
+            x1: transform.pad_x as f32,
+            y1: transform.pad_y as f32,
+            x2: (transform.pad_x + transform.resized_width / 2) as f32,
+            y2: (transform.pad_y + transform.resized_height / 2) as f32,
+            confidence: 0.9,
+        };
+        let (_, _, hw, hh) = unletterbox_to_normalized(&half_content, &transform).unwrap();
+        assert!((hw - 0.5).abs() < 1e-6);
+        assert!((hh - 0.5).abs() < 1e-6);
     }
 }

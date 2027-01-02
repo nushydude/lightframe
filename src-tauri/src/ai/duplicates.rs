@@ -1,15 +1,18 @@
 //! CPU-only near-duplicate & visual cluster culling pipeline.
 //! Reuses cached CLIP ViT-B/32 (INT8) vision embeddings and LightFrame's Laplacian
 //! variance sharpness scoring (`image_analysis::compute_sharpness_score`) to group
-//! visually near-duplicate images via deterministic Union-Find clustering.
+//! visually near-duplicate images via parallel, progress-reporting deterministic
+//! Union-Find clustering.
 
 use super::embedding_cache::{
-    embedding_cache_dir, get_cached_embedding, put_cached_embedding, EmbeddingKey,
+    embedding_cache_dir, get_cached_embedding_entry, put_cached_embedding_with_sharpness,
+    EmbeddingKey,
 };
 use super::job_manager::{recommended_intra_op_threads, AiJobHandle};
 use super::model_manager::{model_file_path, runtime_file_path, DEFAULT_MODEL_ID};
 use super::similarity::{
-    cosine_similarity, load_bounded_thumbnail, ClipVisionEncoder, EmbeddingContext,
+    cosine_similarity, load_bounded_thumbnail, should_retain_session_cache, ClipVisionEncoder,
+    EmbeddingContext,
 };
 use super::{DuplicateCluster, DuplicateClusterMember};
 use crate::authority::{run_captured, Operation};
@@ -18,11 +21,15 @@ use crate::thumbnails::resolve_source_metadata;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD: f32 = 0.88;
 pub const MIN_DUPLICATE_SIMILARITY_THRESHOLD: f32 = 0.70;
 pub const MAX_DUPLICATE_SIMILARITY_THRESHOLD: f32 = 0.99;
+
+const PARALLEL_CLUSTERING_MIN_ITEMS: usize = 64;
+const ROW_BATCH_SIZE: usize = 16;
 
 /// Clamps an optional user-supplied duplicate similarity threshold to `[0.70, 0.99]`.
 /// Falls back to `DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD` (`0.88`) for `None`, NaN, or non-finite values.
@@ -69,39 +76,183 @@ impl UnionFind {
             }
         }
     }
+
+    fn merge_from(&mut self, mut other: UnionFind) {
+        for idx in 0..other.parent.len() {
+            let root = other.find(idx);
+            if root != idx {
+                self.union(idx, root);
+            }
+        }
+    }
 }
 
+/// Fast 4-way unrolled `f32` dot product for unit-normalized vectors with finite/length guards.
+/// Returns `0.0` for empty, mismatched, or non-finite inputs.
+#[inline]
+fn unit_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let (a_chunks, a_rem) = a.as_chunks::<4>();
+    let (b_chunks, b_rem) = b.as_chunks::<4>();
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    if sum.is_finite() {
+        sum.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Parallelizes the O(N^2) pairwise cosine similarity scan across up to `worker_threads`
+/// threads using `std::thread::scope`, dynamic row-batch stealing, thread-local `UnionFind`
+/// (strict O(N * T) memory), cooperative cancellation, and monotonic percentage progress updates.
+pub(crate) fn find_duplicate_components_parallel<F>(
+    embeddings: &[&[f32]],
+    min_similarity: f32,
+    worker_threads: usize,
+    cancelled: Option<&AtomicBool>,
+    on_progress: F,
+) -> Option<Vec<Vec<usize>>>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return None;
+    }
+    let n = embeddings.len();
+    if n < 2 {
+        return Some(Vec::new());
+    }
+
+    let threshold = if min_similarity.is_finite() {
+        min_similarity
+    } else {
+        DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD
+    };
+    let total_pairs = ((n as u64) * ((n - 1) as u64)) / 2;
+    let threads = if n < PARALLEL_CLUSTERING_MIN_ITEMS {
+        1
+    } else {
+        worker_threads.max(1).min(n / ROW_BATCH_SIZE.max(1)).max(1)
+    };
+
+    let next_row = AtomicUsize::new(0);
+    let completed_pairs = AtomicU64::new(0);
+    let last_reported_pct = Mutex::new(0_usize);
+    let aborted = AtomicBool::new(false);
+
+    let report_pairs = |added_pairs: u64| {
+        let done = completed_pairs.fetch_add(added_pairs, Ordering::Relaxed) + added_pairs;
+        if total_pairs == 0 {
+            return;
+        }
+        let pct = ((done.saturating_mul(100)) / total_pairs).min(100) as usize;
+        let mut last = last_reported_pct.lock().unwrap_or_else(|e| e.into_inner());
+        if pct > *last {
+            *last = pct;
+            on_progress(pct, 100);
+        }
+    };
+
+    let scan_batches = || -> Option<UnionFind> {
+        let mut local_uf = UnionFind::new(n);
+        loop {
+            if aborted.load(Ordering::Relaxed)
+                || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                aborted.store(true, Ordering::Relaxed);
+                return None;
+            }
+            let start = next_row.fetch_add(ROW_BATCH_SIZE, Ordering::Relaxed);
+            if start >= n {
+                break;
+            }
+            let end = (start + ROW_BATCH_SIZE).min(n);
+            let mut batch_pairs = 0_u64;
+            for i in start..end {
+                if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    aborted.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                let emb_i = embeddings[i];
+                let remaining = n - 1 - i;
+                for (offset, &emb_j) in embeddings[(i + 1)..].iter().enumerate() {
+                    if (offset & 255) == 255
+                        && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        aborted.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    if unit_dot_f32(emb_i, emb_j) >= threshold {
+                        local_uf.union(i, i + 1 + offset);
+                    }
+                }
+                batch_pairs = batch_pairs.saturating_add(remaining as u64);
+            }
+            if batch_pairs > 0 {
+                report_pairs(batch_pairs);
+            }
+        }
+        Some(local_uf)
+    };
+
+    let mut merged_uf = if threads <= 1 {
+        scan_batches()?
+    } else {
+        let worker_ufs: Vec<Option<UnionFind>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                handles.push(scope.spawn(scan_batches));
+            }
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        if aborted.load(Ordering::Relaxed)
+            || cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return None;
+        }
+        let mut iter = worker_ufs.into_iter();
+        let mut merged = iter.next().flatten()?;
+        for worker_uf in iter {
+            merged.merge_from(worker_uf?);
+        }
+        merged
+    };
+
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return None;
+    }
+
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..n {
+        let root = merged_uf.find(idx);
+        components.entry(root).or_default().push(idx);
+    }
+
+    Some(components.into_values().filter(|indices| indices.len() >= 2).collect())
+}
+
+#[cfg(test)]
 fn find_duplicate_components(
     embeddings: &[&[f32]],
     min_similarity: f32,
     cancelled: Option<&AtomicBool>,
 ) -> Option<Vec<Vec<usize>>> {
-    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return None;
-    }
-    if embeddings.len() < 2 {
-        return Some(Vec::new());
-    }
-
-    let mut uf = UnionFind::new(embeddings.len());
-    for i in 0..embeddings.len() {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return None;
-        }
-        for j in (i + 1)..embeddings.len() {
-            if cosine_similarity(embeddings[i], embeddings[j]) >= min_similarity {
-                uf.union(i, j);
-            }
-        }
-    }
-
-    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..embeddings.len() {
-        let root = uf.find(idx);
-        components.entry(root).or_default().push(idx);
-    }
-
-    Some(components.into_values().filter(|indices| indices.len() >= 2).collect())
+    find_duplicate_components_parallel(embeddings, min_similarity, 2, cancelled, |_, _| {})
 }
 
 fn finalize_duplicate_clusters<'a>(
@@ -148,15 +299,20 @@ fn finalize_duplicate_clusters<'a>(
             .collect();
 
         members.sort_by(|left, right| {
+            let left_sim = if left.similarity_to_best.is_finite() {
+                left.similarity_to_best
+            } else {
+                f32::NEG_INFINITY
+            };
+            let right_sim = if right.similarity_to_best.is_finite() {
+                right.similarity_to_best
+            } else {
+                f32::NEG_INFINITY
+            };
             right
                 .is_best
                 .cmp(&left.is_best)
-                .then_with(|| {
-                    right
-                        .similarity_to_best
-                        .partial_cmp(&left.similarity_to_best)
-                        .unwrap_or(CmpOrdering::Equal)
-                })
+                .then_with(|| right_sim.total_cmp(&left_sim))
                 .then_with(|| left.path.cmp(&right.path))
         });
 
@@ -193,7 +349,8 @@ pub fn cluster_near_duplicates(
     cancelled: Option<&AtomicBool>,
 ) -> Option<Vec<DuplicateCluster>> {
     let embeddings: Vec<&[f32]> = items.iter().map(|item| item.1.as_slice()).collect();
-    let components = find_duplicate_components(&embeddings, min_similarity, cancelled)?;
+    let components =
+        find_duplicate_components_parallel(&embeddings, min_similarity, 2, cancelled, |_, _| {})?;
     Some(finalize_duplicate_clusters(components, |idx| {
         (items[idx].0.as_str(), items[idx].1.as_slice(), items[idx].2)
     }))
@@ -239,14 +396,14 @@ fn index_candidate_for_duplicates(
         model_id: DEFAULT_MODEL_ID,
     };
 
-    // Embedding cache hit: defer thumbnail decode and sharpness scoring until
-    // clustering confirms this image belongs to a multi-image duplicate group.
-    if let Some(cached) = get_cached_embedding(ctx.emb_cache_dir, &key) {
+    // Embedding cache hit: reuse cached sharpness when available, or defer thumbnail decode
+    // until clustering confirms this image belongs to a multi-image duplicate group.
+    if let Some(cached) = get_cached_embedding_entry(ctx.emb_cache_dir, &key, None) {
         return Ok(IndexedDuplicateCandidate {
             path_buf: candidate_path.to_path_buf(),
             path: candidate_path.to_string_lossy().into_owned(),
-            embedding: cached,
-            sharpness_score: None,
+            embedding: cached.embedding,
+            sharpness_score: cached.sharpness_score,
         });
     }
 
@@ -278,7 +435,9 @@ fn index_candidate_for_duplicates(
         Err(_) => return Err(CandidateIndexError::Skip),
     };
 
-    if let Err(err) = put_cached_embedding(ctx.emb_cache_dir, &key, &embedding) {
+    if let Err(err) =
+        put_cached_embedding_with_sharpness(ctx.emb_cache_dir, &key, &embedding, Some(sharpness))
+    {
         crate::logging::warn!(
             "ai",
             "Failed to cache CLIP embedding for '{}': {}",
@@ -312,12 +471,14 @@ pub fn run_find_duplicates_job(
 
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
     let emb_cache_dir = embedding_cache_dir(app_cache_dir);
+    let intra_op_threads = recommended_intra_op_threads(performance_mode);
+    let retain_session = should_retain_session_cache(performance_mode);
     let ctx = EmbeddingContext {
         thumbnail_cache_dir: &thumbnail_cache_dir,
         emb_cache_dir: &emb_cache_dir,
         runtime_path: &runtime_path,
         model_path: &model_path,
-        intra_op_threads: recommended_intra_op_threads(performance_mode),
+        intra_op_threads,
         operation: operation.as_ref(),
     };
     let total = candidate_paths.len().max(1);
@@ -326,6 +487,9 @@ pub fn run_find_duplicates_job(
 
     for (index, candidate_path) in candidate_paths.iter().enumerate() {
         if handle.is_cancelled() {
+            if let Some(enc) = encoder.take() {
+                enc.release(retain_session);
+            }
             handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
             return;
         }
@@ -333,10 +497,16 @@ pub fn run_find_duplicates_job(
         match index_candidate_for_duplicates(candidate_path, &ctx, &mut encoder, &handle) {
             Ok(item) => indexed.push(item),
             Err(CandidateIndexError::Cancelled) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
                 return;
             }
             Err(CandidateIndexError::Fatal(err)) => {
+                if let Some(enc) = encoder.take() {
+                    enc.release(retain_session);
+                }
                 handle.finish_failed(err);
                 return;
             }
@@ -354,7 +524,9 @@ pub fn run_find_duplicates_job(
         );
     }
 
-    drop(encoder);
+    if let Some(enc) = encoder.take() {
+        enc.release(retain_session);
+    }
 
     if handle.is_cancelled() {
         handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
@@ -363,8 +535,8 @@ pub fn run_find_duplicates_job(
 
     handle.update_progress(
         "Clustering near-duplicates",
-        total,
-        total,
+        0,
+        100,
         Some("Grouping similar photos…".to_string()),
     );
 
@@ -372,7 +544,20 @@ pub fn run_find_duplicates_job(
     let components = {
         let embeddings: Vec<&[f32]> =
             indexed.iter().map(|item| item.embedding.as_slice()).collect();
-        match find_duplicate_components(&embeddings, min_similarity, Some(&cancel_flag)) {
+        match find_duplicate_components_parallel(
+            &embeddings,
+            min_similarity,
+            intra_op_threads,
+            Some(&cancel_flag),
+            |pct, max| {
+                handle.update_progress(
+                    "Clustering near-duplicates",
+                    pct,
+                    max,
+                    Some(format!("Grouping similar photos… ({pct}%)")),
+                );
+            },
+        ) {
             Some(components) => components,
             None => {
                 handle.finish_cancelled(Some("Duplicate scan cancelled.".to_string()));
@@ -382,7 +567,7 @@ pub fn run_find_duplicates_job(
     };
 
     // Lazily decode thumbnails and compute sharpness only for members of multi-photo
-    // clusters whose embeddings were served from disk cache.
+    // clusters whose legacy cached embeddings did not include sharpness metadata.
     for component in &components {
         for &idx in component {
             if handle.is_cancelled() {
@@ -557,5 +742,62 @@ mod tests {
         let mut members = components[0].clone();
         members.sort_unstable();
         assert_eq!(members, vec![0, 1]);
+    }
+
+    #[test]
+    fn parallel_clustering_matches_serial_results_and_emits_monotonic_progress() {
+        // Construct 120 8-dim embeddings across 6 distinct clusters of 10 + 60 orthogonal-ish singletons
+        // to exercise multi-threaded batching (N >= PARALLEL_CLUSTERING_MIN_ITEMS).
+        let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(120);
+        for cluster in 0..6usize {
+            for member in 0..10usize {
+                let mut v = vec![0.0_f32; 16];
+                v[cluster] = 1.0;
+                v[cluster + 6] = 0.01 * (member as f32);
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                for x in &mut v {
+                    *x /= norm;
+                }
+                vecs.push(v);
+            }
+        }
+        // Add 60 singletons distributed across dimensions 12..16 with distinct angles.
+        for s in 0..60usize {
+            let mut v = vec![0.0_f32; 16];
+            let angle = (s as f32) * 0.41;
+            v[12 + (s % 2)] = angle.cos();
+            v[14 + ((s / 2) % 2)] = angle.sin();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            vecs.push(v);
+        }
+
+        let refs: Vec<&[f32]> = vecs.iter().map(Vec::as_slice).collect();
+        let serial_raw = find_duplicate_components_parallel(&refs, 0.99, 1, None, |_, _| {})
+            .expect("serial should complete");
+
+        let progress_events = Mutex::new(Vec::<usize>::new());
+        let parallel_raw = find_duplicate_components_parallel(&refs, 0.99, 4, None, |pct, max| {
+            assert_eq!(max, 100);
+            progress_events.lock().unwrap().push(pct);
+        })
+        .expect("parallel should complete");
+
+        let normalize = |mut comps: Vec<Vec<usize>>| {
+            for c in &mut comps {
+                c.sort_unstable();
+            }
+            comps.sort();
+            comps
+        };
+
+        assert_eq!(normalize(serial_raw), normalize(parallel_raw));
+
+        let events = progress_events.into_inner().unwrap();
+        assert!(!events.is_empty(), "expected clustering progress events");
+        assert!(events.windows(2).all(|w| w[0] <= w[1]), "progress must be monotonic: {events:?}");
+        assert_eq!(*events.last().unwrap(), 100);
     }
 }

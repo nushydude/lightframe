@@ -17,6 +17,26 @@ use serde::{Deserialize, Serialize};
 
 pub const AI_JOB_UPDATE_EVENT: &str = "ai-job-update";
 
+/// Releases all idle in-memory AI ONNX sessions, cached tokenizer, and cached static
+/// text prompt embeddings, and bumps the AI cache generation so in-flight workers will
+/// not repopulate cleared caches upon completion.
+pub fn trim_idle_ai_caches() {
+    similarity::bump_ai_cache_generation();
+    similarity::clear_cached_vision_encoder();
+    semantic_search::clear_cached_text_encoder();
+    faces::clear_cached_face_detector();
+    cutout::clear_cached_cutout_engine();
+    clip_tokenizer::clear_cached_tokenizer();
+    auto_tags::clear_cached_auto_tag_prompts();
+    best_shots::clear_cached_aesthetic_prompts();
+}
+
+#[cfg(test)]
+pub(crate) fn ai_cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum AiJobKind {

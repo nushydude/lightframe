@@ -1216,6 +1216,7 @@ pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, 
 pub fn trim_idle_media_caches(window: tauri::WebviewWindow) -> Result<(), String> {
     crate::authority::main_only(window.label())?;
     thumbnails::trim_tile_source_cache();
+    crate::ai::trim_idle_ai_caches();
     Ok(())
 }
 

@@ -13,6 +13,14 @@ export function AutoTagModeBar({ tagCounts, totalCount }: AutoTagModeBarProps) {
 
   if (!autoTagMode.isActive) return null;
 
+  const selectedTag = autoTagMode.selectedTag;
+  const hasSelectedTag =
+    selectedTag !== null && tagCounts.some((entry) => entry.label === selectedTag);
+  const visibleTagCounts: AutoTagCount[] =
+    selectedTag !== null && !hasSelectedTag
+      ? [{ label: selectedTag, count: 0 }, ...tagCounts]
+      : tagCounts;
+
   return (
     <div
       className="contact-sheet-similarity-bar contact-sheet-autotag-bar"
@@ -29,14 +37,14 @@ export function AutoTagModeBar({ tagCounts, totalCount }: AutoTagModeBarProps) {
       <div className="autotag-chip-list" role="group" aria-label="Category tags">
         <button
           type="button"
-          className={`autotag-chip ${autoTagMode.selectedTag === null ? 'active' : ''}`}
-          aria-pressed={autoTagMode.selectedTag === null}
+          className={`autotag-chip ${selectedTag === null ? 'active' : ''}`}
+          aria-pressed={selectedTag === null}
           onClick={() => selectAutoTag(null)}
         >
           All ({totalCount})
         </button>
-        {tagCounts.map(({ label, count }) => {
-          const isSelected = autoTagMode.selectedTag === label;
+        {visibleTagCounts.map(({ label, count }) => {
+          const isSelected = selectedTag === label;
           return (
             <button
               key={label}
