@@ -147,6 +147,9 @@ pub fn apply_matte_to_rgba(rgba: &mut RgbaImage, matte: &GrayImage) {
     }
 }
 
+const MAX_CUTOUT_NAME_UTF16_UNITS: usize = 255;
+const MAX_CUTOUT_NAME_UTF8_BYTES: usize = 255;
+
 fn build_cutout_candidate_path(source_path: &Path, attempt: usize) -> Result<PathBuf, String> {
     let parent = source_path
         .parent()
@@ -156,10 +159,22 @@ fn build_cutout_candidate_path(source_path: &Path, attempt: usize) -> Result<Pat
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Source image file name is invalid".to_string())?;
-    let file_name = if attempt <= 1 {
-        format!("{stem}_cutout.png")
+    let suffix =
+        if attempt <= 1 { "_cutout.png".to_string() } else { format!("_cutout_{attempt}.png") };
+    let suffix_utf16 = suffix.encode_utf16().count();
+    let suffix_utf8 = suffix.len();
+    let file_name = if stem.encode_utf16().count() + suffix_utf16 <= MAX_CUTOUT_NAME_UTF16_UNITS
+        && stem.len() + suffix_utf8 <= MAX_CUTOUT_NAME_UTF8_BYTES
+    {
+        format!("{stem}{suffix}")
     } else {
-        format!("{stem}_cutout_{attempt}.png")
+        let hash_part = format!("-{}", crate::atomic_file::short_stem_hash(stem));
+        let max_stem_utf16 =
+            MAX_CUTOUT_NAME_UTF16_UNITS.saturating_sub(suffix_utf16 + hash_part.len());
+        let max_stem_utf8 =
+            MAX_CUTOUT_NAME_UTF8_BYTES.saturating_sub(suffix_utf8 + hash_part.len());
+        let prefix = crate::atomic_file::truncate_to_limits(stem, max_stem_utf16, max_stem_utf8);
+        format!("{prefix}{hash_part}{suffix}")
     };
     Ok(parent.join(file_name))
 }
@@ -991,5 +1006,53 @@ mod tests {
         assert!(!temp_verbatim.exists());
 
         let _ = fs::remove_dir_all(PathBuf::from(format!("\\\\?\\{}", dir.path().display())));
+    }
+
+    #[test]
+    fn build_cutout_candidate_path_clamps_long_stems_and_writes_cleanly() {
+        let dir = tempdir().unwrap();
+        let long_stem_a = format!(
+            "{}_tail_alpha",
+            "ComfyUI_cutout_prompt_".repeat(12).chars().take(239).collect::<String>()
+        );
+        let long_stem_b = format!(
+            "{}_tail_beta!",
+            "ComfyUI_cutout_prompt_".repeat(12).chars().take(239).collect::<String>()
+        );
+        assert_eq!(long_stem_a.len(), 250);
+        assert_eq!(long_stem_b.len(), 250);
+
+        let source_a = dir.path().join(format!("{long_stem_a}.jpg"));
+        let source_b = dir.path().join(format!("{long_stem_b}.jpg"));
+        fs::write(&source_a, b"img-a").unwrap();
+
+        let cand_a = build_cutout_candidate_path(&source_a, 1).unwrap();
+        let cand_b = build_cutout_candidate_path(&source_b, 1).unwrap();
+        let cand_a_2 = build_cutout_candidate_path(&source_a, 2).unwrap();
+
+        let name_a = cand_a.file_name().unwrap().to_str().unwrap();
+        let name_b = cand_b.file_name().unwrap().to_str().unwrap();
+        let name_a_2 = cand_a_2.file_name().unwrap().to_str().unwrap();
+
+        assert!(name_a.encode_utf16().count() <= MAX_CUTOUT_NAME_UTF16_UNITS);
+        assert!(name_a.len() <= MAX_CUTOUT_NAME_UTF8_BYTES);
+        assert!(name_a.ends_with("_cutout.png"));
+        assert!(name_a_2.encode_utf16().count() <= MAX_CUTOUT_NAME_UTF16_UNITS);
+        assert!(name_a_2.len() <= MAX_CUTOUT_NAME_UTF8_BYTES);
+        assert!(name_a_2.ends_with("_cutout_2.png"));
+        assert_ne!(name_a, name_b);
+
+        // Surrogate-pair emoji stem stays within UTF-16 and UTF-8 limits.
+        let emoji_source = dir.path().join(format!("{}.jpg", "📷".repeat(125)));
+        let emoji_cand = build_cutout_candidate_path(&emoji_source, 1).unwrap();
+        let emoji_name = emoji_cand.file_name().unwrap().to_str().unwrap();
+        assert!(emoji_name.encode_utf16().count() <= MAX_CUTOUT_NAME_UTF16_UNITS);
+        assert!(emoji_name.len() <= MAX_CUTOUT_NAME_UTF8_BYTES);
+        assert!(emoji_name.ends_with("_cutout.png"));
+
+        let rgba = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255]));
+        let written = write_rgba_png_nondestructive(&source_a, &rgba).unwrap();
+        assert!(written.is_file());
+        assert!(written.file_name().unwrap().to_str().unwrap().ends_with("_cutout.png"));
     }
 }

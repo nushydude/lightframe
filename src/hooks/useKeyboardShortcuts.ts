@@ -6,6 +6,7 @@ import {
   dispatchApplicationShortcut,
   dispatchCompareShortcut,
   dispatchCropShortcut,
+  dispatchSecondaryWindowShortcut,
   dispatchViewerShortcut,
   type KeyboardHandlers,
 } from '../services/keyboardShortcutDispatcher';
@@ -33,7 +34,11 @@ function hasActiveModalDialog(): boolean {
 }
 
 /** Hook for handling all keyboard shortcuts */
-export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
+export function useKeyboardShortcuts(
+  handlers: KeyboardHandlers,
+  options?: { isSecondary?: boolean }
+) {
+  const isSecondary = options?.isSecondary ?? false;
   const viewerState = useViewerStore(
     useShallow((state) => ({
       isFullscreen: state.isFullscreen,
@@ -96,6 +101,15 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
 
       const modalDialogActive = hasActiveModalDialog();
       if (modalDialogActive && !showSettings && !showCommandPalette) {
+        return;
+      }
+
+      if (isSecondary) {
+        dispatchSecondaryWindowShortcut(e, {
+          isFullscreen,
+          setFullscreen,
+          lastUnhandledEscapeAtRef,
+        });
         return;
       }
 
@@ -163,6 +177,7 @@ export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
     },
     [
       handlers,
+      isSecondary,
       isFullscreen,
       isSlideshowActive,
       showSettings,

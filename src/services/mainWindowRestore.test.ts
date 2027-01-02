@@ -46,7 +46,7 @@ function restoreSettings() {
 }
 
 describe('restoreMainWindowBounds', () => {
-  it('restores size before position from the active display bounds', async () => {
+  it('restores position before size from the active display bounds', async () => {
     const calls: string[] = [];
     const setSize = vi.fn(async (size: { width: number; height: number }) => {
       calls.push(`size:${size.width}x${size.height}`);
@@ -60,22 +60,22 @@ describe('restoreMainWindowBounds', () => {
       available: async () => [monitor],
     });
 
-    expect(calls).toEqual(['size:1000x700', 'position:100,120']);
+    expect(calls).toEqual(['position:100,120', 'size:1000x700']);
   });
 
-  it('does not move a window after restore is cancelled during resizing', async () => {
+  it('does not resize a window after restore is cancelled during positioning', async () => {
     let canContinue = true;
-    const setSize = vi.fn(async () => {
+    const setSize = vi.fn(async () => {});
+    const setPosition = vi.fn(async () => {
       canContinue = false;
     });
-    const setPosition = vi.fn(async () => {});
 
     await restoreMainWindowBounds({ setSize, setPosition }, restoreSettings(), () => canContinue, {
       current: async () => monitor,
       available: async () => [monitor],
     });
 
-    expect(setSize).toHaveBeenCalledTimes(1);
-    expect(setPosition).not.toHaveBeenCalled();
+    expect(setPosition).toHaveBeenCalledTimes(1);
+    expect(setSize).not.toHaveBeenCalled();
   });
 });

@@ -169,6 +169,7 @@ export function useAppRuntimeLifecycle({
     [handleNavigateViewHistory]
   );
   useAppKeyboardShortcuts({
+    isSecondary,
     openFilePicker,
     goNext,
     goPrev,

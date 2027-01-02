@@ -781,6 +781,19 @@ export async function emitStateSync(
   });
 }
 
+/** Notify another window that an authorized image's on-disk contents were invalidated */
+export async function emitMediaInvalidated(
+  imagePath: string,
+  cacheBuster: number,
+  source: StateSyncSource
+): Promise<void> {
+  return emit('media-invalidated', {
+    ...imageReference(imagePath),
+    cacheBuster,
+    source,
+  });
+}
+
 /** Ask the main window to send its current state */
 export async function requestStateSync(): Promise<void> {
   return emit('state-sync-request');

@@ -81,7 +81,16 @@ function ComparePaneContent({
   imageStyle: CSSProperties;
 }) {
   if (src) {
-    return <img src={src} alt="" decoding="async" draggable={false} style={imageStyle} />;
+    return (
+      <img
+        src={src}
+        alt=""
+        crossOrigin="anonymous"
+        decoding="async"
+        draggable={false}
+        style={imageStyle}
+      />
+    );
   }
   return (
     <div className="compare-pane-placeholder">
@@ -185,7 +194,9 @@ function CompareWipeStage({
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
     event.stopPropagation();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     setIsDraggingWipe(true);
     updateWipeFromClientX(event.clientX);
   };
@@ -195,7 +206,12 @@ function CompareWipeStage({
     updateWipeFromClientX(event.clientX);
   };
 
-  const handlePointerUp = () => setIsDraggingWipe(false);
+  const handlePointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    }
+    setIsDraggingWipe(false);
+  };
 
   return (
     <section className="compare-stage-card" aria-label="Split wipe compare stage">
@@ -224,13 +240,14 @@ function CompareWipeStage({
         onMouseLeave={handleMouseUp}
         onWheel={handleWheel}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerUp}
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
       >
         {secondary.src && (
           <img
             src={secondary.src}
             alt=""
+            crossOrigin="anonymous"
             className="compare-wipe-layer compare-wipe-secondary"
             decoding="async"
             draggable={false}
@@ -251,6 +268,7 @@ function CompareWipeStage({
             <img
               src={primary.src}
               alt=""
+              crossOrigin="anonymous"
               className="compare-wipe-layer compare-wipe-primary"
               decoding="async"
               draggable={false}
@@ -263,9 +281,15 @@ function CompareWipeStage({
           role="separator"
           aria-orientation="vertical"
           aria-label="Split wipe divider"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(wipePercent)}
           style={{ left: `${wipePercent}%` }}
           onMouseDown={(event) => event.stopPropagation()}
           onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
         />
       </div>
     </section>
@@ -328,6 +352,7 @@ function CompareFlickerCanvas({
         <img
           src={primarySrc}
           alt=""
+          crossOrigin="anonymous"
           className="compare-wipe-layer compare-flicker-primary"
           decoding="async"
           draggable={false}
@@ -338,6 +363,7 @@ function CompareFlickerCanvas({
         <img
           src={secondarySrc}
           alt=""
+          crossOrigin="anonymous"
           className={
             diffBlend
               ? 'compare-wipe-layer compare-diff-layer'

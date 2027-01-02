@@ -2236,6 +2236,11 @@ export function ContactSheet({
   useEffect(() => {
     // fallow-ignore-next-line complexity -- keyboard grid navigation boundary
     const handleKeyDown = (e: KeyboardEvent) => {
+      const { showSettings, showCommandPalette } = useViewerStore.getState();
+      if (showSettings || showCommandPalette) {
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isSearchInput = target === searchInputRef.current;
 
@@ -2257,6 +2262,17 @@ export function ContactSheet({
           handleCloseQuickPreview();
           return;
         }
+        const openDetailsList = contactSheetRootRef.current?.querySelectorAll('details[open]');
+        const openDetails = openDetailsList?.[openDetailsList.length - 1];
+        if (openDetails instanceof HTMLDetailsElement) {
+          e.preventDefault();
+          openDetails.open = false;
+          const summary = openDetails.querySelector('summary');
+          if (summary instanceof HTMLElement) {
+            summary.focus();
+          }
+          return;
+        }
         if (searchMode === 'ai' && aiSearchQuery.trim() !== '') {
           e.preventDefault();
           setAiSearchQuery('');
@@ -2275,11 +2291,6 @@ export function ContactSheet({
       }
 
       if (tileContextMenu || gridPreviewPath) {
-        return;
-      }
-
-      const { showSettings, showCommandPalette } = useViewerStore.getState();
-      if (showSettings || showCommandPalette) {
         return;
       }
 

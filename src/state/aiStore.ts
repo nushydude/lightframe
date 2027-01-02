@@ -613,6 +613,10 @@ async function queueOrStartSearchRequest(
   get: () => AiStoreState,
   set: AiStoreSet
 ): Promise<void> {
+  if (hasActiveDownloadJob(get())) {
+    notifyAiToast('Wait for model download to finish or cancel it first.', 'info');
+    return;
+  }
   const status = get().status ?? (await get().refreshStatus());
   if (!isReady(status)) {
     set({ downloadPromptRequest: request });
@@ -858,6 +862,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         autoTagMode: EMPTY_AUTO_TAG_MODE,
         bestShotMode: EMPTY_BEST_SHOT_MODE,
         faceMode: EMPTY_FACE_MODE,
+        smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS,
       });
       notifyAiToast('Removed local CPU AI models and runtime.', 'info');
     } catch (error) {
@@ -871,6 +876,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           autoTagMode: EMPTY_AUTO_TAG_MODE,
           bestShotMode: EMPTY_BEST_SHOT_MODE,
           faceMode: EMPTY_FACE_MODE,
+          smartCropSuggestions: EMPTY_SMART_CROP_SUGGESTIONS,
         });
       }
     }

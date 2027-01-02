@@ -6,6 +6,7 @@ export function retainDecodedImage(url: string): RetainedImageHandle | undefined
   }
 
   const image = new Image();
+  image.crossOrigin = 'anonymous';
   image.decoding = 'async';
   image.src = url;
 

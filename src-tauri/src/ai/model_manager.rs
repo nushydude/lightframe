@@ -548,12 +548,32 @@ pub fn verify_runtime_library_integrity(runtime_path: &Path) -> Result<(), Strin
     open_verified_runtime_library(runtime_path).map(|_| ())
 }
 
+fn validate_safe_models_dir_if_present(models_dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(models_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing to access AI models directory '{}': symlinks, reparse points, and non-directory roots are not permitted.",
+                    models_dir.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => {
+            Err(format!("Failed to inspect AI models directory '{}': {err}", models_dir.display()))
+        }
+    }
+}
+
 fn create_temp_sibling(destination: &Path, label: &str) -> Result<(PathBuf, File), String> {
     let parent = destination
         .parent()
         .ok_or_else(|| "Artifact destination must have a parent directory".to_string())?;
+    validate_safe_models_dir_if_present(parent)?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create AI models directory '{}': {e}", parent.display()))?;
+    validate_safe_models_dir_if_present(parent)?;
 
     loop {
         let candidate = build_unique_sibling_path(destination, label)?;
@@ -566,13 +586,32 @@ fn create_temp_sibling(destination: &Path, label: &str) -> Result<(PathBuf, File
 }
 
 fn finalize_atomic(temp_path: &Path, destination: &Path) -> Result<(), String> {
-    if destination.exists() {
-        replace_file_safely(temp_path, destination)
-    } else {
-        fs::rename(temp_path, destination).map_err(|err| {
+    if let Some(parent) = destination.parent() {
+        if let Err(err) = validate_safe_models_dir_if_present(parent) {
             let _ = fs::remove_file(temp_path);
-            format!("Failed to finalize AI artifact '{}': {err}", destination.display())
-        })
+            return Err(err);
+        }
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                let _ = fs::remove_file(temp_path);
+                return Err(format!(
+                    "Refusing to overwrite AI artifact '{}': symlinks and reparse points are not permitted.",
+                    destination.display()
+                ));
+            }
+            replace_file_safely(temp_path, destination)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(temp_path, destination)
+            .map_err(|err| {
+                let _ = fs::remove_file(temp_path);
+                format!("Failed to finalize AI artifact '{}': {err}", destination.display())
+            }),
+        Err(err) => {
+            let _ = fs::remove_file(temp_path);
+            Err(format!("Failed to inspect AI artifact '{}': {err}", destination.display()))
+        }
     }
 }
 
@@ -966,12 +1005,28 @@ fn is_locked_file_error(err: &io::Error) -> bool {
     false
 }
 
+fn remove_non_symlink_file_if_present(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing to remove '{}': symlinks and reparse points are not permitted.",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path).map_err(|e| format!("Failed to remove '{}': {e}", path.display()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Failed to inspect '{}': {err}", path.display())),
+    }
+}
+
 fn delete_ai_models_with_runtime_remover(
     app_cache_dir: &Path,
     remove_runtime: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<AiStatus, String> {
     let dir = ai_models_dir(app_cache_dir);
-    if dir.exists() {
+    if validate_safe_models_dir_if_present(&dir)? {
         // Delete all model & tokenizer files first so they are always reclaimed even if
         // onnxruntime.dll is currently loaded in this process.
         for path in [
@@ -981,43 +1036,72 @@ fn delete_ai_models_with_runtime_remover(
             face_model_file_path(app_cache_dir),
             cutout_model_file_path(app_cache_dir),
         ] {
-            if fs::symlink_metadata(&path).is_ok() {
-                fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to remove '{}': {e}", path.display()))?;
-            }
+            remove_non_symlink_file_if_present(&path)?;
         }
 
         let runtime_path = runtime_file_path(app_cache_dir);
         let marker_path = pending_runtime_delete_marker_path(app_cache_dir);
-        if fs::symlink_metadata(&runtime_path).is_ok() {
-            match remove_runtime(&runtime_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&marker_path);
+        match fs::symlink_metadata(&runtime_path) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "Refusing to remove '{}': symlinks and reparse points are not permitted.",
+                        runtime_path.display()
+                    ));
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let _ = fs::remove_file(&marker_path);
-                }
-                Err(err) if is_locked_file_error(&err) => {
-                    fs::write(&marker_path, b"pending-delete\n").map_err(|marker_err| {
-                        format!(
-                            "ONNX Runtime library '{}' is locked and failed to record pending-delete marker '{}': {marker_err}",
-                            runtime_path.display(),
-                            marker_path.display()
-                        )
-                    })?;
-                    crate::logging::warn!(
-                        "ai",
-                        "ONNX Runtime library '{}' is locked by the running process; marked for deletion on next launch ({})",
-                        crate::logging::redact_path(&runtime_path),
-                        err
-                    );
-                }
-                Err(err) => {
-                    return Err(format!("Failed to remove '{}': {err}", runtime_path.display()));
+                match remove_runtime(&runtime_path) {
+                    Ok(()) => {
+                        let _ = remove_non_symlink_file_if_present(&marker_path);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let _ = remove_non_symlink_file_if_present(&marker_path);
+                    }
+                    Err(err) if is_locked_file_error(&err) => {
+                        match fs::symlink_metadata(&marker_path) {
+                            Ok(marker_meta) => {
+                                if is_reparse_or_symlink(&marker_meta) || !marker_meta.is_file() {
+                                    return Err(format!(
+                                        "Refusing to write pending-delete marker '{}': symlinks, reparse points, and non-regular files are not permitted.",
+                                        marker_path.display()
+                                    ));
+                                }
+                            }
+                            Err(marker_err) if marker_err.kind() == io::ErrorKind::NotFound => {}
+                            Err(marker_err) => {
+                                return Err(format!(
+                                    "Failed to inspect pending-delete marker '{}': {marker_err}",
+                                    marker_path.display()
+                                ));
+                            }
+                        }
+                        fs::write(&marker_path, b"pending-delete\n").map_err(|marker_err| {
+                            format!(
+                                "ONNX Runtime library '{}' is locked and failed to record pending-delete marker '{}': {marker_err}",
+                                runtime_path.display(),
+                                marker_path.display()
+                            )
+                        })?;
+                        crate::logging::warn!(
+                            "ai",
+                            "ONNX Runtime library '{}' is locked by the running process; marked for deletion on next launch ({})",
+                            crate::logging::redact_path(&runtime_path),
+                            err
+                        );
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Failed to remove '{}': {err}",
+                            runtime_path.display()
+                        ));
+                    }
                 }
             }
-        } else {
-            let _ = fs::remove_file(&marker_path);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = remove_non_symlink_file_if_present(&marker_path);
+            }
+            Err(err) => {
+                return Err(format!("Failed to inspect '{}': {err}", runtime_path.display()));
+            }
         }
     }
     Ok(get_ai_status(app_cache_dir))
@@ -1471,6 +1555,111 @@ mod tests {
                 assert_eq!(extracted.len(), 64);
                 assert!(extracted.bytes().all(|b| b.is_ascii_hexdigit()));
             }
+        }
+    }
+
+    #[test]
+    fn install_and_delete_reject_symlinked_or_junctioned_ai_models_dir() {
+        let dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let protected_file = outside_dir.path().join(MODEL_FILE_NAME);
+        fs::write(&protected_file, b"outside-model").unwrap();
+
+        let models_link = ai_models_dir(dir.path());
+        #[cfg(unix)]
+        let link_ok = std::os::unix::fs::symlink(outside_dir.path(), &models_link).is_ok();
+        #[cfg(windows)]
+        let link_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &models_link.to_string_lossy(),
+                &outside_dir.path().to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(link_ok, "expected symlink/junction creation to succeed");
+
+        let delete_err = delete_ai_models_with_runtime_remover(dir.path(), |p| fs::remove_file(p))
+            .expect_err("junctioned ai-models dir must be rejected on delete");
+        assert!(delete_err.contains("symlinks, reparse points"), "{delete_err}");
+        assert!(protected_file.exists(), "outside target must remain untouched");
+
+        let payload = b"model-payload";
+        let expected = hex_sha256(payload);
+        let cancel = AtomicBool::new(false);
+        let mut cursor = Cursor::new(payload);
+        let install_err = stream_verify_and_install_from_reader(
+            &mut cursor,
+            &model_file_path(dir.path()),
+            &expected,
+            None,
+            None,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("junctioned ai-models dir must be rejected on install");
+        assert!(install_err.contains("symlinks, reparse points"), "{install_err}");
+    }
+
+    #[test]
+    fn delete_ai_models_rejects_symlinked_or_non_regular_pending_delete_marker() {
+        let dir = tempdir().unwrap();
+        let models_dir = ai_models_dir(dir.path());
+        fs::create_dir_all(&models_dir).unwrap();
+        let runtime_path = runtime_file_path(dir.path());
+        fs::write(&runtime_path, b"locked-dll").unwrap();
+
+        let outside_file = dir.path().join("protected.txt");
+        fs::write(&outside_file, b"keep-me").unwrap();
+        let marker_path = pending_runtime_delete_marker_path(dir.path());
+
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&outside_file, &marker_path);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&outside_file, &marker_path);
+
+        let used_junction = match link_res {
+            Ok(()) => false,
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                #[cfg(windows)]
+                {
+                    let outside_dir = dir.path().join("outside-dir");
+                    fs::create_dir_all(&outside_dir).unwrap();
+                    let status = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            &marker_path.to_string_lossy(),
+                            &outside_dir.to_string_lossy(),
+                        ])
+                        .status();
+                    assert!(status.is_ok_and(|s| s.success()), "junction creation failed");
+                    true
+                }
+                #[cfg(not(windows))]
+                {
+                    panic!("unexpected symlink error: {err}");
+                }
+            }
+            Err(err) => panic!("unexpected symlink error: {err}"),
+        };
+
+        let err = delete_ai_models_with_runtime_remover(dir.path(), |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "sharing violation"))
+        })
+        .expect_err("symlink/reparse marker must be rejected before write");
+        assert!(
+            err.contains("symlinks, reparse points, and non-regular files are not permitted"),
+            "{err}"
+        );
+        if !used_junction {
+            assert_eq!(fs::read(&outside_file).unwrap(), b"keep-me");
         }
     }
 }

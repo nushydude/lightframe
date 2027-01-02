@@ -53,14 +53,16 @@ export function AppOverlays({
 }: AppOverlaysProps) {
   return (
     <>
-      <AppPanels
-        showSettings={showSettings}
-        showCommandPalette={showCommandPalette}
-        commandPaletteCommands={commandPaletteCommands}
-        onCloseCommandPalette={onCloseCommandPalette}
-        showPerformanceTelemetry={showPerformanceTelemetry}
-        onResetPerformanceTelemetry={onResetPerformanceTelemetry}
-      />
+      {!isSecondary && (
+        <AppPanels
+          showSettings={showSettings}
+          showCommandPalette={showCommandPalette}
+          commandPaletteCommands={commandPaletteCommands}
+          onCloseCommandPalette={onCloseCommandPalette}
+          showPerformanceTelemetry={showPerformanceTelemetry}
+          onResetPerformanceTelemetry={onResetPerformanceTelemetry}
+        />
+      )}
       <AppBackgroundMonitors isSecondary={isSecondary} />
       <ToastViewport />
       <AppOverlayAlerts
@@ -73,6 +75,7 @@ export function AppOverlays({
         onOpenFile={onOpenFile}
         onClearError={onClearError}
         isDragOver={isDragOver}
+        isSecondary={isSecondary}
       />
     </>
   );
@@ -101,6 +104,7 @@ function AppOverlayAlerts({
   onOpenFile,
   onClearError,
   isDragOver,
+  isSecondary,
 }: Pick<
   AppOverlaysProps,
   | 'curationError'
@@ -112,10 +116,11 @@ function AppOverlayAlerts({
   | 'onOpenFile'
   | 'onClearError'
   | 'isDragOver'
+  | 'isSecondary'
 >) {
   return (
     <>
-      {curationError && !curationErrorDismissed && (
+      {!isSecondary && curationError && !curationErrorDismissed && (
         <CurationPersistenceAlert
           message={curationError}
           onRetry={onRetryCuration}
@@ -130,7 +135,7 @@ function AppOverlayAlerts({
           <button onClick={onClearError}>&#10005;</button>
         </div>
       )}
-      {isDragOver && (
+      {!isSecondary && isDragOver && (
         <div className="drop-overlay">
           <div className="drop-overlay-inner">
             <span>&#128247;</span>

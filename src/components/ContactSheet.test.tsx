@@ -3318,4 +3318,67 @@ describe('ContactSheet', () => {
     expect(useViewerStore.getState().gridPreviewPath).toBe('C:/images/cat-2.jpg');
     expect(screen.getByText('2 / 2')).toBeInTheDocument();
   });
+
+  it('ignores Ctrl+F and Escape while Settings or Command Palette is open and closes open details on Escape first', () => {
+    const images = createContactSheetImages(2);
+    const onExitGridView = vi.fn(async () => true);
+    useViewerStore.setState({
+      images,
+      allImages: images,
+      currentIndex: 0,
+      currentImagePath: images[0].path,
+      viewMode: 'grid',
+    });
+
+    const { container } = render(
+      <ContactSheet
+        onExitGridView={onExitGridView}
+        onGoHome={vi.fn()}
+        onOpenFile={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onRefreshFolder={vi.fn()}
+        onStartSlideshow={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByRole('searchbox', { name: 'Search filenames' });
+    fireEvent.change(searchBox, { target: { value: '0.jpg' } });
+
+    // While Settings or Command Palette is open, Ctrl+F and Escape must be ignored.
+    useViewerStore.setState({ showSettings: true });
+    const ctrlFWhileSettings = new KeyboardEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    fireEvent(window, ctrlFWhileSettings);
+    expect(ctrlFWhileSettings.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(searchBox);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(searchBox).toHaveValue('0.jpg');
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    useViewerStore.setState({ showSettings: false, showCommandPalette: true });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(searchBox).toHaveValue('0.jpg');
+    expect(onExitGridView).not.toHaveBeenCalled();
+
+    // When modals are closed, Escape closes an open <details> menu and focuses its summary before clearing search.
+    useViewerStore.setState({ showCommandPalette: false });
+    const root = container.querySelector('.contact-sheet-overlay')!;
+    const details = document.createElement('details');
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = 'Menu';
+    details.appendChild(summary);
+    root.appendChild(details);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(details.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    expect(searchBox).toHaveValue('0.jpg');
+    expect(onExitGridView).not.toHaveBeenCalled();
+  });
 });

@@ -40,7 +40,7 @@ pub(crate) fn encode_windows_api_path(path: &Path) -> Result<Vec<u16>, String> {
     Ok(encoded)
 }
 
-fn truncate_to_limits(input: &str, max_utf16: usize, max_utf8: usize) -> &str {
+pub(crate) fn truncate_to_limits(input: &str, max_utf16: usize, max_utf8: usize) -> &str {
     let mut utf16_used = 0usize;
     let mut end_byte = 0usize;
     for (byte_idx, ch) in input.char_indices() {
@@ -55,7 +55,7 @@ fn truncate_to_limits(input: &str, max_utf16: usize, max_utf8: usize) -> &str {
     &input[..end_byte]
 }
 
-fn short_stem_hash(stem: &str) -> String {
+pub(crate) fn short_stem_hash(stem: &str) -> String {
     let digest = Sha256::digest(stem.as_bytes());
     format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",

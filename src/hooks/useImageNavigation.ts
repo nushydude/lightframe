@@ -44,6 +44,89 @@ import { mainWindowTitle } from '../services/windowTitle';
 import { playBoundaryBeep } from '../services/boundaryFeedback';
 import { useFolderWatcherLifecycle } from './useFolderWatcherLifecycle';
 
+const pendingSessionRefreshIds = new Set<string>();
+const pendingSettingsHydrationFolders = new Set<string>();
+
+function normalizeHydrationFolderKey(folderPath: string | null | undefined): string | null {
+  const trimmed = folderPath?.trim();
+  if (!trimmed) return null;
+  return /^[a-z]:[\\/]|^\\\\/i.test(trimmed) ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed;
+}
+
+function resetPendingMarkedSelectionHydration(folderPath: string) {
+  beginMarkedSelectionHydration(folderPath);
+  const hydrationKey = normalizeHydrationFolderKey(folderPath);
+  if (hydrationKey) {
+    pendingSettingsHydrationFolders.delete(hydrationKey);
+  }
+}
+
+function syncFolderCuration(images: ImageFile[], replace: boolean) {
+  void useCurationStore
+    .getState()
+    .loadCuration(
+      images.map((image) => image.path),
+      replace ? { replace: true } : undefined
+    )
+    .catch(() => undefined);
+}
+
+function reportFolderRefreshError(err: unknown, setError: (message: string) => void) {
+  console.error('Failed to refresh folder:', err);
+  if (isSessionInvalidationError(err)) {
+    useViewerStore.getState().reset();
+    setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
+    return;
+  }
+  setError(`Failed to refresh folder: ${err}`);
+}
+
+function toDeltaChanges(changes: FolderWatcherChange[]) {
+  return changes.map((change) => ({
+    kind: change.kind,
+    path: change.path,
+    ...(change.oldPath ? { oldPath: change.oldPath } : {}),
+  }));
+}
+
+async function openValidatedFileSnapshot(
+  filePath: string | undefined,
+  isCurrent: () => boolean
+): Promise<{ snapshot: FolderSessionSnapshot; resolvedPath: string } | null> {
+  const snapshot = await openFileSession(filePath);
+  if (!snapshot) return null;
+  const resolvedPath = isCurrent() ? resolveSnapshotFilePath(snapshot) : undefined;
+  if (!resolvedPath) {
+    await discardOpenedSession(snapshot);
+    return null;
+  }
+  return { snapshot, resolvedPath };
+}
+
+async function applyLoadedFileSession(
+  snapshot: FolderSessionSnapshot,
+  filePath: string,
+  scanInBackground: boolean,
+  setCurrentImage: (path: string, index: number) => void,
+  setViewMode: (mode: 'viewer' | 'grid' | 'compare') => void
+) {
+  resetPendingMarkedSelectionHydration(snapshot.folderPath);
+  useViewerStore.getState().setSession(snapshot);
+  setNextImageSelectionKind(scanInBackground ? 'startup-open' : 'open-image');
+  const selectedIndex = Math.max(
+    0,
+    snapshot.images.findIndex((image) => image.path === filePath)
+  );
+  setCurrentImage(filePath, selectedIndex);
+  setViewMode('viewer');
+  const fileName = filePath.replace(/\\/g, '/').split('/').pop() || 'LightFrame';
+  await getCurrentWindow().setTitle(mainWindowTitle(fileName));
+}
+
+function isPendingSessionRefresh(sessionId: string | null | undefined): boolean {
+  return Boolean(sessionId && pendingSessionRefreshIds.has(sessionId));
+}
+
 function normalizePathKey(path: string): string {
   return path;
 }
@@ -248,15 +331,31 @@ export async function installOpenedSession(
       ? { ...snapshot, images: sortImages(snapshot.images, sortOrder, sortDirection) }
       : snapshot;
   setNextImageSelectionKind('startup-open');
+  beginMarkedSelectionHydration(sortedSnapshot.folderPath);
+  const hydrationKey = normalizeHydrationFolderKey(sortedSnapshot.folderPath);
+  if (hydrationKey) {
+    pendingSettingsHydrationFolders.delete(hydrationKey);
+  }
+  if (sortedSnapshot.needsRefresh) {
+    pendingSessionRefreshIds.add(sortedSnapshot.sessionId);
+  } else {
+    pendingSessionRefreshIds.delete(sortedSnapshot.sessionId);
+  }
   state.setSession(sortedSnapshot);
   state.setViewMode('viewer');
-  state.setMarkedPaths(
-    getPersistedMarkedPathsForFolder(
-      useSettingsStore.getState().settings,
-      sortedSnapshot.folderPath
-    )
-  );
-  completeMarkedSelectionHydration(sortedSnapshot.folderPath);
+  if (!sortedSnapshot.needsRefresh) {
+    if (useSettingsStore.getState().isLoaded) {
+      state.setMarkedPaths(
+        getPersistedMarkedPathsForFolder(
+          useSettingsStore.getState().settings,
+          sortedSnapshot.folderPath
+        )
+      );
+      completeMarkedSelectionHydration(sortedSnapshot.folderPath);
+    } else if (hydrationKey) {
+      pendingSettingsHydrationFolders.add(hydrationKey);
+    }
+  }
   rememberOpenedFolder(sortedSnapshot.folderPath);
   void useCurationStore
     .getState()
@@ -298,6 +397,7 @@ export function useImageNavigation() {
     currentIndex,
     currentImagePath,
     folderPath,
+    sessionId,
     isFolderScanning,
     setCurrentImage,
     setImages,
@@ -320,6 +420,7 @@ export function useImageNavigation() {
       currentIndex: state.currentIndex,
       currentImagePath: state.currentImagePath,
       folderPath: state.folderPath,
+      sessionId: state.sessionId,
       isFolderScanning: state.isFolderScanning,
       setCurrentImage: state.setCurrentImage,
       setImages: state.setImages,
@@ -338,11 +439,12 @@ export function useImageNavigation() {
     }))
   );
 
-  const { sortOrder, sortDirection, autoRefreshFolder } = useSettingsStore(
+  const { sortOrder, sortDirection, autoRefreshFolder, settingsLoaded } = useSettingsStore(
     useShallow((state) => ({
       sortOrder: state.settings.sortOrder,
       sortDirection: state.settings.sortDirection,
       autoRefreshFolder: state.settings.autoRefreshFolder,
+      settingsLoaded: state.isLoaded,
     }))
   );
   const isMainWindowRef = useRef(getCurrentWindow().label === 'main');
@@ -665,6 +767,26 @@ export function useImageNavigation() {
     [setMarkedPaths]
   );
 
+  const hydrateOrDeferFolderMarks = useCallback(
+    (targetFolderPath: string) => {
+      if (isMarkedSelectionHydrated(targetFolderPath)) {
+        return;
+      }
+      const hydrationKey = normalizeHydrationFolderKey(targetFolderPath);
+      if (useSettingsStore.getState().isLoaded) {
+        if (hydrationKey) {
+          pendingSettingsHydrationFolders.delete(hydrationKey);
+        }
+        hydrateMarkedSelectionForFolder(targetFolderPath, { mergeLiveMarks: true });
+        return;
+      }
+      if (hydrationKey) {
+        pendingSettingsHydrationFolders.add(hydrationKey);
+      }
+    },
+    [hydrateMarkedSelectionForFolder]
+  );
+
   const hydratePartialMarkedSelectionOnScanError = useCallback(
     (targetFolderPath: string) => {
       const persisted = getPersistedMarkedPathsForFolder(
@@ -744,51 +866,30 @@ export function useImageNavigation() {
       let startedParentFolder: string | null = null;
 
       try {
-        const snapshot = await openFileSession(filePath);
-        if (!snapshot) return;
-        if (!isCurrentGeneration(loadGeneration)) {
-          await discardOpenedSession(snapshot);
-          return;
-        }
-        const resolvedFilePath = resolveSnapshotFilePath(snapshot);
-        if (!resolvedFilePath) {
-          await discardOpenedSession(snapshot);
-          return;
-        }
-        const parentFolder = snapshot.folderPath;
-        startedParentFolder = parentFolder;
-        beginMarkedSelectionHydration(parentFolder);
-        useViewerStore.getState().setSession(snapshot);
-        filePath = resolvedFilePath;
-        setNextImageSelectionKind(scanInBackground ? 'startup-open' : 'open-image');
-        setCurrentImage(
-          filePath,
-          Math.max(
-            0,
-            snapshot.images.findIndex((image) => image.path === filePath)
-          )
+        const opened = await openValidatedFileSnapshot(filePath, () =>
+          isCurrentGeneration(loadGeneration)
         );
-        setViewMode('viewer');
+        if (!opened) return;
 
-        const appWindow = getCurrentWindow();
-        const fileName = filePath.replace(/\\/g, '/').split('/').pop() || 'LightFrame';
-        await appWindow.setTitle(mainWindowTitle(fileName));
+        const { snapshot, resolvedPath } = opened;
+        startedParentFolder = snapshot.folderPath;
+        await applyLoadedFileSession(
+          snapshot,
+          resolvedPath,
+          scanInBackground,
+          setCurrentImage,
+          setViewMode
+        );
         if (!isCurrentGeneration(loadGeneration)) return;
 
-        void useCurationStore
-          .getState()
-          .loadCuration(
-            snapshot.images.map((image) => image.path),
-            { replace: true }
-          )
-          .catch(() => undefined);
+        syncFolderCuration(snapshot.images, true);
         if (!snapshot.needsRefresh) {
-          hydrateMarkedSelectionForFolder(parentFolder, { mergeLiveMarks: true });
+          hydrateMarkedSelectionForFolder(startedParentFolder, { mergeLiveMarks: true });
           setFolderScanning(false);
           return;
         }
         setFolderScanning(true);
-        const scanPromise = scanFolderForImage(loadGeneration, filePath, parentFolder);
+        const scanPromise = scanFolderForImage(loadGeneration, resolvedPath, startedParentFolder);
         if (scanInBackground) {
           void scanPromise;
         } else {
@@ -860,7 +961,7 @@ export function useImageNavigation() {
         setFolderScanning(true);
         const snapshot = await openCurrentFolderSession(nextFolderPath, loadGeneration);
         if (!snapshot) return;
-        beginMarkedSelectionHydration(snapshot.folderPath);
+        resetPendingMarkedSelectionHydration(snapshot.folderPath);
         const initialSortedImages = applyActiveSortOrder(snapshot.images, snapshot.folderPath);
         const sortedSnapshot = { ...snapshot, images: initialSortedImages };
         useViewerStore.getState().setSession(sortedSnapshot);
@@ -936,19 +1037,18 @@ export function useImageNavigation() {
       try {
         setFolderScanning(true);
 
-        let refreshedImages = await measurePerformanceSpan('folderScan', () =>
+        const rawImages = await measurePerformanceSpan('folderScan', () =>
           refreshFolderIndex(snapshot.activeFolderPath)
         );
         if (!isCurrentGeneration(loadGeneration)) return;
 
-        refreshedImages = applyActiveSortOrder(refreshedImages, snapshot.activeFolderPath);
+        const refreshedImages = applyActiveSortOrder(rawImages, snapshot.activeFolderPath);
         if (!isCurrentGeneration(loadGeneration)) return;
 
-        const invalidatedPaths = collectFullRefreshInvalidatedPaths(
-          snapshot.previousImagesByPath,
-          refreshedImages
+        invalidateFolderRefreshAssets(
+          collectFullRefreshInvalidatedPaths(snapshot.previousImagesByPath, refreshedImages),
+          snapshot.previousImagePath
         );
-        invalidateFolderRefreshAssets(invalidatedPaths, snapshot.previousImagePath);
 
         applyFolderImages(refreshedImages, {
           emptyMessage: 'No supported images found in the current folder',
@@ -956,27 +1056,17 @@ export function useImageNavigation() {
           preferredPath: snapshot.previousImagePath,
           preserveLiveSelection: true,
         });
-        if (!isMarkedSelectionHydrated(snapshot.activeFolderPath)) {
-          hydrateMarkedSelectionForFolder(snapshot.activeFolderPath, { mergeLiveMarks: true });
+        const refreshedSessionId = useViewerStore.getState().sessionId;
+        if (refreshedSessionId) {
+          pendingSessionRefreshIds.delete(refreshedSessionId);
         }
+        hydrateOrDeferFolderMarks(snapshot.activeFolderPath);
         if (loadDiscoveredCuration) {
-          void useCurationStore
-            .getState()
-            .loadCuration(
-              refreshedImages.map((image) => image.path),
-              { replace: true }
-            )
-            .catch(() => undefined);
+          syncFolderCuration(refreshedImages, true);
         }
       } catch (err) {
         if (isCurrentGeneration(loadGeneration)) {
-          console.error('Failed to refresh folder:', err);
-          if (isSessionInvalidationError(err)) {
-            useViewerStore.getState().reset();
-            setError(`Folder session unavailable. Reopen the folder to continue: ${err}`);
-          } else {
-            setError(`Failed to refresh folder: ${err}`);
-          }
+          reportFolderRefreshError(err, setError);
         }
       } finally {
         if (isCurrentGeneration(loadGeneration)) {
@@ -991,7 +1081,7 @@ export function useImageNavigation() {
       setFolderScanning,
       applyActiveSortOrder,
       applyFolderImages,
-      hydrateMarkedSelectionForFolder,
+      hydrateOrDeferFolderMarks,
     ]
   );
 
@@ -1010,12 +1100,7 @@ export function useImageNavigation() {
       try {
         setFolderScanning(true);
 
-        const deltaChanges = changes.map((change) => ({
-          kind: change.kind,
-          path: change.path,
-          ...(change.oldPath ? { oldPath: change.oldPath } : {}),
-        }));
-        const updatedSnapshot = await applyFolderDeltaSession(sessionId, deltaChanges);
+        const updatedSnapshot = await applyFolderDeltaSession(sessionId, toDeltaChanges(changes));
         if (!isCurrentGeneration(loadGeneration)) return;
 
         const sortedImages = applyActiveSortOrder(
@@ -1037,9 +1122,7 @@ export function useImageNavigation() {
           preferredPath: snapshot.previousImagePath,
           preserveLiveSelection: true,
         });
-        if (!isMarkedSelectionHydrated(snapshot.activeFolderPath)) {
-          hydrateMarkedSelectionForFolder(snapshot.activeFolderPath, { mergeLiveMarks: true });
-        }
+        hydrateOrDeferFolderMarks(snapshot.activeFolderPath);
 
         if (discoveredPaths.length > 0) {
           void useCurationStore
@@ -1063,7 +1146,7 @@ export function useImageNavigation() {
       applyActiveSortOrder,
       applyFolderImages,
       beginLoadGeneration,
-      hydrateMarkedSelectionForFolder,
+      hydrateOrDeferFolderMarks,
       isCurrentGeneration,
       refreshFolderFromDisk,
       setFolderScanning,
@@ -1074,6 +1157,24 @@ export function useImageNavigation() {
   const refreshFolder = useCallback(async () => {
     await refreshFolderFromDisk();
   }, [refreshFolderFromDisk]);
+
+  useEffect(() => {
+    if (
+      !settingsLoaded ||
+      !folderPath ||
+      isFolderScanning ||
+      isPendingSessionRefresh(sessionId) ||
+      isMarkedSelectionHydrated(folderPath)
+    ) {
+      return;
+    }
+    const hydrationKey = normalizeHydrationFolderKey(folderPath);
+    if (!hydrationKey || !pendingSettingsHydrationFolders.has(hydrationKey)) {
+      return;
+    }
+    pendingSettingsHydrationFolders.delete(hydrationKey);
+    hydrateMarkedSelectionForFolder(folderPath, { mergeLiveMarks: true });
+  }, [folderPath, hydrateMarkedSelectionForFolder, isFolderScanning, sessionId, settingsLoaded]);
 
   useEffect(() => {
     const refresh = () => {

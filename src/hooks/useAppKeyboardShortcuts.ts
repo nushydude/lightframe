@@ -11,6 +11,7 @@ import {
 import { toggleFavoriteFromUi, toggleMarkFromUi } from '../services/directCurationActions';
 
 export interface UseAppKeyboardShortcutsOptions {
+  isSecondary?: boolean;
   openFilePicker: KeyboardHandlers['openFilePicker'];
   goNext: KeyboardHandlers['goNext'];
   goPrev: KeyboardHandlers['goPrev'];
@@ -88,5 +89,5 @@ export function useAppKeyboardShortcuts(options: UseAppKeyboardShortcutsOptions)
     []
   );
 
-  useKeyboardShortcuts(handlers);
+  useKeyboardShortcuts(handlers, { isSecondary: options.isSecondary });
 }

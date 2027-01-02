@@ -747,6 +747,7 @@ export async function preloadFullAsset(
   }
 
   const img = new Image();
+  img.crossOrigin = 'anonymous';
   img.src = url;
 }
 

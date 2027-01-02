@@ -73,6 +73,7 @@ interface ViewerAnalysisHudProps {
   imageBounds: ImageBounds | null;
   imageKey: string;
   rotation?: number;
+  isTiledRendererActive?: boolean;
 }
 
 function buildHistogramPolyline(bins: Uint32Array, maxCount: number): string {
@@ -536,6 +537,7 @@ export function ViewerAnalysisHud({
   imageBounds,
   imageKey,
   rotation = 0,
+  isTiledRendererActive = false,
 }: ViewerAnalysisHudProps) {
   const {
     showHistogram,
@@ -557,14 +559,18 @@ export function ViewerAnalysisHud({
     }))
   );
 
-  const needsCanvasOverlay = showFocusPeaking || showClippingOverlay;
-  const sample = useSampledImage(imgRef, imageKey, showHistogram || needsCanvasOverlay);
+  const effectiveShowHistogram = showHistogram && !isTiledRendererActive;
+  const effectiveShowFocusPeaking = showFocusPeaking && !isTiledRendererActive;
+  const effectiveShowClippingOverlay = showClippingOverlay && !isTiledRendererActive;
+  const effectiveShowLoupe = showLoupe && !isTiledRendererActive;
+  const needsCanvasOverlay = effectiveShowFocusPeaking || effectiveShowClippingOverlay;
+  const sample = useSampledImage(imgRef, imageKey, effectiveShowHistogram || needsCanvasOverlay);
   const histogram = useMemo(
     () =>
-      showHistogram && sample
+      effectiveShowHistogram && sample
         ? computeHistogramFromRgba(sample.data, sample.width, sample.height)
         : null,
-    [sample, showHistogram]
+    [sample, effectiveShowHistogram]
   );
 
   return (
@@ -574,11 +580,11 @@ export function ViewerAnalysisHud({
           sample={sample}
           imageBounds={imageBounds}
           rotation={rotation}
-          showFocusPeaking={showFocusPeaking}
-          showClippingOverlay={showClippingOverlay}
+          showFocusPeaking={effectiveShowFocusPeaking}
+          showClippingOverlay={effectiveShowClippingOverlay}
         />
       )}
-      {showLoupe && (
+      {effectiveShowLoupe && (
         <PrecisionLoupe
           imgRef={imgRef}
           containerRef={containerRef}
@@ -587,7 +593,7 @@ export function ViewerAnalysisHud({
         />
       )}
       <AnalysisFloatingStack
-        showHistogram={showHistogram}
+        showHistogram={effectiveShowHistogram}
         showLookPreview={showLookPreview}
         histogram={histogram}
         onCloseHistogram={toggleHistogram}

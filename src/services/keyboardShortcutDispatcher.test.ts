@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { useViewerStore } from '../state/viewerStore';
 import {
   dispatchApplicationShortcut,
+  dispatchCompareShortcut,
   dispatchCropShortcut,
   dispatchViewerShortcut,
   type KeyboardHandlers,
@@ -390,5 +391,96 @@ describe('dispatchViewerShortcut', () => {
     expect(dispatchApplicationShortcut(escapeInCompare, compareSettingsContext)).toBe(true);
     expect(escapeInCompare.defaultPrevented).toBe(true);
     expect(setShowSettings).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('dispatchCompareShortcut', () => {
+  function compareContext() {
+    return {
+      isCompareMode: true,
+      exitCompareMode: vi.fn(),
+      switchCompareFocus: vi.fn(),
+      moveCompareFocusedCandidate: vi.fn(),
+      promoteFocusedComparePane: vi.fn(),
+    };
+  }
+
+  it('switches compare focus on Tab from body/pane and yields on Shift+Tab or toolbar controls', () => {
+    const context = compareContext();
+    const toolbar = document.createElement('div');
+    toolbar.className = 'compare-toolbar';
+    const button = document.createElement('button');
+    toolbar.appendChild(button);
+    document.body.appendChild(toolbar);
+
+    try {
+      const bodyTab = new KeyboardEvent('keydown', { key: 'Tab', cancelable: true });
+      Object.defineProperty(bodyTab, 'target', { value: document.body });
+      expect(dispatchCompareShortcut(bodyTab, context)).toBe(true);
+      expect(bodyTab.defaultPrevented).toBe(true);
+      expect(context.switchCompareFocus).toHaveBeenCalledTimes(1);
+
+      const shiftTab = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        shiftKey: true,
+        cancelable: true,
+      });
+      Object.defineProperty(shiftTab, 'target', { value: document.body });
+      expect(dispatchCompareShortcut(shiftTab, context)).toBe(false);
+      expect(shiftTab.defaultPrevented).toBe(false);
+
+      const toolbarTab = new KeyboardEvent('keydown', { key: 'Tab', cancelable: true });
+      Object.defineProperty(toolbarTab, 'target', { value: button });
+      expect(dispatchCompareShortcut(toolbarTab, context)).toBe(false);
+      expect(toolbarTab.defaultPrevented).toBe(false);
+      expect(context.switchCompareFocus).toHaveBeenCalledTimes(1);
+    } finally {
+      toolbar.remove();
+    }
+  });
+
+  it('yields Enter on focused interactive controls', () => {
+    const context = compareContext();
+    const button = document.createElement('button');
+    document.body.appendChild(button);
+
+    try {
+      const buttonEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+      Object.defineProperty(buttonEnter, 'target', { value: button });
+      expect(dispatchCompareShortcut(buttonEnter, context)).toBe(false);
+      expect(buttonEnter.defaultPrevented).toBe(false);
+      expect(context.promoteFocusedComparePane).not.toHaveBeenCalled();
+
+      const bodyEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+      Object.defineProperty(bodyEnter, 'target', { value: document.body });
+      expect(dispatchCompareShortcut(bodyEnter, context)).toBe(true);
+      expect(context.promoteFocusedComparePane).toHaveBeenCalledTimes(1);
+    } finally {
+      button.remove();
+    }
+  });
+
+  it('yields ArrowLeft and ArrowRight on range sliders and separators', () => {
+    const context = compareContext();
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    const separator = document.createElement('div');
+    separator.setAttribute('role', 'separator');
+    document.body.append(slider, separator);
+
+    try {
+      for (const target of [slider, separator]) {
+        for (const key of ['ArrowLeft', 'ArrowRight']) {
+          const event = new KeyboardEvent('keydown', { key, cancelable: true });
+          Object.defineProperty(event, 'target', { value: target });
+          expect(dispatchCompareShortcut(event, context)).toBe(false);
+          expect(event.defaultPrevented).toBe(false);
+        }
+      }
+      expect(context.moveCompareFocusedCandidate).not.toHaveBeenCalled();
+    } finally {
+      slider.remove();
+      separator.remove();
+    }
   });
 });

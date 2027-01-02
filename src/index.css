@@ -1915,6 +1915,11 @@ body,
   color: #ffb4b4;
 }
 
+[data-theme='light'] .top-bar-menu-item--danger,
+[data-theme='light'] .top-bar-menu-entry--danger .top-bar-menu-icon {
+  color: #c9342b;
+}
+
 .top-bar-menu-item--danger:hover {
   background: rgba(248, 81, 73, 0.12);
 }

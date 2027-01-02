@@ -1141,6 +1141,7 @@ export function ImageCanvas({
       state.showLoupe ||
       state.showLookPreview
   );
+  const showLookPreview = useViewerAnalysisStore((state) => state.showLookPreview);
   const needsAnalysisBounds = useViewerAnalysisStore(
     (state) => state.showFocusPeaking || state.showClippingOverlay || state.showLoupe
   );
@@ -1292,7 +1293,8 @@ export function ImageCanvas({
     >
       {isTiledRendererActive && metadata && (
         <TiledImageRenderer
-          key={`${currentImagePath}::${metadata.file_size_bytes}::${metadata.width}::${metadata.height}`}
+          key={`${currentImagePath}::${metadata.file_size_bytes}::${metadata.width}::${metadata.height}::${cacheBuster}`}
+          cacheBuster={cacheBuster}
           containerRef={containerRef}
           filePath={currentImagePath}
           metadata={metadata}
@@ -1320,6 +1322,7 @@ export function ImageCanvas({
             !animation.isPlaying && animation.pausedFrameSrc ? animation.pausedFrameSrc : imageSrc
           }
           alt=""
+          crossOrigin="anonymous"
           className={`${zoomMode} ${isImageLoading ? 'loading' : ''}`}
           decoding="async"
           style={imageStyle}
@@ -1352,6 +1355,7 @@ export function ImageCanvas({
           data-image-request-id={fullAsset?.requestId}
           src={fullSrc}
           alt=""
+          crossOrigin="anonymous"
           className="image-full-loader"
           decoding="async"
           onLoad={() => handleFullResolutionLoad(fullAsset?.path ?? null)}
@@ -1363,17 +1367,20 @@ export function ImageCanvas({
       {!isTiledRendererActive && isCropMode && cropRect && rotation === 0 && imageBounds && (
         <CropOverlay imageBounds={imageBounds} cropRect={cropRect} />
       )}
-      {hasActiveAnalysisHud && !isTiledRendererActive && !isCropMode && imageSrc && (
-        <Suspense fallback={null}>
-          <ViewerAnalysisHud
-            imgRef={imgRef}
-            containerRef={containerRef}
-            imageBounds={imageBounds}
-            imageKey={`${currentImagePath}::${imageSrc}`}
-            rotation={rotation}
-          />
-        </Suspense>
-      )}
+      {(!isTiledRendererActive ? hasActiveAnalysisHud : showLookPreview) &&
+        !isCropMode &&
+        (Boolean(imageSrc) || isTiledRendererActive) && (
+          <Suspense fallback={null}>
+            <ViewerAnalysisHud
+              imgRef={imgRef}
+              containerRef={containerRef}
+              imageBounds={imageBounds}
+              imageKey={`${currentImagePath}::${imageSrc}`}
+              rotation={rotation}
+              isTiledRendererActive={isTiledRendererActive}
+            />
+          </Suspense>
+        )}
     </div>
   );
 }

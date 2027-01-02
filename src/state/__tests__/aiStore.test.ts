@@ -1842,4 +1842,42 @@ describe('aiStore', () => {
     expect(useAiStore.getState().duplicateMode.minSimilarity).toBe(0.95);
     expect(useAiStore.getState().pendingDuplicateThreshold).toBeNull();
   });
+
+  it('blocks search requests while a model download is active and clears smartCropSuggestions on removeModel', async () => {
+    useAiStore.setState({
+      status: MOCK_READY_STATUS,
+      activeJob: {
+        jobId: 'dl-active',
+        kind: 'downloadModel',
+        status: 'running',
+        phase: 'Downloading',
+        completed: 10,
+        total: 100,
+      },
+      smartCropSuggestions: {
+        imagePath: 'C:/images/a.jpg',
+        suggestions: [
+          {
+            preset: '16:9',
+            label: '16:9 Widescreen',
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.45,
+            strategy: 'face',
+          },
+        ],
+      },
+    });
+
+    await useAiStore.getState().requestAutoTag();
+    expect(tauriCommands.autoTagImages).not.toHaveBeenCalled();
+
+    vi.mocked(tauriCommands.deleteAiModel).mockResolvedValueOnce(MOCK_NOT_READY_STATUS);
+    await useAiStore.getState().removeModel();
+    expect(useAiStore.getState().smartCropSuggestions).toEqual({
+      imagePath: null,
+      suggestions: [],
+    });
+  });
 });

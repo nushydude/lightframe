@@ -348,6 +348,9 @@ fn read_tiff_preview_details<R: Read + Seek>(
                 // IFD0 describes the camera's display transform. It overrides JPEG EXIF once,
                 // even when explicitly 1; sibling IFDs and subIFD sensor orientations never override it.
                 if offset == ifd0_offset {
+                    if value == 0 {
+                        continue;
+                    }
                     let orientation = u8::try_from(value)
                         .ok()
                         .and_then(image::metadata::Orientation::from_exif)
@@ -375,9 +378,6 @@ fn read_tiff_preview_details<R: Read + Seek>(
             pending.push((next, depth));
         }
         if let (Some(start), Some(length)) = (jpeg_offset, jpeg_length) {
-            if !matches!(compression, None | Some(6 | 7)) {
-                return Err("Unsupported TIFF preview compression".into());
-            }
             let range = validate_preview_range(u64::from(start), u64::from(length), file_len)?;
             candidates.push((range.0, range.1, true));
         } else if jpeg_offset.is_some() || jpeg_length.is_some() {
@@ -1010,7 +1010,6 @@ pub(crate) mod tests {
             (4, u32::MAX.to_le_bytes().to_vec(), "metadata read/range budget"),
             (8, u16::MAX.to_le_bytes().to_vec(), "entry budget"),
             (46, 8u32.to_le_bytes().to_vec(), "IFD cycle/depth/count"),
-            (18, 1u32.to_le_bytes().to_vec(), "Unsupported TIFF preview compression"),
             (30, u32::MAX.to_le_bytes().to_vec(), "JPEG range exceeds"),
             (42, (MAX_PREVIEW_BYTES as u32 + 1).to_le_bytes().to_vec(), "JPEG range exceeds"),
         ] {
@@ -1783,5 +1782,45 @@ pub(crate) mod tests {
             embedded_preview_from_source(&nef, &source, OperationClass::Preview).unwrap();
         assert_eq!(reused_bytes, bytes);
         assert_eq!(image_resource_policy::SOURCE_OPENS.with(|c| c.get()), opens_before_reuse);
+    }
+
+    #[test]
+    fn tiff_preview_treats_ifd0_orientation_zero_as_unspecified_and_allows_non_jpeg_compression_with_513_514(
+    ) {
+        let jpeg = make_test_jpeg(64, 48);
+        // Build IFD0 with:
+        // - Compression (259) = 1 (uncompressed main raw)
+        // - Orientation (274) = 0 (unspecified)
+        // - JPEGInterchangeFormat (513) -> embedded JPEG
+        // - JPEGInterchangeFormatLength (514) -> jpeg.len()
+        let entry_count = 4u16;
+        let ifd0_offset = 8u32;
+        let jpeg_offset = ifd0_offset + 2 + u32::from(entry_count) * 12 + 4;
+        let mut tiff = Vec::from(*b"II\x2a\x00");
+        tiff.extend(ifd0_offset.to_le_bytes());
+        tiff.extend(entry_count.to_le_bytes());
+
+        for (tag, typ, count, val) in [
+            (259u16, 3u16, 1u32, 1u32),
+            (274u16, 3u16, 1u32, 0u32),
+            (513u16, 4u16, 1u32, jpeg_offset),
+            (514u16, 4u16, 1u32, jpeg.len() as u32),
+        ] {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(typ.to_le_bytes());
+            tiff.extend(count.to_le_bytes());
+            tiff.extend(val.to_le_bytes());
+        }
+        tiff.extend(0u32.to_le_bytes());
+        tiff.extend(&jpeg);
+
+        let len = tiff.len() as u64;
+        let (extracted, orientation) =
+            read_tiff_preview_details(&mut Cursor::new(tiff), len, OperationClass::Preview, || {
+                Ok(())
+            })
+            .expect("IFD0 Orientation=0 and Compression=1 with 513/514 preview should succeed");
+        assert_eq!(extracted, jpeg);
+        assert_eq!(orientation, None);
     }
 }

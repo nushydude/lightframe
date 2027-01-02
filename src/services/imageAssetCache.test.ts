@@ -712,4 +712,75 @@ describe('imageAssetCache', () => {
     expect(afterRotatedId).not.toBe(afterNewSession);
     expect(convertFileSrcMock).toHaveBeenCalledTimes(3);
   });
+
+  it('retains decoded preview images with crossOrigin="anonymous" before src assignment', async () => {
+    const actualRetained = await vi.importActual<{
+      retainDecodedImage: (url: string) => HTMLImageElement | undefined;
+    }>('./retainedImage');
+    const assignmentOrder: string[] = [];
+    const OriginalImage = globalThis.Image;
+    class TrackingImage {
+      private _crossOrigin: string | null = null;
+      decoding = '';
+      decode = vi.fn().mockResolvedValue(undefined);
+      get crossOrigin() {
+        return this._crossOrigin;
+      }
+      set crossOrigin(value: string | null) {
+        this._crossOrigin = value;
+        assignmentOrder.push(`crossOrigin:${value}`);
+      }
+      set src(value: string) {
+        assignmentOrder.push(`src:${value}`);
+      }
+      removeAttribute = vi.fn();
+      onload = null;
+      onerror = null;
+    }
+
+    vi.stubGlobal('Image', TrackingImage);
+    try {
+      const handle = actualRetained.retainDecodedImage(
+        'lightframe-media://localhost/generated/previews/test.jpg'
+      );
+      expect(handle?.crossOrigin).toBe('anonymous');
+      expect(assignmentOrder).toEqual([
+        'crossOrigin:anonymous',
+        'src:lightframe-media://localhost/generated/previews/test.jpg',
+      ]);
+    } finally {
+      vi.stubGlobal('Image', OriginalImage);
+    }
+  });
+
+  it('sets crossOrigin="anonymous" before src in preloadFullAsset', async () => {
+    const { preloadFullAsset } = await loadCacheModule();
+    const assignmentOrder: string[] = [];
+    const OriginalImage = globalThis.Image;
+    class TrackingImage {
+      private _crossOrigin: string | null = null;
+      get crossOrigin() {
+        return this._crossOrigin;
+      }
+      set crossOrigin(value: string | null) {
+        this._crossOrigin = value;
+        assignmentOrder.push(`crossOrigin:${value}`);
+      }
+      set src(value: string) {
+        assignmentOrder.push(`src:${value}`);
+      }
+    }
+
+    convertFileSrcMock.mockReturnValueOnce('lightframe-media://localhost/preload-cors.jpg');
+    vi.stubGlobal('Image', TrackingImage);
+    try {
+      await preloadFullAsset('C:/images/preload-cors.jpg');
+      expect(assignmentOrder).toEqual([
+        'crossOrigin:anonymous',
+        'src:lightframe-media://localhost/preload-cors.jpg',
+      ]);
+    } finally {
+      vi.stubGlobal('Image', OriginalImage);
+    }
+  });
 });
