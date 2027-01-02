@@ -78,7 +78,7 @@ import { ContactSheetContextMenu } from './ContactSheetContextMenu';
 import { ContactSheetQuickPreview } from './ContactSheetQuickPreview';
 import { LongPressIndicator } from './LongPressIndicator';
 import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
-import { shouldUseTouchMenuPresentation } from '../services/longPress';
+import { getContextMenuPointerType, shouldUseTouchMenuPresentation } from '../services/longPress';
 import { AutoTagModeBar } from './AutoTagModeBar';
 import { BestShotModeBar } from './BestShotModeBar';
 import { DuplicateModeBar } from './DuplicateModeBar';
@@ -1729,7 +1729,10 @@ export function ContactSheet({
       x: event.clientX,
       y: event.clientY,
       result,
-      touchFriendly: shouldUseTouchMenuPresentation('contextmenu'),
+      touchFriendly: shouldUseTouchMenuPresentation(
+        'contextmenu',
+        getContextMenuPointerType(event.nativeEvent as PointerEvent)
+      ),
     });
   };
 

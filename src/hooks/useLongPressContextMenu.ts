@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import {
   CANCEL_CANVAS_DRAG_EVENT,
+  LONG_PRESS_CLICK_SUPPRESS_MS,
   LONG_PRESS_CONTEXT_MENU_SUPPRESS_MS,
   LONG_PRESS_DELAY_MS,
   LONG_PRESS_FEEDBACK_DELAY_MS,
   LONG_PRESS_MOVE_TOLERANCE_PX,
+  LONG_PRESS_PENDING_RELEASE_TIMEOUT_MS,
   hasExceededLongPressTolerance,
   isLongPressCandidatePointer,
 } from '../services/longPress';
@@ -23,6 +25,7 @@ export interface LongPressTriggerEvent<TResolved> {
 export interface UseLongPressContextMenuOptions<TResolved> {
   enabled: boolean;
   containerRef?: RefObject<HTMLElement | null>;
+  resetKey?: string | number | null;
   resolveTarget: (event: PointerEvent) => TResolved | null;
   onLongPress: (trigger: LongPressTriggerEvent<TResolved>) => void;
   delayMs?: number;
@@ -32,6 +35,7 @@ export interface UseLongPressContextMenuOptions<TResolved> {
 
 interface ActiveHold<TResolved> {
   pointerId: number;
+  hadButtonsPressed: boolean;
   startX: number;
   startY: number;
   lastX: number;
@@ -39,9 +43,225 @@ interface ActiveHold<TResolved> {
   resolved: TResolved;
 }
 
+interface PostTriggerGuard {
+  activate: (pointerId: number) => void;
+  shouldSuppressNativeContextMenu: () => boolean;
+  reset: () => void;
+}
+
+function clearTimerHandle(timer: number | null): null {
+  if (timer !== null) {
+    window.clearTimeout(timer);
+  }
+  return null;
+}
+
+function createPostTriggerGuard(): PostTriggerGuard {
+  let pendingReleasePointerId: number | null = null;
+  let suppressContextMenuUntil = 0;
+  let clickSuppressActive = false;
+  let pendingReleaseTimer: number | null = null;
+  let clickSuppressTimer: number | null = null;
+  let contextSuppressTimer: number | null = null;
+  let detachListeners: (() => void) | null = null;
+
+  const isContextMenuSuppressed = () =>
+    pendingReleasePointerId !== null || Date.now() < suppressContextMenuUntil;
+
+  const detachIfInactive = () => {
+    if (!isContextMenuSuppressed() && !clickSuppressActive) {
+      detachListeners?.();
+      detachListeners = null;
+    }
+  };
+
+  const disarmClickSuppression = () => {
+    clickSuppressActive = false;
+    clickSuppressTimer = clearTimerHandle(clickSuppressTimer);
+  };
+
+  const clearPendingRelease = () => {
+    pendingReleasePointerId = null;
+    pendingReleaseTimer = clearTimerHandle(pendingReleaseTimer);
+  };
+
+  const reset = () => {
+    clearPendingRelease();
+    disarmClickSuppression();
+    suppressContextMenuUntil = 0;
+    contextSuppressTimer = clearTimerHandle(contextSuppressTimer);
+    detachListeners?.();
+    detachListeners = null;
+  };
+
+  const scheduleContextSuppressExpiry = () => {
+    contextSuppressTimer = clearTimerHandle(contextSuppressTimer);
+    contextSuppressTimer = window.setTimeout(() => {
+      contextSuppressTimer = null;
+      detachIfInactive();
+    }, LONG_PRESS_CONTEXT_MENU_SUPPRESS_MS);
+  };
+
+  const attachListeners = () => {
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button === 2 && isContextMenuSuppressed()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (isLongPressCandidatePointer(event)) {
+        clearPendingRelease();
+        disarmClickSuppression();
+        detachIfInactive();
+      }
+    };
+
+    const handlePointerRelease = (event: PointerEvent) => {
+      if (pendingReleasePointerId === null || event.pointerId !== pendingReleasePointerId) {
+        return;
+      }
+      clearPendingRelease();
+      suppressContextMenuUntil = Date.now() + LONG_PRESS_CONTEXT_MENU_SUPPRESS_MS;
+      clickSuppressActive = true;
+      clickSuppressTimer = clearTimerHandle(clickSuppressTimer);
+      clickSuppressTimer = window.setTimeout(() => {
+        disarmClickSuppression();
+        detachIfInactive();
+      }, LONG_PRESS_CLICK_SUPPRESS_MS);
+      scheduleContextSuppressExpiry();
+    };
+
+    const handleContextMenu = (event: MouseEvent) => {
+      if (isContextMenuSuppressed()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    const handleClick = (event: MouseEvent) => {
+      if (!clickSuppressActive) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      disarmClickSuppression();
+      detachIfInactive();
+    };
+
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('pointerup', handlePointerRelease, true);
+    window.addEventListener('pointercancel', handlePointerRelease, true);
+    window.addEventListener('contextmenu', handleContextMenu, true);
+    window.addEventListener('click', handleClick, true);
+    window.addEventListener('blur', reset);
+
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('pointerup', handlePointerRelease, true);
+      window.removeEventListener('pointercancel', handlePointerRelease, true);
+      window.removeEventListener('contextmenu', handleContextMenu, true);
+      window.removeEventListener('click', handleClick, true);
+      window.removeEventListener('blur', reset);
+    };
+  };
+
+  const activate = (pointerId: number) => {
+    reset();
+    pendingReleasePointerId = pointerId;
+    suppressContextMenuUntil = Date.now() + LONG_PRESS_CONTEXT_MENU_SUPPRESS_MS;
+    pendingReleaseTimer = window.setTimeout(() => {
+      clearPendingRelease();
+      detachIfInactive();
+    }, LONG_PRESS_PENDING_RELEASE_TIMEOUT_MS);
+    scheduleContextSuppressExpiry();
+    detachListeners = attachListeners();
+  };
+
+  return {
+    activate,
+    shouldSuppressNativeContextMenu: isContextMenuSuppressed,
+    reset,
+  };
+}
+
+function attachActiveHoldListeners<TResolved>(
+  getActiveHold: () => ActiveHold<TResolved> | null,
+  moveTolerancePx: number,
+  cancelHold: () => void
+): () => void {
+  const handlePointerMove = (event: PointerEvent) => {
+    const hold = getActiveHold();
+    if (!hold || event.pointerId !== hold.pointerId) {
+      return;
+    }
+    if (hold.hadButtonsPressed && event.buttons === 0) {
+      cancelHold();
+      return;
+    }
+    hold.lastX = event.clientX;
+    hold.lastY = event.clientY;
+    if (
+      hasExceededLongPressTolerance(
+        hold.startX,
+        hold.startY,
+        event.clientX,
+        event.clientY,
+        moveTolerancePx
+      )
+    ) {
+      cancelHold();
+    }
+  };
+
+  const handlePointerEnd = (event: PointerEvent) => {
+    const hold = getActiveHold();
+    if (hold && event.pointerId === hold.pointerId) {
+      cancelHold();
+    }
+  };
+
+  const handleOtherPointerDown = (event: PointerEvent) => {
+    const hold = getActiveHold();
+    if (hold && event.pointerId !== hold.pointerId) {
+      cancelHold();
+    }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      cancelHold();
+    }
+  };
+
+  window.addEventListener('pointermove', handlePointerMove, true);
+  window.addEventListener('pointerup', handlePointerEnd, true);
+  window.addEventListener('pointercancel', handlePointerEnd, true);
+  window.addEventListener('pointerdown', handleOtherPointerDown, true);
+  window.addEventListener('dblclick', cancelHold, true);
+  window.addEventListener('scroll', cancelHold, true);
+  window.addEventListener('wheel', cancelHold, true);
+  window.addEventListener('contextmenu', cancelHold, true);
+  window.addEventListener('keydown', handleKeyDown, true);
+  window.addEventListener('blur', cancelHold);
+
+  return () => {
+    window.removeEventListener('pointermove', handlePointerMove, true);
+    window.removeEventListener('pointerup', handlePointerEnd, true);
+    window.removeEventListener('pointercancel', handlePointerEnd, true);
+    window.removeEventListener('pointerdown', handleOtherPointerDown, true);
+    window.removeEventListener('dblclick', cancelHold, true);
+    window.removeEventListener('scroll', cancelHold, true);
+    window.removeEventListener('wheel', cancelHold, true);
+    window.removeEventListener('contextmenu', cancelHold, true);
+    window.removeEventListener('keydown', handleKeyDown, true);
+    window.removeEventListener('blur', cancelHold);
+  };
+}
+
 export function useLongPressContextMenu<TResolved>({
   enabled,
   containerRef,
+  resetKey,
   resolveTarget,
   onLongPress,
   delayMs = LONG_PRESS_DELAY_MS,
@@ -51,8 +271,11 @@ export function useLongPressContextMenu<TResolved>({
   const [holdFeedback, setHoldFeedback] = useState<LongPressFeedbackState | null>(null);
   const resolveTargetRef = useRef(resolveTarget);
   const onLongPressRef = useRef(onLongPress);
-  const suppressContextMenuUntilRef = useRef(0);
-  const clearClickSuppressionRef = useRef<(() => void) | null>(null);
+  const cancelActiveHoldRef = useRef<(() => void) | null>(null);
+  const postTriggerGuardRef = useRef<PostTriggerGuard | null>(null);
+  if (postTriggerGuardRef.current === null) {
+    postTriggerGuardRef.current = createPostTriggerGuard();
+  }
 
   useEffect(() => {
     resolveTargetRef.current = resolveTarget;
@@ -62,59 +285,18 @@ export function useLongPressContextMenu<TResolved>({
     onLongPressRef.current = onLongPress;
   }, [onLongPress]);
 
+  useEffect(() => {
+    cancelActiveHoldRef.current?.();
+  }, [resetKey]);
+
   const shouldSuppressNativeContextMenu = useCallback(() => {
-    return Date.now() < suppressContextMenuUntilRef.current;
-  }, []);
-
-  const armClickSuppression = useCallback((pointerId: number) => {
-    clearClickSuppressionRef.current?.();
-
-    let clickSuppressTimer: number | null = null;
-    let suppressClickListener: ((event: MouseEvent) => void) | null = null;
-
-    const cleanup = () => {
-      window.removeEventListener('pointerup', handleRelease, true);
-      window.removeEventListener('pointercancel', cleanup, true);
-      window.removeEventListener('blur', cleanup);
-      if (suppressClickListener) {
-        window.removeEventListener('click', suppressClickListener, true);
-        suppressClickListener = null;
-      }
-      if (clickSuppressTimer !== null) {
-        window.clearTimeout(clickSuppressTimer);
-        clickSuppressTimer = null;
-      }
-      if (clearClickSuppressionRef.current === cleanup) {
-        clearClickSuppressionRef.current = null;
-      }
-    };
-
-    const handleRelease = (event: PointerEvent) => {
-      if (event.pointerId !== pointerId) {
-        return;
-      }
-      window.removeEventListener('pointerup', handleRelease, true);
-      window.removeEventListener('pointercancel', cleanup, true);
-      window.removeEventListener('blur', cleanup);
-
-      suppressClickListener = (clickEvent: MouseEvent) => {
-        clickEvent.preventDefault();
-        clickEvent.stopPropagation();
-        cleanup();
-      };
-      window.addEventListener('click', suppressClickListener, true);
-      clickSuppressTimer = window.setTimeout(cleanup, 0);
-    };
-
-    window.addEventListener('pointerup', handleRelease, true);
-    window.addEventListener('pointercancel', cleanup, true);
-    window.addEventListener('blur', cleanup);
-    clearClickSuppressionRef.current = cleanup;
+    return postTriggerGuardRef.current?.shouldSuppressNativeContextMenu() ?? false;
   }, []);
 
   useEffect(() => {
+    const postTriggerGuard = postTriggerGuardRef.current;
     if (!enabled) {
-      clearClickSuppressionRef.current?.();
+      postTriggerGuard?.reset();
       setHoldFeedback(null);
       return;
     }
@@ -125,85 +307,16 @@ export function useLongPressContextMenu<TResolved>({
     let triggerTimer: number | null = null;
     let removeHoldListeners: (() => void) | null = null;
 
-    const clearTimers = () => {
-      if (feedbackTimer !== null) {
-        window.clearTimeout(feedbackTimer);
-        feedbackTimer = null;
-      }
-      if (triggerTimer !== null) {
-        window.clearTimeout(triggerTimer);
-        triggerTimer = null;
-      }
-    };
-
     const cancelHold = () => {
       activeHold = null;
-      clearTimers();
+      feedbackTimer = clearTimerHandle(feedbackTimer);
+      triggerTimer = clearTimerHandle(triggerTimer);
       removeHoldListeners?.();
       removeHoldListeners = null;
       setHoldFeedback(null);
     };
 
-    const attachHoldListeners = () => {
-      const handlePointerMove = (event: PointerEvent) => {
-        if (!activeHold || event.pointerId !== activeHold.pointerId) {
-          return;
-        }
-        activeHold.lastX = event.clientX;
-        activeHold.lastY = event.clientY;
-        if (
-          hasExceededLongPressTolerance(
-            activeHold.startX,
-            activeHold.startY,
-            event.clientX,
-            event.clientY,
-            moveTolerancePx
-          )
-        ) {
-          cancelHold();
-        }
-      };
-
-      const handlePointerEnd = (event: PointerEvent) => {
-        if (activeHold && event.pointerId === activeHold.pointerId) {
-          cancelHold();
-        }
-      };
-
-      const handleOtherPointerDown = (event: PointerEvent) => {
-        if (activeHold && event.pointerId !== activeHold.pointerId) {
-          cancelHold();
-        }
-      };
-
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') {
-          cancelHold();
-        }
-      };
-
-      window.addEventListener('pointermove', handlePointerMove);
-      window.addEventListener('pointerup', handlePointerEnd);
-      window.addEventListener('pointercancel', handlePointerEnd);
-      window.addEventListener('pointerdown', handleOtherPointerDown);
-      window.addEventListener('scroll', cancelHold, true);
-      window.addEventListener('wheel', cancelHold);
-      window.addEventListener('blur', cancelHold);
-      window.addEventListener('contextmenu', cancelHold);
-      window.addEventListener('keydown', handleKeyDown);
-
-      removeHoldListeners = () => {
-        window.removeEventListener('pointermove', handlePointerMove);
-        window.removeEventListener('pointerup', handlePointerEnd);
-        window.removeEventListener('pointercancel', handlePointerEnd);
-        window.removeEventListener('pointerdown', handleOtherPointerDown);
-        window.removeEventListener('scroll', cancelHold, true);
-        window.removeEventListener('wheel', cancelHold);
-        window.removeEventListener('blur', cancelHold);
-        window.removeEventListener('contextmenu', cancelHold);
-        window.removeEventListener('keydown', handleKeyDown);
-      };
-    };
+    cancelActiveHoldRef.current = cancelHold;
 
     const handlePointerDown = (event: Event) => {
       const pointerEvent = event as PointerEvent;
@@ -225,13 +338,18 @@ export function useLongPressContextMenu<TResolved>({
       cancelHold();
       activeHold = {
         pointerId: pointerEvent.pointerId,
+        hadButtonsPressed: pointerEvent.buttons > 0,
         startX: pointerEvent.clientX,
         startY: pointerEvent.clientY,
         lastX: pointerEvent.clientX,
         lastY: pointerEvent.clientY,
         resolved,
       };
-      attachHoldListeners();
+      removeHoldListeners = attachActiveHoldListeners(
+        () => activeHold,
+        moveTolerancePx,
+        cancelHold
+      );
 
       feedbackTimer = window.setTimeout(() => {
         if (activeHold) {
@@ -245,8 +363,7 @@ export function useLongPressContextMenu<TResolved>({
         }
         const triggered = activeHold;
         cancelHold();
-        suppressContextMenuUntilRef.current = Date.now() + LONG_PRESS_CONTEXT_MENU_SUPPRESS_MS;
-        armClickSuppression(triggered.pointerId);
+        postTriggerGuard?.activate(triggered.pointerId);
         window.dispatchEvent(new CustomEvent(CANCEL_CANVAS_DRAG_EVENT));
         onLongPressRef.current({
           x: triggered.lastX,
@@ -259,10 +376,13 @@ export function useLongPressContextMenu<TResolved>({
     targetNode.addEventListener('pointerdown', handlePointerDown);
     return () => {
       targetNode.removeEventListener('pointerdown', handlePointerDown);
+      if (cancelActiveHoldRef.current === cancelHold) {
+        cancelActiveHoldRef.current = null;
+      }
       cancelHold();
-      clearClickSuppressionRef.current?.();
+      postTriggerGuard?.reset();
     };
-  }, [armClickSuppression, containerRef, delayMs, enabled, feedbackDelayMs, moveTolerancePx]);
+  }, [containerRef, delayMs, enabled, feedbackDelayMs, moveTolerancePx]);
 
   return { holdFeedback, shouldSuppressNativeContextMenu };
 }

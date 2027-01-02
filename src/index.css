@@ -1262,6 +1262,7 @@ body,
   justify-content: center;
   background: var(--bg-primary);
   cursor: default;
+  touch-action: manipulation;
   -webkit-touch-callout: none;
   user-select: none;
 }
@@ -3931,6 +3932,7 @@ body,
   inset: 0;
   z-index: calc(var(--z-controls) + 3);
   background: rgba(0, 0, 0, 0.36);
+  touch-action: manipulation;
 }
 
 [data-theme='light'] .context-menu-backdrop {
@@ -3943,6 +3945,7 @@ body,
   max-height: calc(100vh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
+  touch-action: manipulation;
   padding: 12px;
   gap: 10px;
   border-radius: var(--radius-lg);

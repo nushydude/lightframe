@@ -64,6 +64,7 @@ import { useLongPressContextMenu } from '../hooks/useLongPressContextMenu';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import {
   extractFileNameFromPath,
+  getContextMenuPointerType,
   shouldUseTouchMenuPresentation,
   type ContextMenuTrigger,
 } from '../services/longPress';
@@ -945,14 +946,14 @@ export function ViewerChrome({
   }, []);
 
   const openContextMenu = useCallback(
-    (x: number, y: number, path: string, trigger: ContextMenuTrigger) => {
+    (x: number, y: number, path: string, trigger: ContextMenuTrigger, pointerType?: string) => {
       closeOverflowMenus();
       setContextMenu({
         x,
         y,
         open: true,
         path,
-        touchFriendly: shouldUseTouchMenuPresentation(trigger),
+        touchFriendly: shouldUseTouchMenuPresentation(trigger, pointerType),
       });
     },
     [closeOverflowMenus]
@@ -996,6 +997,7 @@ export function ViewerChrome({
   const { holdFeedback: longPressFeedback, shouldSuppressNativeContextMenu } =
     useLongPressContextMenu({
       enabled: Boolean(currentImagePath) && viewMode === 'viewer' && !isCropMode,
+      resetKey: currentImagePath,
       resolveTarget: resolveLongPressTarget,
       onLongPress: handleLongPress,
     });
@@ -1107,7 +1109,8 @@ export function ViewerChrome({
         event.clientX,
         event.clientY,
         thumbnailPath || currentImagePath,
-        'contextmenu'
+        'contextmenu',
+        getContextMenuPointerType(event as PointerEvent)
       );
     };
 
