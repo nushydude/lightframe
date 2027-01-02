@@ -965,6 +965,11 @@ pub(crate) fn get_animation_frame_for_path_with_generation(
 }
 
 #[cfg(test)]
+pub(crate) fn lock_decoder_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    tests::CACHE_OBSERVATION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::media_executor::{MediaExecutor, MediaRequest, Priority};
@@ -1149,7 +1154,7 @@ mod tests {
         assert_eq!(test_decoded_frame_count(&gif_path), 0);
     }
 
-    static CACHE_OBSERVATION_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static CACHE_OBSERVATION_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn webp_inspection_and_frame_extraction_work_without_decoding_pixels() {

@@ -1,28 +1,133 @@
 use crate::atomic_file::write_text_file_atomically;
 use crate::authority::contained;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const MAX_XMP_SIDECAR_BYTES: u64 = 2 * 1024 * 1024;
 const XMP_NAMESPACE: &str = "http://ns.adobe.com/xap/1.0/";
 
-fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
+static XMP_PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+#[cfg(windows)]
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+#[cfg(windows)]
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+#[cfg(windows)]
+const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+
+#[cfg(windows)]
+fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
+    // Allow OneDrive / Windows Cloud Files placeholders (`IO_REPARSE_TAG_CLOUD*` and
+    // `IO_REPARSE_TAG_ONEDRIVE`). Strictly reject symlinks (`0xA000000C`), directory junctions /
+    // mount points (`0xA0000003`), and all unknown/non-cloud reparse tags (fail closed).
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+#[cfg(windows)]
+fn reparse_tag_for_path(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    };
+
+    let absolute = std::path::absolute(path).ok()?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    // `FindFirstFileW` fails when a directory path has a trailing backslash.
+    while wide.len() > 3 && wide.last() == Some(&(b'\\' as u16)) {
+        wide.pop();
+    }
+    let verbatim_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let device_prefix = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    let unc_prefix = [b'\\' as u16, b'\\' as u16];
+    let mut encoded = if wide.starts_with(&verbatim_prefix) || wide.starts_with(&device_prefix) {
+        wide
+    } else if wide.starts_with(&unc_prefix) {
+        "\\\\?\\UNC\\".encode_utf16().chain(wide.into_iter().skip(2)).collect()
+    } else {
+        "\\\\?\\".encode_utf16().chain(wide).collect()
+    };
+    encoded.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `encoded` is a null-terminated UTF-16 path and `data` is a valid out-pointer.
+    let handle = unsafe { FindFirstFileW(PCWSTR(encoded.as_ptr()), &mut data) }.ok()?;
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `handle` is a valid search handle returned by `FindFirstFileW`.
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return None;
+    }
+    Some(data.dwReserved0)
+}
+
+fn is_disallowed_reparse_or_symlink(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x400 != 0)
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return false;
+        }
+        !reparse_tag_for_path(path).is_some_and(is_allowed_cloud_reparse_tag)
     }
     #[cfg(not(windows))]
     {
+        let _ = path;
         metadata.file_type().is_symlink()
     }
+}
+
+fn acquire_xmp_path_mutex(key: &Path) -> Arc<Mutex<()>> {
+    let table = XMP_PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() >= 64 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+fn with_xmp_path_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let key = crate::authority::path_key(path);
+    let path_mutex = acquire_xmp_path_mutex(&key);
+    let guard = path_mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = operation();
+    drop(guard);
+
+    if let Some(table) = XMP_PATH_LOCKS.get() {
+        let mut map = table.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Arc::strong_count(&path_mutex) == 1
+            && map.get(&key).is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&path_mutex)))
+        {
+            map.remove(&key);
+        }
+    }
+    result
 }
 
 fn validate_existing_sidecar(canonical_root: &Path, candidate: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(candidate)
         .map_err(|error| format!("Failed to inspect XMP sidecar: {error}"))?;
-    if is_reparse_or_symlink(&meta) {
+    if is_disallowed_reparse_or_symlink(candidate, &meta) {
         return Err("XMP sidecar symlink or reparse point is not allowed".to_string());
     }
     let resolved = dunce::canonicalize(candidate)
@@ -72,7 +177,7 @@ pub(crate) fn resolve_existing_sidecar_for_read(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Failed to inspect image directory: {error}")),
     };
-    if is_reparse_or_symlink(&parent_meta) {
+    if is_disallowed_reparse_or_symlink(parent, &parent_meta) {
         return Err("Image directory symlink or reparse point is not allowed".to_string());
     }
     let canonical_parent = dunce::canonicalize(parent)
@@ -84,7 +189,7 @@ pub(crate) fn resolve_existing_sidecar_for_read(
     for candidate in candidate_sidecar_paths(&canonical_parent, image_path)? {
         match fs::symlink_metadata(&candidate) {
             Ok(meta) => {
-                if is_reparse_or_symlink(&meta) {
+                if is_disallowed_reparse_or_symlink(&candidate, &meta) {
                     return Err("XMP sidecar symlink or reparse point is not allowed".to_string());
                 }
                 if !meta.is_file() {
@@ -105,15 +210,15 @@ pub(crate) fn resolve_existing_sidecar_for_read(
     Ok(None)
 }
 
-fn resolve_target_sidecar_path(
+fn resolve_authorized_parent(
     canonical_root: &Path,
     image_path: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     let parent =
         image_path.parent().ok_or_else(|| "Image path must have a parent directory".to_string())?;
     let parent_meta = fs::symlink_metadata(parent)
         .map_err(|error| format!("Failed to inspect image directory: {error}"))?;
-    if is_reparse_or_symlink(&parent_meta) {
+    if is_disallowed_reparse_or_symlink(parent, &parent_meta) {
         return Err("Image directory symlink or reparse point is not allowed".to_string());
     }
     let canonical_parent = dunce::canonicalize(parent)
@@ -121,21 +226,26 @@ fn resolve_target_sidecar_path(
     if !contained(canonical_root, &canonical_parent) {
         return Err("Image directory escapes authorized folder".to_string());
     }
+    let stem = image_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Image file stem is invalid".to_string())?
+        .to_string();
 
-    let candidates = candidate_sidecar_paths(&canonical_parent, image_path)?;
+    Ok((canonical_parent, stem))
+}
+
+fn discover_target_sidecar_path(
+    canonical_parent: &Path,
+    image_path: &Path,
+    stem: &str,
+) -> Result<PathBuf, String> {
+    let candidates = candidate_sidecar_paths(canonical_parent, image_path)?;
     let target = candidates
         .iter()
         .find(|candidate| fs::symlink_metadata(candidate).is_ok())
         .cloned()
-        .unwrap_or_else(|| {
-            let stem = image_path.file_stem().and_then(|value| value.to_str()).unwrap_or_default();
-            canonical_parent.join(format!("{stem}.xmp"))
-        });
-
-    if fs::symlink_metadata(&target).is_ok() {
-        validate_existing_sidecar(canonical_root, &target)?;
-    }
-
+        .unwrap_or_else(|| canonical_parent.join(format!("{stem}.xmp")));
     Ok(target)
 }
 
@@ -551,10 +661,19 @@ pub fn upsert_xmp_curation_sidecar(
         return Err("Session root is not a directory".to_string());
     }
 
-    let target = resolve_target_sidecar_path(&canonical_root, image_path)?;
-    let existing = if target.exists() { Some(read_bounded_xmp(&target)?) } else { None };
-    let updated = upsert_xmp_document(existing.as_deref(), rating, favorite)?;
-    write_text_file_atomically(&target, &updated, "xmp-sidecar")
+    let (canonical_parent, stem) = resolve_authorized_parent(&canonical_root, image_path)?;
+    let lock_target = canonical_parent.join(&stem);
+    with_xmp_path_lock(&lock_target, || {
+        let target = discover_target_sidecar_path(&canonical_parent, image_path, &stem)?;
+        let existing = if fs::symlink_metadata(&target).is_ok() {
+            validate_existing_sidecar(&canonical_root, &target)?;
+            Some(read_bounded_xmp(&target)?)
+        } else {
+            None
+        };
+        let updated = upsert_xmp_document(existing.as_deref(), rating, favorite)?;
+        write_text_file_atomically(&target, &updated, "xmp-sidecar")
+    })
 }
 
 #[cfg(test)]
@@ -815,5 +934,147 @@ mod tests {
             updated.contains("<xmp:Label>Favorite</xmp:Label>"),
             "nested pantry label must be preserved, got:\n{updated}"
         );
+    }
+
+    #[test]
+    fn xmp_sidecar_serializes_concurrent_writes_to_same_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let photo = root.join("burst.jpg");
+        fs::write(&photo, b"jpg").unwrap();
+        let sidecar = root.join("burst.xmp");
+        fs::write(
+            &sidecar,
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+      xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+      xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+      crs:Exposure2012="+0.75"
+      xmp:Rating="0"/>
+  </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for worker in 0..8_u8 {
+            let root = root.clone();
+            let photo = photo.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for step in 0..6_u8 {
+                    let rating = (worker + step) % 6;
+                    let favorite = (worker + step) % 2 == 0;
+                    upsert_xmp_curation_sidecar(&root, &photo, rating, favorite)?;
+                }
+                Ok::<(), String>(())
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+
+        let final_content = fs::read_to_string(&sidecar).unwrap();
+        assert!(final_content.contains("crs:Exposure2012=\"+0.75\""), "got:\n{final_content}");
+        assert!(final_content.contains("xmp:Rating=\""), "got:\n{final_content}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn xmp_sidecar_serializes_concurrent_writes_to_existing_filename_dot_xmp() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let photo = root.join("burst.jpg");
+        fs::write(&photo, b"jpg").unwrap();
+        let full_sidecar = root.join("burst.jpg.xmp");
+        fs::write(
+            &full_sidecar,
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+      xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+      xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+      crs:Exposure2012="+1.25"
+      xmp:Rating="0"/>
+  </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for worker in 0..8_u8 {
+            let root = root.clone();
+            let photo = photo.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for step in 0..8_u8 {
+                    let rating = (worker + step) % 6;
+                    let favorite = (worker + step) % 2 == 0;
+                    upsert_xmp_curation_sidecar(&root, &photo, rating, favorite)?;
+                }
+                Ok::<(), String>(())
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+
+        let final_content = fs::read_to_string(&full_sidecar).unwrap();
+        assert!(final_content.contains("crs:Exposure2012=\"+1.25\""), "got:\n{final_content}");
+        assert!(final_content.contains("xmp:Rating=\""), "got:\n{final_content}");
+        assert!(
+            !root.join("burst.xmp").exists(),
+            "concurrent writes must not create a duplicate stem .xmp sidecar"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cloud_reparse_tag_allowlist_accepts_onedrive_and_rejects_symlinks_and_junctions() {
+        assert!(is_allowed_cloud_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(is_allowed_cloud_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+        assert!(is_allowed_cloud_reparse_tag(0x9000_F01A)); // IO_REPARSE_TAG_CLOUD_F
+        assert!(is_allowed_cloud_reparse_tag(0x8000_0021)); // IO_REPARSE_TAG_ONEDRIVE
+
+        assert!(!is_allowed_cloud_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_allowed_cloud_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_allowed_cloud_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+        assert!(!is_allowed_cloud_reparse_tag(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn xmp_sidecar_rejects_windows_directory_junction() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let junction = root.path().join("linked-folder");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let photo = junction.join("shot.jpg");
+        fs::write(outside.path().join("shot.jpg"), b"jpg").unwrap();
+
+        let err = upsert_xmp_curation_sidecar(root.path(), &photo, 5, true).unwrap_err();
+        assert!(err.contains("reparse point"), "unexpected error: {err}");
+        let read_err = resolve_existing_sidecar_for_read(&photo).unwrap_err();
+        assert!(read_err.contains("reparse point"), "unexpected read error: {read_err}");
     }
 }

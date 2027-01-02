@@ -4,10 +4,14 @@
 //! BPE merge loop, `<|startoftext|>` / `<|endoftext|>` framing, truncation to 77 tokens,
 //! and `input_ids` + `attention_mask` generation.
 
+use super::similarity::current_ai_cache_generation;
+use crate::path_normalization::normalize_path_for_key;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 pub const CLIP_MAX_CONTEXT_LENGTH: usize = 77;
 pub const CLIP_BOS_TOKEN_ID: u32 = 49406;
@@ -51,9 +55,87 @@ struct BpeModelJson {
     merges: Vec<MergeEntryJson>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    path_key: String,
+    size_bytes: u64,
+    mtime_nanos: u128,
+}
+
+pub(crate) fn file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to inspect AI artifact '{}': {e}", path.display()))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok(FileFingerprint {
+        path_key: normalize_path_for_key(path),
+        size_bytes: meta.len(),
+        mtime_nanos,
+    })
+}
+
+struct CachedTokenizer {
+    fingerprint: FileFingerprint,
+    generation: u64,
+    tokenizer: Arc<ClipTokenizer>,
+}
+
+static TOKENIZER_CACHE: OnceLock<Mutex<Option<CachedTokenizer>>> = OnceLock::new();
+
+fn tokenizer_cache() -> &'static Mutex<Option<CachedTokenizer>> {
+    TOKENIZER_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the in-memory cached CLIP tokenizer (called on idle trim and model deletion).
+pub fn clear_cached_tokenizer() {
+    if let Ok(mut guard) = tokenizer_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn load_cached_tokenizer_with_loader(
+    path: &Path,
+    loader: impl FnOnce(&Path) -> Result<ClipTokenizer, String>,
+) -> Result<Arc<ClipTokenizer>, String> {
+    let fp = file_fingerprint(path)?;
+    let generation = current_ai_cache_generation();
+    {
+        let guard = tokenizer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.generation == generation && cached.fingerprint == fp {
+                return Ok(Arc::clone(&cached.tokenizer));
+            }
+        }
+    }
+
+    let loaded = Arc::new(loader(path)?);
+    if current_ai_cache_generation() == generation {
+        let mut guard = tokenizer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if current_ai_cache_generation() == generation {
+            *guard = Some(CachedTokenizer {
+                fingerprint: fp,
+                generation,
+                tokenizer: Arc::clone(&loaded),
+            });
+        }
+    }
+    Ok(loaded)
+}
+
+/// Loads `ClipTokenizer` from disk or returns the cached instance when the file fingerprint
+/// and AI cache generation match.
+pub fn load_cached_tokenizer(path: &Path) -> Result<Arc<ClipTokenizer>, String> {
+    load_cached_tokenizer_with_loader(path, ClipTokenizer::from_file)
+}
+
 pub struct ClipTokenizer {
     vocab: HashMap<String, u32>,
-    merges: HashMap<(String, String), usize>,
+    /// Two-level merge rank lookup keyed by `(first -> second -> rank)` so pair lookups
+    /// take `&str` slices with zero heap allocations.
+    merges: HashMap<String, HashMap<String, usize>>,
     byte_encoder: [char; 256],
     bos_token_id: u32,
     eos_token_id: u32,
@@ -76,9 +158,9 @@ impl ClipTokenizer {
             return Err("CLIP tokenizer vocabulary is empty".to_string());
         }
 
-        let mut merges = HashMap::with_capacity(parsed.model.merges.len());
+        let mut merges: HashMap<String, HashMap<String, usize>> = HashMap::new();
         for (rank, entry) in parsed.model.merges.into_iter().enumerate() {
-            let pair = match entry {
+            let (left, right) = match entry {
                 MergeEntryJson::SpaceSeparated(line) => {
                     let Some((left, right)) = line.split_once(' ') else {
                         continue;
@@ -87,7 +169,7 @@ impl ClipTokenizer {
                 }
                 MergeEntryJson::Pair(left, right) => (left, right),
             };
-            merges.entry(pair).or_insert(rank);
+            merges.entry(left).or_default().entry(right).or_insert(rank);
         }
 
         let added_bos = parsed
@@ -128,6 +210,8 @@ impl ClipTokenizer {
     }
 
     /// Encodes a natural-language query into fixed-length (77) CLIP `input_ids` and `attention_mask`.
+    /// Literal `<|startoftext|>` / `<|endoftext|>` sequences inside user text are tokenized as
+    /// ordinary text and never emitted as special BOS/EOS control tokens that would truncate pooling.
     pub fn encode(&self, text: &str) -> ClipEncodedText {
         let normalized = normalize_clip_text(text);
         let pre_tokens = pre_tokenize_clip(&normalized);
@@ -137,27 +221,17 @@ impl ClipTokenizer {
         token_ids.push(i64::from(self.bos_token_id));
 
         'outer: for token in pre_tokens {
-            if token == BOS_TOKEN_STR {
-                if token_ids.len() > max_content_tokens {
-                    break;
-                }
-                token_ids.push(i64::from(self.bos_token_id));
-                continue;
-            }
-            if token == EOS_TOKEN_STR {
-                if token_ids.len() > max_content_tokens {
-                    break;
-                }
-                token_ids.push(i64::from(self.eos_token_id));
-                continue;
-            }
-
             let pieces = self.bpe_word(&token);
             for piece in pieces {
                 if token_ids.len() > max_content_tokens {
                     break 'outer;
                 }
                 let id = self.vocab.get(&piece).copied().unwrap_or(self.unk_token_id);
+                // Never emit BOS/EOS control IDs inside content tokens so CLIP's argmax EOS
+                // pooling always lands on the true trailing EOS token.
+                if id == self.bos_token_id || id == self.eos_token_id {
+                    continue;
+                }
                 token_ids.push(i64::from(id));
             }
         }
@@ -177,11 +251,20 @@ impl ClipTokenizer {
         ClipEncodedText { input_ids: token_ids, attention_mask }
     }
 
+    #[inline]
+    fn merge_rank(&self, left: &str, right: &str) -> Option<usize> {
+        self.merges.get(left).and_then(|inner| inner.get(right)).copied()
+    }
+
     fn bpe_word(&self, word: &str) -> Vec<String> {
         let mut symbols: Vec<String> = word
             .as_bytes()
             .iter()
-            .map(|&b| self.byte_encoder[usize::from(b)].to_string())
+            .map(|&b| {
+                let mut s = String::with_capacity(4);
+                s.push(self.byte_encoder[usize::from(b)]);
+                s
+            })
             .collect();
 
         if symbols.is_empty() {
@@ -192,39 +275,44 @@ impl ClipTokenizer {
             last.push_str(&self.end_of_word_suffix);
         }
 
+        let mut next_symbols: Vec<String> = Vec::with_capacity(symbols.len());
+
         while symbols.len() > 1 {
             let mut best_rank: Option<usize> = None;
-            let mut best_pair: Option<(String, String)> = None;
+            let mut best_pos: Option<usize> = None;
 
-            for pair in symbols.windows(2) {
-                let candidate = (pair[0].clone(), pair[1].clone());
-                if let Some(&rank) = self.merges.get(&candidate) {
+            for (pos, pair) in symbols.windows(2).enumerate() {
+                if let Some(rank) = self.merge_rank(&pair[0], &pair[1]) {
                     if best_rank.is_none_or(|current| rank < current) {
                         best_rank = Some(rank);
-                        best_pair = Some(candidate);
+                        best_pos = Some(pos);
                     }
                 }
             }
 
-            let Some((first, second)) = best_pair else {
+            let Some(pos) = best_pos else {
                 break;
             };
 
-            let mut merged = Vec::with_capacity(symbols.len());
-            let mut i = 0;
-            while i < symbols.len() {
-                if i + 1 < symbols.len() && symbols[i] == first && symbols[i + 1] == second {
-                    let mut combined = String::with_capacity(first.len() + second.len());
-                    combined.push_str(&first);
-                    combined.push_str(&second);
-                    merged.push(combined);
-                    i += 2;
-                } else {
-                    merged.push(symbols[i].clone());
-                    i += 1;
+            let first = symbols[pos].clone();
+            let second = symbols[pos + 1].clone();
+
+            next_symbols.clear();
+            let mut drain = symbols.drain(..);
+            while let Some(mut current) = drain.next() {
+                if current == first {
+                    if let Some(next) = drain.as_slice().first() {
+                        if next == &second {
+                            if let Some(consumed_next) = drain.next() {
+                                current.push_str(&consumed_next);
+                            }
+                        }
+                    }
                 }
+                next_symbols.push(current);
             }
-            symbols = merged;
+            drop(drain);
+            std::mem::swap(&mut symbols, &mut next_symbols);
         }
 
         symbols
@@ -281,8 +369,10 @@ pub fn normalize_clip_text(input: &str) -> String {
     collapsed
 }
 
-/// Pre-tokenizes normalized text using OpenAI CLIP's exact regex rules:
-/// `<|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`
+/// Pre-tokenizes normalized text using OpenAI CLIP's word/contraction/digit/punctuation rules:
+/// `'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`
+/// Literal `<|startoftext|>` / `<|endoftext|>` strings in user input are deliberately treated
+/// as ordinary text rather than control tokens.
 pub fn pre_tokenize_clip(text: &str) -> Vec<String> {
     const CONTRACTIONS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
     let mut tokens = Vec::new();
@@ -296,17 +386,6 @@ pub fn pre_tokenize_clip(text: &str) -> Vec<String> {
 
         if first.is_whitespace() {
             rest = &rest[first.len_utf8()..];
-            continue;
-        }
-
-        if rest.starts_with(BOS_TOKEN_STR) {
-            tokens.push(BOS_TOKEN_STR.to_string());
-            rest = &rest[BOS_TOKEN_STR.len()..];
-            continue;
-        }
-        if rest.starts_with(EOS_TOKEN_STR) {
-            tokens.push(EOS_TOKEN_STR.to_string());
-            rest = &rest[EOS_TOKEN_STR.len()..];
             continue;
         }
 
@@ -347,6 +426,7 @@ pub fn pre_tokenize_clip(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     fn sample_tokenizer_json() -> &'static str {
         r#"{
@@ -375,6 +455,10 @@ mod tests {
                     "'s</w>": 23,
                     "2</w>": 24,
                     "0</w>": 25,
+                    "<": 26,
+                    "|</w>": 27,
+                    "|": 28,
+                    "></w>": 29,
                     "<|startoftext|>": 49406,
                     "<|endoftext|>": 49407
                 },
@@ -411,6 +495,29 @@ mod tests {
     }
 
     #[test]
+    fn literal_special_tokens_do_not_truncate_or_inject_control_ids() {
+        let pre = pre_tokenize_clip("dog <|endoftext|> <|startoftext|> cat");
+        assert!(!pre.iter().any(|t| t == EOS_TOKEN_STR || t == BOS_TOKEN_STR));
+
+        let tokenizer = ClipTokenizer::from_json_str(sample_tokenizer_json()).unwrap();
+        let encoded = tokenizer.encode("dog <|endoftext|> <|startoftext|> cat");
+
+        assert_eq!(encoded.input_ids[0], i64::from(CLIP_BOS_TOKEN_ID));
+        // Find the first EOS token — "cat" (20) must appear strictly BEFORE the first EOS!
+        let first_eos = encoded
+            .input_ids
+            .iter()
+            .position(|&id| id == i64::from(CLIP_EOS_TOKEN_ID))
+            .expect("trailing EOS must be present");
+        let dog_pos = encoded.input_ids.iter().position(|&id| id == 15).expect("dog token");
+        let cat_pos = encoded.input_ids.iter().position(|&id| id == 20).expect("cat token");
+        assert!(dog_pos > 0 && dog_pos < first_eos);
+        assert!(cat_pos > dog_pos && cat_pos < first_eos);
+        // No embedded BOS token inside content slice.
+        assert!(!encoded.input_ids[1..first_eos].contains(&i64::from(CLIP_BOS_TOKEN_ID)));
+    }
+
+    #[test]
     fn encodes_with_bpe_merges_bos_eos_and_attention_mask() {
         let tokenizer = ClipTokenizer::from_json_str(sample_tokenizer_json()).unwrap();
         let encoded = tokenizer.encode("  DOG's  20 cat ");
@@ -436,5 +543,47 @@ mod tests {
         assert_eq!(encoded.input_ids[CLIP_MAX_CONTEXT_LENGTH - 1], 49407);
         assert!(encoded.input_ids[1..CLIP_MAX_CONTEXT_LENGTH - 1].iter().all(|&id| id == 15));
         assert!(encoded.attention_mask.iter().all(|&m| m == 1));
+    }
+
+    #[test]
+    fn cached_tokenizer_reuses_instance_and_clears_on_trim() {
+        let _lock = crate::ai::ai_cache_test_lock();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("clip_tokenizer.json");
+        fs::write(&path, sample_tokenizer_json()).unwrap();
+
+        clear_cached_tokenizer();
+        let first = load_cached_tokenizer(&path).expect("first load");
+        let second = load_cached_tokenizer(&path).expect("cached load");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        clear_cached_tokenizer();
+        let third = load_cached_tokenizer(&path).expect("reload after clear");
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn in_flight_tokenizer_load_does_not_repopulate_cache_after_trim() {
+        let _lock = crate::ai::ai_cache_test_lock();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("clip_tokenizer.json");
+        fs::write(&path, sample_tokenizer_json()).unwrap();
+
+        crate::ai::trim_idle_ai_caches();
+        let first = load_cached_tokenizer_with_loader(&path, |p| {
+            // Simulate concurrent `trim_idle_ai_caches()` / `delete_ai_models()` while parsing.
+            crate::ai::trim_idle_ai_caches();
+            ClipTokenizer::from_file(p)
+        })
+        .expect("in-flight load should still succeed");
+
+        // Because the cache generation changed mid-parse, the cache must NOT hold `first`;
+        // the subsequent call must reload a distinct `Arc`.
+        let second = load_cached_tokenizer(&path).expect("reload after mid-parse trim");
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        // Now that no trim intervened, a third call hits the freshly populated cache.
+        let third = load_cached_tokenizer(&path).expect("cached hit after reload");
+        assert!(Arc::ptr_eq(&second, &third));
     }
 }

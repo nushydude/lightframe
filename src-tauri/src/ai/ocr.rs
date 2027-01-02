@@ -11,6 +11,42 @@ use std::path::{Path, PathBuf};
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const MAX_OCR_IMAGE_DIMENSION: u32 = 4096;
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLIPBOARD_RETRY_ATTEMPTS: usize = 6;
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLIPBOARD_RETRY_BASE_DELAY_MS: u64 = 25;
+
+/// Executes a clipboard copy operation with bounded linear backoff retry to survive transient
+/// Windows clipboard contention (`OpenClipboard` held briefly by another process), while
+/// aborting immediately on cooperative cancellation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copy_with_bounded_retry<E: std::fmt::Display>(
+    max_attempts: usize,
+    base_delay: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+    mut attempt_copy: impl FnMut() -> Result<(), E>,
+) -> Result<(), String> {
+    let attempts = max_attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        if is_cancelled() {
+            return Err("AI_JOB_CANCELLED".to_string());
+        }
+        match attempt_copy() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_error = err.to_string();
+                if attempt + 1 < attempts {
+                    let delay = base_delay.saturating_mul((attempt + 1) as u32);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
 
 /// Decodes a bounded JPEG buffer (from RAW preview or Windows WIC) under `image_resource_policy`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -402,16 +438,28 @@ fn run_extract_text_windows(
     }
 
     if !formatted.is_empty() {
-        let mut clipboard = match arboard::Clipboard::new() {
-            Ok(clipboard) => clipboard,
-            Err(err) => {
-                handle.finish_failed(format!("Failed to access clipboard: {err}"));
+        let copy_res = copy_with_bounded_retry(
+            CLIPBOARD_RETRY_ATTEMPTS,
+            Duration::from_millis(CLIPBOARD_RETRY_BASE_DELAY_MS),
+            || handle.is_cancelled(),
+            || -> Result<(), String> {
+                let mut clipboard = arboard::Clipboard::new()
+                    .map_err(|err| format!("Failed to access clipboard: {err}"))?;
+                clipboard
+                    .set_text(formatted.clone())
+                    .map_err(|err| format!("Failed to copy extracted text to clipboard: {err}"))
+            },
+        );
+        match copy_res {
+            Ok(()) => {}
+            Err(err) if err == "AI_JOB_CANCELLED" => {
+                handle.finish_cancelled(Some("Text extraction cancelled".to_string()));
                 return;
             }
-        };
-        if let Err(err) = clipboard.set_text(formatted.clone()) {
-            handle.finish_failed(format!("Failed to copy extracted text to clipboard: {err}"));
-            return;
+            Err(err) => {
+                handle.finish_failed(err);
+                return;
+            }
         }
     }
 
@@ -635,6 +683,61 @@ mod tests {
             err.contains("limits") || err.contains("dimension") || err.contains("exceeds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn copy_with_bounded_retry_recovers_from_transient_busy_and_honors_cancellation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Succeeds after 2 transient clipboard-busy errors.
+        let attempts = AtomicUsize::new(0);
+        let ok = copy_with_bounded_retry(
+            5,
+            Duration::ZERO,
+            || false,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Err("ClipboardOccupied")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Exhausts bounded retries cleanly.
+        let exhausted_attempts = AtomicUsize::new(0);
+        let err = copy_with_bounded_retry(
+            3,
+            Duration::ZERO,
+            || false,
+            || {
+                exhausted_attempts.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>("ClipboardOccupied")
+            },
+        )
+        .expect_err("should fail after max attempts");
+        assert_eq!(exhausted_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(err, "ClipboardOccupied");
+
+        // Stops immediately when cancelled.
+        let cancel = AtomicBool::new(true);
+        let cancel_attempts = AtomicUsize::new(0);
+        let cancel_err = copy_with_bounded_retry(
+            5,
+            Duration::ZERO,
+            || cancel.load(Ordering::SeqCst),
+            || {
+                cancel_attempts.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &str>(())
+            },
+        )
+        .expect_err("cancelled retry must abort immediately");
+        assert_eq!(cancel_err, "AI_JOB_CANCELLED");
+        assert_eq!(cancel_attempts.load(Ordering::SeqCst), 0);
     }
 
     fn crc32_ieee(data: &[u8]) -> u32 {

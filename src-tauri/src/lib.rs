@@ -77,10 +77,9 @@ async fn update_recent_folders_jump_list(
     {
         return Ok(Vec::new());
     }
-    let Some(recent_folders) = authority::history::jump_list_entries(&app, recent_folders)? else {
-        return Ok(Vec::new());
-    };
     tauri::async_runtime::spawn_blocking(move || {
+        let recent_folders =
+            authority::history::jump_list_entries(&app, recent_folders)?.unwrap_or_default();
         windows_jump_list::update_recent_folders_jump_list(recent_folders)
     })
     .await
@@ -162,6 +161,7 @@ pub fn run() {
                 {
                     ai_jobs.cancel_all_jobs();
                 }
+                ai::trim_idle_ai_caches();
                 if let Some(executor) =
                     window.app_handle().try_state::<media_executor::MediaExecutor>()
                 {
@@ -277,6 +277,7 @@ pub fn run() {
                 if let Some(ai_jobs) = app.try_state::<ai::job_manager::AiJobManager>() {
                     ai_jobs.cancel_all_jobs();
                 }
+                ai::trim_idle_ai_caches();
                 app.state::<media_executor::MediaExecutor>().shutdown();
                 folder_watcher::signal_unwatch_active_folder();
                 app.state::<authority::Authority>().begin_revoke_window("main");

@@ -4068,7 +4068,8 @@ mod tests {
     #[test]
     fn cache_epoch_survives_first_directory_creation_and_changes_on_clear() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("previews");
+        let canonical_dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = canonical_dir.join("previews");
         let first = CacheGeneration::capture(&root).unwrap();
         fs::create_dir_all(&root).unwrap();
         let created = CacheGeneration::capture(&root).unwrap();
@@ -5040,6 +5041,7 @@ mod tests {
             .iter()
             .any(|bucket| bucket.scope == "tempFallback" && bucket.file_count == 1));
 
+        let _anim_lock = crate::animation::lock_decoder_cache_for_test();
         let after = clear_generated_cache(&cache_root, GeneratedCacheClearScope::All).unwrap();
         assert_eq!(after.total_file_count, 0);
         assert_eq!(after.total_size_bytes, 0);
@@ -5274,6 +5276,7 @@ mod tests {
         fs::write(animation_dir.join(cache_file_name_for_index(3, "png")), b"anim").unwrap();
         let summary_with_anim = generated_cache_summary(cache_root);
         assert_eq!(summary_with_anim.total_file_count, 2);
+        let _anim_lock = crate::animation::lock_decoder_cache_for_test();
         let cleared_anim =
             clear_generated_cache(cache_root, GeneratedCacheClearScope::AnimationFrames).unwrap();
         assert_eq!(cleared_anim.total_file_count, 1);

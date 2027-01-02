@@ -146,9 +146,10 @@ fn live_scan_avoids_per_entry_canonicalization_but_cached_candidates_are_verifie
 #[test]
 fn admission_resolves_only_issued_ids_and_curation_reads_do_not_probe_photos() {
     let root = tempdir().unwrap();
-    let photo = image(root.path(), "photo.png");
+    let canonical_root = dunce::canonicalize(root.path()).unwrap();
+    let photo = image(&canonical_root, "photo.png");
     let state = Authority::default();
-    let snapshot = open(&state, root.path());
+    let snapshot = open(&state, &canonical_root);
     let op = operation(&state, &snapshot, false);
     fs::remove_file(&photo).unwrap();
     CANONICAL_CALLS.with(|calls| calls.set(0));
@@ -195,7 +196,9 @@ fn thumbnail_admission_identity_tracks_mutations_but_worker_still_checks_sidecar
     let op = operation(&state, &snapshot, false);
     CANONICAL_CALLS.with(|calls| calls.set(0));
     let first = op.thumbnail_identity().unwrap();
-    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 2);
+    // Root is validated once; ordinary direct-child photo uses symlink_metadata
+    // directly without a redundant per-file canonicalize call.
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 1);
     fs::write(&photo, b"changed bytes with a new length").unwrap();
     assert_ne!(first, op.thumbnail_identity().unwrap());
     // A directory at a sidecar name is denied by full worker validation, even
@@ -345,17 +348,33 @@ fn queued_trash_move_overwrite_and_editor_operations_revalidate_before_io() {
 }
 
 #[test]
-fn changed_editor_is_rejected_and_grants_are_bounded_and_revoked() {
+fn changed_editor_is_rejected_and_grants_are_deduplicated_bounded_and_revoked() {
     let root = tempdir().unwrap();
     let editor = image(root.path(), "editor.exe");
     let state = Authority::default();
     let grant = state.grant_editor("main", &editor).unwrap();
     fs::write(&editor, b"different executable").unwrap();
     assert!(state.editor("main", &grant.grant_id).is_err());
-    for _ in 1..MAX_GRANTS {
-        state.grant_directory("main", root.path()).unwrap();
+
+    // Repeated grants for the same directory deduplicate to a single slot and reuse grant_id.
+    let first_dir_grant = state.grant_directory("main", root.path()).unwrap();
+    for _ in 0..(MAX_GRANTS + 10) {
+        let repeated = state.grant_directory("main", root.path()).unwrap();
+        assert_eq!(repeated.grant_id, first_dir_grant.grant_id);
     }
-    assert!(state.grant_directory("main", root.path()).is_err());
+    assert_eq!(state.lock().unwrap().grants.len(), 2);
+
+    // Distinct grants stay bounded to MAX_GRANTS by evicting the oldest entries cleanly.
+    let mut distinct_grants = Vec::new();
+    for index in 0..=MAX_GRANTS {
+        let sub = root.path().join(format!("dest-{index}"));
+        fs::create_dir(&sub).unwrap();
+        distinct_grants.push(state.grant_directory("main", &sub).unwrap());
+    }
+    assert_eq!(state.lock().unwrap().grants.len(), MAX_GRANTS);
+    assert!(state.destination("main", &distinct_grants[0].grant_id, None, true).is_err());
+    assert!(state.destination("main", &distinct_grants[MAX_GRANTS].grant_id, None, true).is_ok());
+
     let snapshot = open(&state, root.path());
     assert!(state.lock().unwrap().grants.is_empty());
     let fresh = state.grant_directory("main", root.path()).unwrap();
@@ -542,7 +561,7 @@ fn real_directory_alias_escapes_and_retargeted_source_and_destination_are_reject
     directory_alias(&alias, outside.path());
     let entry =
         fs::read_dir(root.path()).unwrap().flatten().find(|entry| entry.path() == alias).unwrap();
-    assert!(!ordinary_entry(&entry.metadata().unwrap()));
+    assert!(!ordinary_entry_at_path(&entry.path(), &entry.metadata().unwrap()));
     assert!(live_entry(&entry, &path_key(&dunce::canonicalize(root.path()).unwrap())).is_none());
     let state = Authority::default();
     let snapshot = state
@@ -603,7 +622,7 @@ fn live_scan_windows_file_reparse_points_use_canonical_fallback() {
     std::os::windows::fs::symlink_file(&secret, root.path().join("escape.jpg")).unwrap();
     let entry =
         fs::read_dir(root.path()).unwrap().flatten().find(|entry| entry.path() == alias).unwrap();
-    assert!(!ordinary_entry(&entry.metadata().unwrap()));
+    assert!(!ordinary_entry_at_path(&entry.path(), &entry.metadata().unwrap()));
     let snapshot = open(&Authority::default(), root.path());
     assert_eq!(snapshot.images.len(), 1);
     assert_eq!(
@@ -724,8 +743,11 @@ fn windows_verbatim_input_keeps_existing_path_keyed_curation_without_migration()
     let snapshot = open(&state, &verbatim);
     assert!(!snapshot.folder_path.starts_with("\\\\?\\"));
     let path = snapshot.images[0].image.path.clone();
-    let metadata =
-        crate::curation::read_curation_metadata_for_paths(config.path(), &[path.clone()]).unwrap();
+    let metadata = crate::curation::read_curation_metadata_for_paths(
+        config.path(),
+        std::slice::from_ref(&path),
+    )
+    .unwrap();
     assert!(metadata[&path].favorite);
     assert_eq!(metadata[&path].rating, 4);
 }
@@ -1365,4 +1387,220 @@ fn begin_revoke_window_does_not_block_on_active_operation_lease_and_rejects_new_
     worker.join().unwrap();
     drained_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     drain_thread.join().unwrap();
+}
+
+#[test]
+fn cloud_reparse_tag_filter_allows_onedrive_placeholders_and_blocks_symlinks_and_junctions() {
+    // OneDrive Files On-Demand cloud placeholder tags (IO_REPARSE_TAG_CLOUD..CLOUD_F) and legacy tag.
+    for variant in 0u32..=0xF {
+        let tag = IO_REPARSE_TAG_CLOUD | (variant << 12);
+        assert!(is_allowed_cloud_reparse_tag(tag), "expected cloud tag {tag:#x} to be allowed");
+    }
+    assert!(is_allowed_cloud_reparse_tag(IO_REPARSE_TAG_ONEDRIVE));
+
+    // Symlinks, junctions/mount points, arbitrary name-surrogate tags, and unknown tags are rejected.
+    assert!(!is_allowed_cloud_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+    assert!(!is_allowed_cloud_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+    assert!(!is_allowed_cloud_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
+    assert!(!is_allowed_cloud_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+    assert!(!is_allowed_cloud_reparse_tag(0x0000_0000));
+}
+
+#[test]
+fn search_folder_captions_supports_caption_extension_and_utf16_bom_encodings() {
+    let root = tempdir().unwrap();
+    let alpha = image(root.path(), "alpha.png");
+    let beta = image(root.path(), "beta.png");
+    let gamma = image(root.path(), "gamma.png");
+    let delta = image(root.path(), "delta.png");
+
+    // 1. `.caption` sidecar (UTF-8)
+    fs::write(alpha.with_extension("caption"), "Sunset mountain panorama").unwrap();
+
+    // 2. UTF-16 LE BOM `.txt` sidecar
+    let mut utf16_le = vec![0xFFu8, 0xFEu8];
+    for unit in "Cyberpunk alley rain".encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(beta.with_extension("txt"), utf16_le).unwrap();
+
+    // 3. UTF-16 BE BOM `.caption` sidecar
+    let mut utf16_be = vec![0xFEu8, 0xFFu8];
+    for unit in "Alpine lake reflection".encode_utf16() {
+        utf16_be.extend_from_slice(&unit.to_be_bytes());
+    }
+    fs::write(gamma.with_extension("caption"), utf16_be).unwrap();
+
+    // 4. UTF-8 BOM `.txt` sidecar
+    let mut utf8_bom = vec![0xEFu8, 0xBBu8, 0xBFu8];
+    utf8_bom.extend_from_slice(b"Desert dunes twilight");
+    fs::write(delta.with_extension("txt"), utf8_bom).unwrap();
+
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    let cap_hits = state.search_folder_captions("main", &opened.session_id, "panorama").unwrap();
+    assert_eq!(cap_hits.len(), 1);
+    assert!(cap_hits[0].ends_with("alpha.png"));
+
+    let le_hits = state.search_folder_captions("main", &opened.session_id, "cyberpunk").unwrap();
+    assert_eq!(le_hits.len(), 1);
+    assert!(le_hits[0].ends_with("beta.png"));
+
+    let be_hits = state.search_folder_captions("main", &opened.session_id, "alpine lake").unwrap();
+    assert_eq!(be_hits.len(), 1);
+    assert!(be_hits[0].ends_with("gamma.png"));
+
+    let bom_hits =
+        state.search_folder_captions("main", &opened.session_id, "desert dunes").unwrap();
+    assert_eq!(bom_hits.len(), 1);
+    assert!(bom_hits[0].ends_with("delta.png"));
+
+    // Over-length query is rejected cleanly.
+    let huge_query = "a".repeat(MAX_CAPTION_QUERY_BYTES + 1);
+    assert_eq!(
+        state.search_folder_captions("main", &opened.session_id, &huge_query).unwrap_err(),
+        "AUTHORITY_QUERY_TOO_LONG"
+    );
+}
+
+#[test]
+fn undo_delete_preserves_entry_on_collision_or_failure_and_holds_operation_read_lease() {
+    let root = tempdir().unwrap();
+    let canonical_root = dunce::canonicalize(root.path()).unwrap();
+    let target = image(&canonical_root, "shot.jpg");
+    let state = Authority::default();
+    let opened = open(&state, &canonical_root);
+
+    state.record_deleted_image("main", &opened.session_id, target.clone()).unwrap();
+
+    // 1. Destination collision must fail WITHOUT popping the undo entry.
+    let collision_err = state
+        .restore_last_deleted_with("main", &opened.session_id, |_| {
+            panic!("restore callback must not run when destination collides");
+        })
+        .unwrap_err();
+    assert!(collision_err.contains("already exists"), "unexpected error: {collision_err}");
+    assert_eq!(state.lock().unwrap().session.as_ref().unwrap().deleted_undo_stack.len(), 1);
+
+    // 2. Remove colliding file; simulate a transient Recycle Bin failure -> undo entry stays intact.
+    fs::remove_file(&target).unwrap();
+    let transient_err = state
+        .restore_last_deleted_with("main", &opened.session_id, |_| {
+            Err("transient recycle bin failure".to_string())
+        })
+        .unwrap_err();
+    assert!(transient_err.contains("transient"), "unexpected error: {transient_err}");
+    assert_eq!(state.lock().unwrap().session.as_ref().unwrap().deleted_undo_stack.len(), 1);
+
+    // 3. Successful restore runs INSIDE Authority.operation.read() lease, pops undo entry,
+    //    and re-registers the restored image in the active session snapshot.
+    let state_for_check = state.clone();
+    let restored = state
+        .restore_last_deleted_with("main", &opened.session_id, |restore_path| {
+            assert!(
+                state_for_check.operation.try_write().is_err(),
+                "restore I/O must run inside Authority.operation.read() lease"
+            );
+            fs::write(restore_path, b"restored synthetic image").map_err(|e| e.to_string())
+        })
+        .unwrap()
+        .expect("expected restored image snapshot");
+
+    assert_eq!(path_key(Path::new(&restored.restored_path)), path_key(&target));
+    assert!(state.lock().unwrap().session.as_ref().unwrap().deleted_undo_stack.is_empty());
+    assert_eq!(restored.snapshot.images.len(), 1);
+    assert_eq!(restored.snapshot.images[0].image.file_name, "shot.jpg");
+}
+
+#[test]
+fn run_validated_checks_root_sources_and_destination_once_without_redundant_canonicalize() {
+    let root = tempdir().unwrap();
+    let dest = tempdir().unwrap();
+    image(root.path(), "first.png");
+    image(root.path(), "second.png");
+    let state = Authority::default();
+    let snapshot = open(&state, root.path());
+    let dest_grant = state.grant_directory("main", dest.path()).unwrap();
+
+    let mut op = operation(&state, &snapshot, true);
+    op.image_ids = snapshot.images.iter().map(|image| image.image_id.clone()).collect();
+    op.destination = Some((dest_grant.grant_id, None, true));
+
+    CANONICAL_CALLS.with(|calls| calls.set(0));
+    let (count, resolved_dest) = op
+        .run_validated(|validated| Ok((validated.paths.len(), validated.destination.unwrap())))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(path_key(&resolved_dest), path_key(&dunce::canonicalize(dest.path()).unwrap()));
+    // 1 root + 2 source images + 1 destination directory = 4 canonicalize calls total.
+    assert_eq!(CANONICAL_CALLS.with(|calls| calls.get()), 4);
+}
+
+#[test]
+fn ipc_batch_limits_reject_oversized_delta_and_image_batches() {
+    let root = tempdir().unwrap();
+    image(root.path(), "photo.png");
+    let state = Authority::default();
+    let opened = open(&state, root.path());
+
+    let oversized_changes = vec![
+        FolderDeltaChange {
+            kind: FolderDeltaChangeKind::Added,
+            path: root.path().join("photo.png").to_string_lossy().into_owned(),
+            old_path: None,
+        };
+        MAX_DELTA_CHANGES + 1
+    ];
+    assert_eq!(
+        state.apply_delta("main", &opened.session_id, &oversized_changes).unwrap_err(),
+        "AUTHORITY_BATCH_LIMIT"
+    );
+
+    let oversized_ids = vec![opened.images[0].image_id.clone(); MAX_IPC_IMAGE_BATCH + 1];
+    assert_eq!(
+        state.resolve_images("main", &opened.session_id, &oversized_ids, false).unwrap_err(),
+        "AUTHORITY_BATCH_LIMIT"
+    );
+}
+
+#[test]
+fn output_grants_are_not_deduplicated_and_consume_independently() {
+    let root = tempdir().unwrap();
+    let state = Authority::default();
+
+    // Two overlapping single-use output grants for the exact same target must
+    // get distinct grant_ids so consuming one never revokes the other.
+    let first = state.grant_output("main", &root.path().join("export.png")).unwrap();
+    let second = state.grant_output("main", &root.path().join("export.png")).unwrap();
+    assert_ne!(first.grant_id, second.grant_id);
+    assert!(state.destination("main", &first.grant_id, Some("export.png"), true).is_ok());
+    assert!(state.destination("main", &second.grant_id, Some("export.png"), true).is_ok());
+
+    state.consume_output_grant("main", &first.grant_id);
+    assert_eq!(
+        state.destination("main", &first.grant_id, Some("export.png"), true).unwrap_err(),
+        "AUTHORITY_GRANT_DENIED"
+    );
+    assert!(state.destination("main", &second.grant_id, Some("export.png"), true).is_ok());
+    state.consume_output_grant("main", &second.grant_id);
+    assert_eq!(
+        state.destination("main", &second.grant_id, Some("export.png"), true).unwrap_err(),
+        "AUTHORITY_GRANT_DENIED"
+    );
+
+    // Differing filename case (important on Windows) must also mint distinct
+    // grant_ids and preserve each grant's exact approved filename.
+    let upper = state.grant_output("main", &root.path().join("Out.PNG")).unwrap();
+    let lower = state.grant_output("main", &root.path().join("out.png")).unwrap();
+    assert_ne!(upper.grant_id, lower.grant_id);
+    assert!(state.destination("main", &upper.grant_id, Some("Out.PNG"), true).is_ok());
+    assert!(state.destination("main", &lower.grant_id, Some("out.png"), true).is_ok());
+
+    state.consume_output_grant("main", &upper.grant_id);
+    assert_eq!(
+        state.destination("main", &upper.grant_id, Some("Out.PNG"), true).unwrap_err(),
+        "AUTHORITY_GRANT_DENIED"
+    );
+    assert!(state.destination("main", &lower.grant_id, Some("out.png"), true).is_ok());
 }
