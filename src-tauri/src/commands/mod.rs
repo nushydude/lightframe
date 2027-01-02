@@ -1216,6 +1216,7 @@ pub async fn retry_native_codecs(window: tauri::WebviewWindow) -> Result<usize, 
 pub fn trim_idle_media_caches(window: tauri::WebviewWindow) -> Result<(), String> {
     crate::authority::main_only(window.label())?;
     thumbnails::trim_tile_source_cache();
+    crate::animation::clear_animation_decoder_cache();
     crate::ai::trim_idle_ai_caches();
     Ok(())
 }
@@ -5016,6 +5017,7 @@ mod tests {
             fs::write(path, b"cache-entry").unwrap();
         }
 
+        let _anim_lock = crate::animation::lock_decoder_cache_for_test();
         let summary = thumbnails::clear_generated_cache(dir.path(), scope.into()).unwrap();
         assert!(!anim_file.exists());
         assert!(thumb_file.exists());

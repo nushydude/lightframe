@@ -55,6 +55,39 @@ type ShardStamp = Option<(u64, Option<std::time::SystemTime>)>;
 struct AliasShardIndex {
     filters: Vec<AliasShardFilter>,
     stamps: Vec<ShardStamp>,
+    dirty: [bool; 256],
+    initialized: bool,
+}
+#[cfg(windows)]
+impl AliasShardIndex {
+    fn new() -> Self {
+        Self {
+            filters: (0..256).map(|_| AliasShardFilter::default()).collect(),
+            stamps: vec![None; 256],
+            dirty: [false; 256],
+            initialized: false,
+        }
+    }
+
+    fn update_shard_from_metadata(
+        &mut self,
+        config_dir: &Path,
+        id: u8,
+        metadata: &HashMap<String, ImageCuration>,
+    ) {
+        let idx = id as usize;
+        if metadata.is_empty() {
+            self.filters[idx] = AliasShardFilter::default();
+            self.stamps[idx] = None;
+            self.dirty[idx] = false;
+        } else {
+            let path = shard_path(config_dir, id);
+            let stamp = shard_stamp(&path);
+            self.filters[idx] = AliasShardFilter::from_metadata(metadata);
+            self.stamps[idx] = stamp;
+            self.dirty[idx] = stamp.is_none();
+        }
+    }
 }
 #[cfg(windows)]
 static ALIAS_SHARD_INDEXES: Mutex<std::collections::VecDeque<(PathBuf, AliasShardIndex)>> =
@@ -63,32 +96,106 @@ static ALIAS_SHARD_INDEXES: Mutex<std::collections::VecDeque<(PathBuf, AliasShar
 fn shard_stamp(path: &Path) -> ShardStamp {
     fs::metadata(path).ok().map(|metadata| (metadata.len(), metadata.modified().ok()))
 }
-#[cfg(windows)]
-fn refresh_alias_shard(config_dir: &Path, index: &mut AliasShardIndex, id: u8) {
-    let path = shard_path(config_dir, id);
-    let metadata = read_shard_metadata_file(&path).unwrap_or_else(|error| {
-        crate::logging::warn!(
-            "curation",
-            "{}. Skipping unavailable curation alias shard.",
-            crate::logging::redact_text(&error)
-        );
-        HashMap::new()
-    });
-    index.filters[id as usize] = AliasShardFilter::from_metadata(&metadata);
-    index.stamps[id as usize] = shard_stamp(&path);
+#[cfg(all(test, windows))]
+thread_local! {
+    static INJECT_ALIAS_SCAN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(windows)]
-fn refresh_changed_alias_shards(config_dir: &Path, index: &mut AliasShardIndex) -> usize {
-    let mut refreshed = 0;
-    for id in 0..=u8::MAX {
-        if index.filters[id as usize].bits.is_empty()
-            || index.stamps[id as usize] != shard_stamp(&shard_path(config_dir, id))
-        {
-            refresh_alias_shard(config_dir, index, id);
-            refreshed += 1;
+fn scan_shard_stamps(config_dir: &Path) -> Result<[ShardStamp; 256], String> {
+    #[cfg(test)]
+    if INJECT_ALIAS_SCAN_FAILURE.with(|cell| cell.get()) {
+        return Err("Injected curation directory scan failure".to_string());
+    }
+    let mut stamps = [None; 256];
+    let store_dir = store_directory(config_dir);
+    let entries = match fs::read_dir(&store_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stamps),
+        Err(error) => {
+            return Err(format!(
+                "Failed to scan curation store directory '{}': {}",
+                store_dir.display(),
+                error
+            ));
+        }
+    };
+    for entry_result in entries {
+        let entry = entry_result.map_err(|error| {
+            format!(
+                "Failed to inspect curation store entry in '{}': {}",
+                store_dir.display(),
+                error
+            )
+        })?;
+        let path = entry.path();
+        let Some(id) = parse_shard_id(&path) else {
+            continue;
+        };
+        let metadata = entry.metadata().map_err(|error| {
+            format!("Failed to inspect curation shard metadata '{}': {}", path.display(), error)
+        })?;
+        stamps[id as usize] = Some((metadata.len(), metadata.modified().ok()));
+    }
+    Ok(stamps)
+}
+#[cfg(windows)]
+fn refresh_alias_shard(
+    config_dir: &Path,
+    index: &mut AliasShardIndex,
+    id: u8,
+    observed_stamp: ShardStamp,
+) -> bool {
+    let path = shard_path(config_dir, id);
+    match read_shard_metadata_file(&path) {
+        Ok(metadata) => {
+            index.filters[id as usize] = AliasShardFilter::from_metadata(&metadata);
+            index.stamps[id as usize] = observed_stamp.or_else(|| shard_stamp(&path));
+            index.dirty[id as usize] = false;
+            true
+        }
+        Err(error) => {
+            crate::logging::warn!(
+                "curation",
+                "{}. Leaving curation alias shard dirty for retry on next access.",
+                crate::logging::redact_text(&error)
+            );
+            // Never permanently cache an empty filter with a valid stamp on a transient
+            // read error; force a retry on the next read or write.
+            index.stamps[id as usize] = None;
+            index.dirty[id as usize] = true;
+            false
         }
     }
-    refreshed
+}
+#[cfg(windows)]
+fn refresh_changed_alias_shards(
+    config_dir: &Path,
+    index: &mut AliasShardIndex,
+) -> Result<usize, String> {
+    let observed_stamps = scan_shard_stamps(config_dir)?;
+    let mut refreshed = 0;
+    for id in 0..=u8::MAX {
+        let idx = id as usize;
+        let observed = observed_stamps[idx];
+        match (index.stamps[idx], observed, index.dirty[idx]) {
+            (None, None, false) => {}
+            (_, None, _) => {
+                index.filters[idx] = AliasShardFilter::default();
+                index.stamps[idx] = None;
+                index.dirty[idx] = false;
+                refreshed += 1;
+            }
+            (existing, Some(new_stamp), is_dirty)
+                if (is_dirty || existing != Some(new_stamp))
+                    && refresh_alias_shard(config_dir, index, id, Some(new_stamp)) =>
+            {
+                refreshed += 1;
+            }
+            _ => {}
+        }
+    }
+    index.initialized = true;
+    Ok(refreshed)
 }
 #[cfg(windows)]
 fn alias_candidate_shards(config_dir: &Path, paths: &[String]) -> HashSet<u8> {
@@ -98,22 +205,34 @@ fn alias_candidate_shards(config_dir: &Path, paths: &[String]) -> HashSet<u8> {
     let mut index = position
         .and_then(|position| indexes.remove(position))
         .map(|(_, index)| index)
-        .unwrap_or_else(|| AliasShardIndex {
-            filters: (0..256).map(|_| AliasShardFilter::default()).collect(),
-            stamps: vec![None; 256],
-        });
-    refresh_changed_alias_shards(config_dir, &mut index);
+        .unwrap_or_else(AliasShardIndex::new);
+    let scan_error = refresh_changed_alias_shards(config_dir, &mut index).err();
+    if let Some(error) = &scan_error {
+        crate::logging::warn!(
+            "curation",
+            "{}. Falling back to direct shards without caching empty alias presence.",
+            crate::logging::redact_text(error)
+        );
+    }
     let positions: Vec<_> = paths.iter().map(|path| alias_positions(path)).collect();
-    let shards = index
+    let mut shards: HashSet<u8> = index
         .filters
         .iter()
         .enumerate()
         .filter_map(|(id, filter)| {
-            positions.iter().any(|positions| filter.may_contain(*positions)).then_some(id as u8)
+            (index.dirty[id] || positions.iter().any(|positions| filter.may_contain(*positions)))
+                .then_some(id as u8)
         })
         .collect();
-    indexes.push_front((key, index));
-    indexes.truncate(2);
+    if scan_error.is_some() {
+        for path in paths {
+            shards.insert(shard_id(path.trim()));
+        }
+    }
+    if index.initialized {
+        indexes.push_front((key, index));
+        indexes.truncate(2);
+    }
     shards
 }
 #[cfg(windows)]
@@ -125,9 +244,7 @@ fn update_alias_shard_from_metadata(
     let key = crate::authority::path_key(config_dir);
     let mut indexes = ALIAS_SHARD_INDEXES.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((_, index)) = indexes.iter_mut().find(|(stored, _)| stored == &key) {
-        let path = shard_path(config_dir, id);
-        index.filters[id as usize] = AliasShardFilter::from_metadata(metadata);
-        index.stamps[id as usize] = shard_stamp(&path);
+        index.update_shard_from_metadata(config_dir, id, metadata);
     }
 }
 
@@ -207,7 +324,7 @@ fn shard_path(config_dir: &Path, id: u8) -> PathBuf {
     store_directory(config_dir).join(format!("{id:02x}.json"))
 }
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
 fn parse_shard_id(path: &Path) -> Option<u8> {
     let file_name = path.file_name()?.to_str()?;
     let hex = file_name.strip_suffix(".json")?;
@@ -1079,22 +1196,116 @@ mod tests {
         let dir = tempdir().unwrap();
         let historical = "c:/PHOTOS/portrait.PNG";
         seed_historical_records(dir.path(), &[(historical, 4, 10)]);
-        let mut index = AliasShardIndex {
-            filters: (0..256).map(|_| AliasShardFilter::default()).collect(),
-            stamps: vec![None; 256],
-        };
-        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 256);
-        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 0);
+        let mut index = AliasShardIndex::new();
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 1);
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 0);
         assert!(index.filters[shard_id(historical) as usize]
             .may_contain(alias_positions(r"C:\Photos\Portrait.png")));
         fs::remove_file(shard_path(dir.path(), shard_id(historical))).unwrap();
-        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index), 1);
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 1);
         assert!(!index.filters[shard_id(historical) as usize]
             .may_contain(alias_positions(r"C:\Photos\Portrait.png")));
-        assert_eq!(
-            index.filters.iter().map(|filter| filter.bits.len() * size_of::<u64>()).sum::<usize>(),
-            2 * 1024 * 1024
+        assert!(
+            index.filters.iter().map(|filter| filter.bits.len() * size_of::<u64>()).sum::<usize>()
+                <= 2 * 1024 * 1024
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_index_retries_after_transient_shard_and_directory_read_errors() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let canonical = r"C:\Photos\Transient.png";
+        let historical = "c:/PHOTOS/transient.PNG";
+        let historical_shard = shard_id(historical);
+        seed_historical_records(dir.path(), &[(historical, 5, 10)]);
+
+        // Transient directory scan failure must NOT initialize or poison the index.
+        let mut index = AliasShardIndex::new();
+        INJECT_ALIAS_SCAN_FAILURE.with(|cell| cell.set(true));
+        assert!(refresh_changed_alias_shards(dir.path(), &mut index).is_err());
+        assert!(!index.initialized);
+        let during_scan_err =
+            read_curation_metadata_for_paths(dir.path(), &[canonical.to_owned()]).unwrap();
+        INJECT_ALIAS_SCAN_FAILURE.with(|cell| cell.set(false));
+        assert!(during_scan_err.is_empty());
+
+        // Immediately after directory scan recovers, refresh and alias lookup must succeed.
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 1);
+        assert!(index.initialized);
+        assert!(index.filters[historical_shard as usize].may_contain(alias_positions(canonical)));
+        let after_scan_recovery =
+            read_curation_metadata_for_paths(dir.path(), &[canonical.to_owned()]).unwrap();
+        assert_eq!(after_scan_recovery.len(), 1);
+        assert_eq!(after_scan_recovery[canonical].rating, 5);
+
+        // Now force a real Windows sharing violation on the shard file while keeping
+        // the file's (len, mtime) stamp completely unchanged.
+        let dir2 = tempdir().unwrap();
+        seed_historical_records(dir2.path(), &[(historical, 4, 20)]);
+        let mut index2 = AliasShardIndex::new();
+        let locked_shard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(shard_path(dir2.path(), historical_shard))
+            .unwrap();
+        assert_eq!(refresh_changed_alias_shards(dir2.path(), &mut index2).unwrap(), 0);
+        assert!(index2.dirty[historical_shard as usize]);
+        assert!(index2.stamps[historical_shard as usize].is_none());
+        let during_lock =
+            read_curation_metadata_for_paths(dir2.path(), &[canonical.to_owned()]).unwrap();
+        assert!(during_lock.is_empty());
+        drop(locked_shard);
+
+        // The shard file did not change on disk, yet the transient read error must not
+        // have poisoned the Bloom filter cache: the next refresh/read must retry and succeed.
+        assert_eq!(refresh_changed_alias_shards(dir2.path(), &mut index2).unwrap(), 1);
+        assert!(!index2.dirty[historical_shard as usize]);
+        assert!(index2.stamps[historical_shard as usize].is_some());
+        assert!(index2.filters[historical_shard as usize].may_contain(alias_positions(canonical)));
+        let after_unlock =
+            read_curation_metadata_for_paths(dir2.path(), &[canonical.to_owned()]).unwrap();
+        assert_eq!(after_unlock.len(), 1);
+        assert_eq!(after_unlock[canonical].rating, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_index_updates_shard_presence_accurately_on_write_and_clear() {
+        let dir = tempdir().unwrap();
+        let photo = r"C:\Photos\Updated.png";
+        let alias = "c:/photos/UPDATED.PNG";
+        let photo_shard = shard_id(photo);
+
+        // Initialize an isolated index on an empty store so parallel tests cannot evict it.
+        prepare_store(dir.path()).unwrap();
+        let mut index = AliasShardIndex::new();
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 0);
+        assert!(!index.filters[photo_shard as usize].may_contain(alias_positions(alias)));
+
+        // Write persists the shard; updating the index in-place keeps stamp synced (0 rescans).
+        write_curation_updates(dir.path(), vec![update(photo, true, 3)], 100).unwrap();
+        let written_shard = read_shard_metadata_file(&shard_path(dir.path(), photo_shard)).unwrap();
+        index.update_shard_from_metadata(dir.path(), photo_shard, &written_shard);
+        assert!(index.filters[photo_shard as usize].may_contain(alias_positions(alias)));
+        assert!(!index.dirty[photo_shard as usize]);
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 0);
+
+        let loaded = read_curation_metadata_for_paths(dir.path(), &[alias.to_owned()]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[alias].rating, 3);
+
+        // Clearing removes the shard and clears cached presence accurately (0 rescans).
+        write_curation_updates(dir.path(), vec![update(photo, false, 0)], 200).unwrap();
+        index.update_shard_from_metadata(dir.path(), photo_shard, &HashMap::new());
+        assert!(!index.filters[photo_shard as usize].may_contain(alias_positions(alias)));
+        assert!(index.stamps[photo_shard as usize].is_none());
+        assert_eq!(refresh_changed_alias_shards(dir.path(), &mut index).unwrap(), 0);
+        assert!(read_curation_metadata_for_paths(dir.path(), &[alias.to_owned()])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

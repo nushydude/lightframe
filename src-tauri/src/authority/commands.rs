@@ -920,6 +920,8 @@ pub async fn get_thumbnail_metrics_batch(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Authority>,
+    executor: State<'_, MediaExecutor>,
+    request: Option<MediaRequest>,
     session_id: String,
     image_ids: Vec<String>,
 ) -> Result<Vec<crate::image_analysis::ThumbnailMetricsResult>, String> {
@@ -929,37 +931,48 @@ pub async fn get_thumbnail_metrics_batch(
         return Ok(Vec::new());
     }
     let op = operation(&state, &window, &session_id, capped_ids, false, false)?;
+    let paths = op.paths()?;
     let app_cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|error| format!("Failed to resolve cache dir: {error}"))?;
     let thumbnail_cache_dir = app_cache_dir.join("thumbnails");
-    tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let paths = op.paths()?;
-            crate::image_analysis::compute_thumbnail_metrics_batch(paths, &thumbnail_cache_dir)
-        })
-    })
+    super::scope(
+        op,
+        executor.execute(
+            request,
+            crate::media_executor::Priority::BackgroundPreload,
+            None,
+            move || {
+                crate::image_analysis::compute_thumbnail_metrics_batch(paths, &thumbnail_cache_dir)
+            },
+        ),
+    )
     .await
-    .map_err(|error| format!("Thumbnail metrics worker failed: {error}"))?
 }
 
 #[tauri::command]
 pub async fn get_animation_info(
     window: WebviewWindow,
     state: State<'_, Authority>,
+    executor: State<'_, MediaExecutor>,
+    request: Option<MediaRequest>,
     session_id: String,
     image_id: String,
 ) -> Result<crate::animation::AnimationInfo, String> {
     let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let path = source(&op)?;
-            crate::animation::get_animation_info_for_path(Path::new(&path))
-        })
-    })
+    let path = source(&op)?;
+    let key = Some(format!("animation-info:{path:?}"));
+    super::scope(
+        op,
+        executor.execute(
+            request,
+            crate::media_executor::Priority::CurrentMetadata,
+            key,
+            move || crate::animation::get_animation_info_for_path(Path::new(&path)),
+        ),
+    )
     .await
-    .map_err(|error| format!("Animation info worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -967,28 +980,38 @@ pub async fn get_animation_frame(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Authority>,
+    executor: State<'_, MediaExecutor>,
+    request: Option<MediaRequest>,
     session_id: String,
     image_id: String,
     frame_index: usize,
 ) -> Result<GeneratedImageAsset, String> {
     let op = operation(&state, &window, &session_id, vec![image_id], false, false)?;
+    let path = source(&op)?;
     let app_cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|error| format!("Failed to resolve cache dir: {error}"))?;
     let animation_cache_dir = app_cache_dir.join("animation-frames");
-    tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let path = source(&op)?;
-            crate::animation::get_animation_frame_for_path(
-                Path::new(&path),
-                frame_index,
-                &animation_cache_dir,
-            )
-        })
-    })
+    let generation = crate::thumbnails::CacheGeneration::capture(&animation_cache_dir)?;
+    let key = Some(format!("animation-frame:{}:{path:?}:{frame_index}", generation.epoch()));
+    super::scope(
+        op,
+        executor.execute(
+            request,
+            crate::media_executor::Priority::CurrentPreview,
+            key,
+            move || {
+                crate::animation::get_animation_frame_for_path_with_generation(
+                    Path::new(&path),
+                    frame_index,
+                    &animation_cache_dir,
+                    generation,
+                )
+            },
+        ),
+    )
     .await
-    .map_err(|error| format!("Animation frame worker failed: {error}"))?
 }
 
 #[tauri::command]

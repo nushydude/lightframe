@@ -17,8 +17,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const THUMBNAIL_SIZE: u32 = 160;
 const THUMBNAIL_CACHE_VERSION: &str = "thumb-v4";
@@ -27,7 +27,10 @@ const TILE_CACHE_VERSION: &str = "tile-v2";
 const MIN_TILE_SIZE: u32 = 128;
 const MAX_TILE_SIZE: u32 = 2_048;
 const TILE_SOURCE_CACHE_VERSION: &str = "tile-source-v1";
+const LOW_MEMORY_TILE_SOURCE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const ORPHAN_TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const CACHE_HIT_TOUCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 static CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES: AtomicU64 =
     AtomicU64::new(DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES);
 const MAX_RAW_NATIVE_DECODE_FAILURES: usize = 4_096;
@@ -73,22 +76,28 @@ struct CacheRootState {
 }
 
 pub(crate) struct CacheGeneration {
+    root_key: String,
     state: Arc<Mutex<CacheRootState>>,
     epoch: u64,
     source: Option<(PathBuf, SourceMetadata)>,
 }
 
-fn cache_root_state(root: &Path) -> Arc<Mutex<CacheRootState>> {
+fn cache_root_key(root: &Path) -> String {
     // Canonical Windows paths gain //?/ only after creation. Normalize that prefix
     // before registry lookup so the first producer and a later clear share an epoch.
     // Filesystem canonicalization is deliberately outside the registry mutex.
     let normalized = normalize_path_for_key(root);
-    let key = normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned();
+    normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned()
+}
+
+fn cache_root_state(root: &Path) -> (String, Arc<Mutex<CacheRootState>>) {
+    let key = cache_root_key(root);
     let mut roots = CACHE_GENERATIONS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    Arc::clone(roots.entry(key).or_default())
+    let state = Arc::clone(roots.entry(key.clone()).or_default());
+    (key, state)
 }
 
 /// Namespace identity is included in queued read-only work keys, so post-clear
@@ -96,7 +105,7 @@ fn cache_root_state(root: &Path) -> Arc<Mutex<CacheRootState>> {
 impl CacheGeneration {
     pub(crate) fn capture(root: &Path) -> Result<Self, String> {
         crate::media_executor::checkpoint()?;
-        let state = cache_root_state(root);
+        let (root_key, state) = cache_root_state(root);
         let epoch = {
             let guard = state.lock().unwrap_or_else(|error| error.into_inner());
             if guard.retiring {
@@ -104,7 +113,7 @@ impl CacheGeneration {
             }
             guard.epoch
         };
-        Ok(Self { state, epoch, source: None })
+        Ok(Self { root_key, state, epoch, source: None })
     }
 
     #[cfg(test)]
@@ -142,6 +151,10 @@ impl CacheGeneration {
         Ok(())
     }
 
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        self.checkpoint()
+    }
+
     fn checkpoint(&self) -> Result<(), String> {
         self.validate(&self.state.lock().unwrap_or_else(|error| error.into_inner()))
     }
@@ -150,13 +163,26 @@ static RAW_NATIVE_DECODE_FAILURE_CACHE: OnceLock<Mutex<HashSet<String>>> = OnceL
 #[derive(Debug, Clone)]
 struct CachedJpegSource {
     key: String,
+    root_key: Option<String>,
     bytes: Arc<Vec<u8>>,
 }
+
+#[derive(Clone)]
+enum InFlightTileOutcome {
+    Ready(Arc<Vec<u8>>),
+    LeaderCanceled,
+    Failed(String),
+}
+
+type InFlightTileSlot = Arc<(Mutex<Option<InFlightTileOutcome>>, Condvar)>;
+type InFlightTileKey = (u64, String, u64, String);
 
 #[derive(Default)]
 struct JpegSourceCache {
     epoch: u64,
+    root_epochs: HashMap<String, u64>,
     entry: Option<CachedJpegSource>,
+    in_flight: HashMap<InFlightTileKey, InFlightTileSlot>,
 }
 
 impl JpegSourceCache {
@@ -165,6 +191,23 @@ impl JpegSourceCache {
         self.entry = None;
     }
 
+    fn invalidate_root(&mut self, root_key: &str) {
+        let root_epoch = self.root_epochs.entry(root_key.to_owned()).or_default();
+        *root_epoch = root_epoch.wrapping_add(1);
+        let should_clear = self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.root_key.as_deref().is_none_or(|key| key == root_key));
+        if should_clear {
+            self.entry = None;
+        }
+    }
+
+    fn root_epoch(&self, root_key: &str) -> u64 {
+        self.root_epochs.get(root_key).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
     fn publish(
         &mut self,
         epoch: u64,
@@ -172,12 +215,28 @@ impl JpegSourceCache {
         bytes: &Arc<Vec<u8>>,
         limit: u64,
     ) -> Result<(), String> {
+        self.publish_for_root(epoch, None, 0, key, bytes, limit)
+    }
+
+    fn publish_for_root(
+        &mut self,
+        epoch: u64,
+        root_key: Option<&str>,
+        root_epoch: u64,
+        key: String,
+        bytes: &Arc<Vec<u8>>,
+        limit: u64,
+    ) -> Result<(), String> {
         crate::media_executor::checkpoint()?;
-        if self.epoch != epoch {
+        if self.epoch != epoch || root_key.is_some_and(|rk| self.root_epoch(rk) != root_epoch) {
             return Err("JPEG tile source generation is stale".into());
         }
         self.entry = if bytes.len() as u64 <= limit {
-            Some(CachedJpegSource { key, bytes: Arc::clone(bytes) })
+            Some(CachedJpegSource {
+                key,
+                root_key: root_key.map(ToOwned::to_owned),
+                bytes: Arc::clone(bytes),
+            })
         } else {
             None
         };
@@ -369,7 +428,7 @@ enum JpegTelemetryEvent {
 
 #[cfg(test)]
 thread_local! {
-    static JPEG_TEST_TELEMETRY: RefCell<Option<Vec<JpegTelemetryEvent>>> = RefCell::new(None);
+    static JPEG_TEST_TELEMETRY: RefCell<Option<Vec<JpegTelemetryEvent>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -628,6 +687,21 @@ fn policy_error(
     error.to_string()
 }
 
+fn validate_source_size_for_cache_hit(
+    path: &Path,
+    metadata: &SourceMetadata,
+    operation: OperationClass,
+) -> Result<(), String> {
+    let limits = image_resource_policy::PolicyLimits::for_active_operation(operation);
+    let size_bytes = match fs::metadata(path) {
+        Ok(file_meta) => file_meta.len(),
+        Err(_) => metadata.size_bytes,
+    };
+    image_resource_policy::validate_input_bytes(size_bytes, &limits)
+        .map_err(|error| policy_error(operation, error))?;
+    Ok(())
+}
+
 fn source_lease_if_present(
     path: &Path,
     operation: OperationClass,
@@ -657,7 +731,6 @@ pub(crate) fn get_or_create_thumbnail_with_generation(
     generation: CacheGeneration,
 ) -> Result<GeneratedImageAsset, String> {
     let generation = generation.with_source(file_path, metadata)?;
-    let _source_lease = source_lease_if_present(file_path, OperationClass::Thumbnail)?;
     let cache_key = build_cache_key(file_path, metadata);
     let cache_hash = hash_cache_key(&cache_key);
     let cache_available = ensure_cache_root(cache_root, cleanup_cache_best_effort);
@@ -669,14 +742,16 @@ pub(crate) fn get_or_create_thumbnail_with_generation(
             cached_thumbnail_formats(file_path, &cache_hash),
             Some((THUMBNAIL_SIZE, THUMBNAIL_SIZE)),
         ) {
+            validate_source_size_for_cache_hit(file_path, metadata, OperationClass::Thumbnail)?;
             generation.checkpoint()?;
             THUMBNAIL_CACHE_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
             return Ok(asset);
         }
     }
 
+    let source_lease = source_lease_if_present(file_path, OperationClass::Thumbnail)?;
     generation.checkpoint()?;
-    match generate_best_thumbnail_jpeg(file_path) {
+    match generate_best_thumbnail_jpeg(file_path, source_lease.as_ref()) {
         Ok(generated) => {
             match generated.backend {
                 ThumbnailGenerationBackend::Native => {
@@ -750,7 +825,6 @@ pub(crate) fn get_or_create_preview_with_generation(
     let generation = generation.with_source(file_path, metadata)?;
     image_resource_policy::validate_requested_dimension(max_dimension, OperationClass::Preview)
         .map_err(|error| policy_error(OperationClass::Preview, error))?;
-    let _source_lease = source_lease_if_present(file_path, OperationClass::Preview)?;
 
     let cache_key = build_preview_cache_key(file_path, metadata, max_dimension, invalidation_bust);
     let cache_hash = hash_cache_key(&cache_key);
@@ -763,12 +837,14 @@ pub(crate) fn get_or_create_preview_with_generation(
             cached_preview_formats(file_path, &cache_hash),
             Some((PREVIEW_PLACEHOLDER_SIZE, PREVIEW_PLACEHOLDER_SIZE)),
         ) {
+            validate_source_size_for_cache_hit(file_path, metadata, OperationClass::Preview)?;
             generation.checkpoint()?;
             PREVIEW_CACHE_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
             return Ok(asset);
         }
     }
 
+    let source_lease = source_lease_if_present(file_path, OperationClass::Preview)?;
     generation.checkpoint()?;
     let preview_started_at = Instant::now();
     if native_codecs::should_prefer_native_preview(file_path) {
@@ -808,9 +884,14 @@ pub(crate) fn get_or_create_preview_with_generation(
 
     generation.checkpoint()?;
     let decoded = if crate::raw_preview::is_bounded_raw(file_path) {
-        load_embedded_raw_image(file_path, OperationClass::Preview, Some(max_dimension))
+        load_embedded_raw_image(
+            file_path,
+            source_lease.as_ref(),
+            OperationClass::Preview,
+            Some(max_dimension),
+        )
     } else {
-        decode_image_with_orientation_for_preview(file_path, max_dimension)
+        decode_image_with_orientation_for_preview(file_path, source_lease.as_ref(), max_dimension)
             .map(|image| (image, None))
     };
     let (img, icc_profile) = match decoded {
@@ -964,7 +1045,7 @@ pub(crate) fn get_or_create_tile_with_generation(
     let bounds = validate_tile_request(request)?;
     image_resource_policy::validate_file_size(file_path, OperationClass::Tile)
         .map_err(|error| policy_error(OperationClass::Tile, error))?;
-    let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile);
+    let limits = image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile);
     image_resource_policy::validate_dimensions(
         request.source_width,
         request.source_height,
@@ -1069,13 +1150,22 @@ fn build_versioned_cache_key(
     parts.join("|")
 }
 
-fn generate_thumbnail_jpeg(file_path: &Path) -> Result<(Vec<u8>, (u32, u32)), image::ImageError> {
+fn generate_thumbnail_jpeg(
+    file_path: &Path,
+    source_lease: Option<&image_resource_policy::ImageSource>,
+) -> Result<(Vec<u8>, (u32, u32)), image::ImageError> {
     let (img, icc_profile) = if crate::raw_preview::is_bounded_raw(file_path) {
-        load_embedded_raw_image(file_path, OperationClass::Thumbnail, Some(THUMBNAIL_SIZE))?
+        load_embedded_raw_image(
+            file_path,
+            source_lease,
+            OperationClass::Thumbnail,
+            Some(THUMBNAIL_SIZE),
+        )?
     } else {
         (
-            decode_image_with_orientation_with_preview_limit(
+            decode_image_with_orientation_with_preview_limit_from_source(
                 file_path,
+                source_lease,
                 OperationClass::Thumbnail,
                 Some(THUMBNAIL_SIZE),
             )?,
@@ -1083,6 +1173,20 @@ fn generate_thumbnail_jpeg(file_path: &Path) -> Result<(Vec<u8>, (u32, u32)), im
         )
     };
     image_checkpoint()?;
+    let (img_width, img_height) = img.dimensions();
+    if img_width > THUMBNAIL_SIZE || img_height > THUMBNAIL_SIZE {
+        let output_dimensions =
+            image_resource_policy::preview_resize_dimensions(img_width, img_height, THUMBNAIL_SIZE);
+        image_resource_policy::validate_resize_memory(
+            (img_width, img_height),
+            output_dimensions,
+            u64::from(img.color().bytes_per_pixel()),
+            0,
+            0,
+            OperationClass::Thumbnail,
+        )
+        .map_err(|error| reduced_jpeg_policy_error(OperationClass::Thumbnail, error))?;
+    }
     let thumb = img.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE);
     image_checkpoint()?;
     let dimensions = (thumb.width(), thumb.height());
@@ -1111,6 +1215,7 @@ struct GeneratedThumbnailJpeg {
 
 fn generate_best_thumbnail_jpeg(
     file_path: &Path,
+    source_lease: Option<&image_resource_policy::ImageSource>,
 ) -> Result<GeneratedThumbnailJpeg, image::ImageError> {
     image_checkpoint()?;
     if native_codecs::should_prefer_native_thumbnail(file_path) {
@@ -1136,11 +1241,48 @@ fn generate_best_thumbnail_jpeg(
         }
     }
 
-    generate_thumbnail_jpeg(file_path).map(|(bytes, dimensions)| GeneratedThumbnailJpeg {
-        bytes,
-        dimensions: Some(dimensions),
-        backend: ThumbnailGenerationBackend::Rust,
+    generate_thumbnail_jpeg(file_path, source_lease).map(|(bytes, dimensions)| {
+        GeneratedThumbnailJpeg {
+            bytes,
+            dimensions: Some(dimensions),
+            backend: ThumbnailGenerationBackend::Rust,
+        }
     })
+}
+
+struct InFlightTileLeaderGuard<'a> {
+    cache: &'a Mutex<JpegSourceCache>,
+    key: InFlightTileKey,
+    slot: InFlightTileSlot,
+    completed: bool,
+}
+
+impl<'a> InFlightTileLeaderGuard<'a> {
+    fn finish(mut self, outcome: InFlightTileOutcome) {
+        self.completed = true;
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+            guard.in_flight.remove(&self.key);
+        }
+        let (lock, cvar) = &*self.slot;
+        let mut slot_guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        *slot_guard = Some(outcome);
+        cvar.notify_all();
+    }
+}
+
+impl Drop for InFlightTileLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut guard = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+            guard.in_flight.remove(&self.key);
+            drop(guard);
+            let (lock, cvar) = &*self.slot;
+            let mut slot_guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            *slot_guard = Some(InFlightTileOutcome::LeaderCanceled);
+            cvar.notify_all();
+        }
+    }
 }
 
 fn get_cached_jpeg_tile_source(
@@ -1157,48 +1299,137 @@ fn get_cached_jpeg_tile_source(
         None,
     ));
     let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
-    let guard = cache.lock().map_err(|_| "JPEG tile source cache lock is poisoned".to_string())?;
-    let epoch = guard.epoch;
 
-    if let Some(entry) = guard.entry.as_ref() {
-        if entry.key == source_key {
-            return Ok(Arc::clone(&entry.bytes));
+    loop {
+        generation.checkpoint()?;
+        let (epoch, root_epoch, leader_guard, waiter_slot) = {
+            let mut guard =
+                cache.lock().map_err(|_| "JPEG tile source cache lock is poisoned".to_string())?;
+            let epoch = guard.epoch;
+            let root_epoch = guard.root_epoch(&generation.root_key);
+
+            if let Some(entry) = guard.entry.as_ref() {
+                if entry.key == source_key {
+                    return Ok(Arc::clone(&entry.bytes));
+                }
+            }
+
+            let in_flight_key =
+                (epoch, generation.root_key.clone(), root_epoch, source_key.clone());
+            if let Some(existing_slot) = guard.in_flight.get(&in_flight_key) {
+                (epoch, root_epoch, None, Some(Arc::clone(existing_slot)))
+            } else {
+                let slot: InFlightTileSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                guard.in_flight.insert(in_flight_key.clone(), Arc::clone(&slot));
+                (
+                    epoch,
+                    root_epoch,
+                    Some(InFlightTileLeaderGuard {
+                        cache,
+                        key: in_flight_key,
+                        slot,
+                        completed: false,
+                    }),
+                    None,
+                )
+            }
+        };
+
+        if let Some(slot) = waiter_slot {
+            let (lock, cvar) = &*slot;
+            let mut slot_guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            loop {
+                if let Some(outcome) = slot_guard.clone() {
+                    drop(slot_guard);
+                    match outcome {
+                        InFlightTileOutcome::Ready(bytes) => {
+                            generation.checkpoint()?;
+                            return Ok(bytes);
+                        }
+                        InFlightTileOutcome::LeaderCanceled => break,
+                        InFlightTileOutcome::Failed(error) => return Err(error),
+                    }
+                }
+                let (next_guard, _) = cvar
+                    .wait_timeout(slot_guard, Duration::from_millis(25))
+                    .unwrap_or_else(|error| error.into_inner());
+                slot_guard = next_guard;
+                if slot_guard.is_none() {
+                    drop(slot_guard);
+                    generation.checkpoint()?;
+                    slot_guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+                }
+            }
+            continue;
+        }
+
+        let leader_guard = leader_guard.expect("leader guard must be present when not waiting");
+        if let Err(error) = crate::media_executor::checkpoint() {
+            leader_guard.finish(InFlightTileOutcome::LeaderCanceled);
+            return Err(error);
+        }
+
+        let load_result = (|| -> Result<Arc<Vec<u8>>, String> {
+            let source = image_resource_policy::ImageSource::open(file_path, OperationClass::Tile)
+                .map_err(|error| policy_error(OperationClass::Tile, error))?;
+            let limits =
+                image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile);
+            let encoded_reserve = source.encoded_len().checked_mul(4).ok_or_else(|| {
+                policy_error(
+                    OperationClass::Tile,
+                    image_resource_policy::ResourcePolicyError::AllocationOverflow,
+                )
+            })?;
+            if encoded_reserve > limits.max_working_bytes {
+                return Err(policy_error(
+                    OperationClass::Tile,
+                    image_resource_policy::ResourcePolicyError::WorkingBytesExceedLimit {
+                        bytes: encoded_reserve,
+                        max: limits.max_working_bytes,
+                    },
+                ));
+            }
+            let source_bytes =
+                source.read_bytes().map_err(|error| policy_error(OperationClass::Tile, error))?;
+            let bytes = Arc::new(source_bytes);
+            crate::media_executor::checkpoint()?;
+            generation.validate_source()?;
+            let root_state = generation.state.lock().unwrap_or_else(|error| error.into_inner());
+            generation.validate(&root_state)?;
+            let mut guard =
+                cache.lock().map_err(|_| "JPEG tile source cache lock is poisoned".to_string())?;
+            if guard.root_epoch(&generation.root_key) != root_epoch {
+                return Err("JPEG tile source generation is stale".into());
+            }
+            let max_cache_bytes = CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES.load(Ordering::Relaxed);
+            // If only the global memory-trim epoch advanced (e.g. idle trim or limit change),
+            // skip pinning into memory while still returning the valid bytes for this non-cleared root.
+            let _ = guard.publish_for_root(
+                epoch,
+                Some(&generation.root_key),
+                root_epoch,
+                source_key.clone(),
+                &bytes,
+                max_cache_bytes,
+            );
+            Ok(bytes)
+        })();
+
+        match load_result {
+            Ok(bytes) => {
+                leader_guard.finish(InFlightTileOutcome::Ready(Arc::clone(&bytes)));
+                return Ok(bytes);
+            }
+            Err(error) => {
+                if crate::media_executor::checkpoint().is_err() {
+                    leader_guard.finish(InFlightTileOutcome::LeaderCanceled);
+                } else {
+                    leader_guard.finish(InFlightTileOutcome::Failed(error.clone()));
+                }
+                return Err(error);
+            }
         }
     }
-    drop(guard);
-    crate::media_executor::checkpoint()?;
-
-    let source = image_resource_policy::ImageSource::open(file_path, OperationClass::Tile)
-        .map_err(|error| policy_error(OperationClass::Tile, error))?;
-    let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile);
-    let encoded_reserve = source.encoded_len().checked_mul(4).ok_or_else(|| {
-        policy_error(
-            OperationClass::Tile,
-            image_resource_policy::ResourcePolicyError::AllocationOverflow,
-        )
-    })?;
-    if encoded_reserve > limits.max_working_bytes {
-        return Err(policy_error(
-            OperationClass::Tile,
-            image_resource_policy::ResourcePolicyError::WorkingBytesExceedLimit {
-                bytes: encoded_reserve,
-                max: limits.max_working_bytes,
-            },
-        ));
-    }
-    let source_bytes =
-        source.read_bytes().map_err(|error| policy_error(OperationClass::Tile, error))?;
-    let bytes = Arc::new(source_bytes);
-    crate::media_executor::checkpoint()?;
-    generation.validate_source()?;
-    let root_state = generation.state.lock().unwrap_or_else(|error| error.into_inner());
-    generation.validate(&root_state)?;
-    let mut guard =
-        cache.lock().map_err(|_| "JPEG tile source cache lock is poisoned".to_string())?;
-    let max_cache_bytes = CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES.load(Ordering::Relaxed);
-    guard.publish(epoch, source_key, &bytes, max_cache_bytes)?;
-
-    Ok(bytes)
 }
 
 fn invalidate_tile_source_cache() {
@@ -1207,12 +1438,22 @@ fn invalidate_tile_source_cache() {
     guard.invalidate();
 }
 
+fn invalidate_tile_source_cache_for_root(cache_root: &Path) {
+    let root_key = cache_root_key(cache_root);
+    let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    guard.invalidate_root(&root_key);
+}
+
 pub fn trim_tile_source_cache() {
     invalidate_tile_source_cache();
 }
 
 pub fn set_tile_source_cache_limit(limit_bytes: u64) {
     CUSTOM_MAX_TILE_SOURCE_CACHE_BYTES.store(limit_bytes, Ordering::Relaxed);
+    image_resource_policy::set_performance_mode(
+        if limit_bytes <= LOW_MEMORY_TILE_SOURCE_CACHE_BYTES { "lowMemory" } else { "balanced" },
+    );
     if let Some(cache) = JPEG_TILE_SOURCE_CACHE.get() {
         let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         let should_evict = guard
@@ -1234,7 +1475,7 @@ pub fn calculate_tile_cache_limit_for_performance_mode(performance_mode: &str) -
     match performance_mode {
         "fast" => 256 * 1024 * 1024,
         "balanced" => 128 * 1024 * 1024,
-        "lowMemory" => 64 * 1024 * 1024,
+        "lowMemory" => LOW_MEMORY_TILE_SOURCE_CACHE_BYTES,
         _ => DEFAULT_MAX_TILE_SOURCE_CACHE_BYTES,
     }
 }
@@ -1319,6 +1560,7 @@ fn reduced_jpeg_policy_error(
 /// sequential 8-bit RGB/YCbCr and grayscale JPEGs; progressive, lossless, non-8-bit, CMYK/YCCK,
 /// and codec failures use the existing full decoder so their established colour and error
 /// semantics remain intact.
+#[cfg(test)]
 fn try_decode_reduced_jpeg(
     file_path: &Path,
     operation: OperationClass,
@@ -1345,25 +1587,48 @@ fn try_decode_reduced_jpeg_bytes(
     requested_max_dimension: u32,
     container_orientation: Option<Orientation>,
 ) -> Result<ReducedJpegDecode, image::ImageError> {
+    try_decode_reduced_jpeg_bytes_with_parsed(
+        source_bytes,
+        None,
+        None,
+        operation,
+        requested_max_dimension,
+        container_orientation,
+    )
+}
+
+fn try_decode_reduced_jpeg_bytes_with_parsed(
+    source_bytes: &[u8],
+    parsed_orientation: Option<(u32, u32, Orientation)>,
+    parsed_decoder: Option<libjpeg_turbo_rs::Decoder<'_>>,
+    operation: OperationClass,
+    requested_max_dimension: u32,
+    container_orientation: Option<Orientation>,
+) -> Result<ReducedJpegDecode, image::ImageError> {
     image_checkpoint()?;
     let encoded_len = source_bytes.len() as u64;
     image_resource_policy::validate_decoder_input_reservation(encoded_len, operation)
         .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
-    let (orientation_width, orientation_height, orientation) = match jpeg_orientation(source_bytes)
-    {
-        Ok(value) => value,
-        Err(_) => return Ok(ReducedJpegDecode::Fallback),
+    let (orientation_width, orientation_height, orientation) = match parsed_orientation {
+        Some(value) => value,
+        None => match jpeg_orientation(source_bytes) {
+            Ok(value) => value,
+            Err(_) => return Ok(ReducedJpegDecode::Fallback),
+        },
     };
     let orientation = container_orientation.unwrap_or(orientation);
     image_resource_policy::validate_dimensions(
         orientation_width,
         orientation_height,
-        &image_resource_policy::PolicyLimits::for_operation(operation),
+        &image_resource_policy::PolicyLimits::for_active_operation(operation),
     )
     .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
-    let mut decoder = match libjpeg_turbo_rs::Decoder::new(source_bytes) {
-        Ok(decoder) => decoder,
-        Err(_) => return Ok(ReducedJpegDecode::Fallback),
+    let mut decoder = match parsed_decoder {
+        Some(decoder) => decoder,
+        None => match libjpeg_turbo_rs::Decoder::new(source_bytes) {
+            Ok(decoder) => decoder,
+            Err(_) => return Ok(ReducedJpegDecode::Fallback),
+        },
     };
     let header = decoder.header();
     let source_width = u32::from(header.width);
@@ -1465,66 +1730,56 @@ fn decode_image_with_orientation_for_operation(
 
 fn decode_image_with_orientation_for_preview(
     file_path: &Path,
+    source_lease: Option<&image_resource_policy::ImageSource>,
     max_dimension: u32,
 ) -> Result<DynamicImage, image::ImageError> {
-    decode_image_with_orientation_with_preview_limit(
+    decode_image_with_orientation_with_preview_limit_from_source(
         file_path,
+        source_lease,
         OperationClass::Preview,
         Some(max_dimension),
     )
 }
 
+#[cfg(test)]
 fn decode_image_with_orientation_with_preview_limit(
     file_path: &Path,
     operation: OperationClass,
     preview_max_dimension: Option<u32>,
 ) -> Result<DynamicImage, image::ImageError> {
-    image_checkpoint()?;
+    decode_image_with_orientation_with_preview_limit_from_source(
+        file_path,
+        None,
+        operation,
+        preview_max_dimension,
+    )
+}
 
-    if crate::raw_preview::is_bounded_raw(file_path) {
-        let (bytes, container_orientation) =
-            crate::raw_preview::embedded_preview(file_path, operation)
-                .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
-        return decode_embedded_jpeg(
-            &bytes,
-            operation,
-            preview_max_dimension,
-            container_orientation,
-        );
-    }
-
-    if let Some(max_dimension) = preview_max_dimension {
-        match try_decode_reduced_jpeg(file_path, operation, max_dimension)? {
-            ReducedJpegDecode::Reduced(image) => {
-                record_jpeg_reduced_decode(operation, image.width(), image.height());
-                return Ok(image);
-            }
-            ReducedJpegDecode::Fallback => {
-                record_jpeg_fallback();
-            }
-            ReducedJpegDecode::NotApplicable => {}
-        }
-    }
-    let source =
-        image_resource_policy::ImageSource::open(file_path, operation).map_err(|error| {
-            image_resource_policy::record_rejection(operation);
-            image::ImageError::IoError(std::io::Error::other(error))
-        })?;
-    let mut decoder = image_resource_policy::decoder_for_source(&source, operation)?;
+fn finish_full_decode<D: ImageDecoder>(
+    mut decoder: D,
+    encoded_len: u64,
+    operation: OperationClass,
+    preview_max_dimension: Option<u32>,
+    container_orientation: Option<Orientation>,
+    record_jpeg_full: bool,
+) -> Result<DynamicImage, image::ImageError> {
     let (width, height) = decoder.dimensions();
     let decoder_bytes = decoder.total_bytes();
     image_resource_policy::validate_decoder_memory_with_source(
         width,
         height,
         decoder_bytes,
-        source.encoded_len(),
+        encoded_len,
         operation,
     )
     .map_err(|error| {
         image_resource_policy::record_rejection(operation);
         image::ImageError::IoError(std::io::Error::other(error))
     })?;
-    let orientation = decoder.orientation()?;
+    let orientation = match container_orientation {
+        Some(orientation) => orientation,
+        None => decoder.orientation()?,
+    };
     if let Some(max_dimension) = preview_max_dimension {
         let (oriented_width, oriented_height) = oriented_dimensions(width, height, orientation);
         if oriented_width > max_dimension || oriented_height > max_dimension {
@@ -1533,12 +1788,13 @@ fn decode_image_with_orientation_with_preview_limit(
                 oriented_height,
                 max_dimension,
             );
-            image_resource_policy::validate_preview_resize_memory(
+            image_resource_policy::validate_resize_memory(
                 (oriented_width, oriented_height),
                 output_dimensions,
                 u64::from(decoder.color_type().bytes_per_pixel()),
-                source.encoded_len(),
+                encoded_len,
                 decoder_bytes,
+                operation,
             )
             .map_err(|error| {
                 image_resource_policy::record_rejection(operation);
@@ -1550,10 +1806,94 @@ fn decode_image_with_orientation_with_preview_limit(
     let mut image = DynamicImage::from_decoder(decoder)?;
     image_checkpoint()?;
     image.apply_orientation(orientation);
-    if is_jpeg_path(file_path) {
+    if record_jpeg_full {
         record_jpeg_full_decode(image.width(), image.height());
     }
     Ok(image)
+}
+
+fn decode_image_with_orientation_with_preview_limit_from_source(
+    file_path: &Path,
+    source_lease: Option<&image_resource_policy::ImageSource>,
+    operation: OperationClass,
+    preview_max_dimension: Option<u32>,
+) -> Result<DynamicImage, image::ImageError> {
+    image_checkpoint()?;
+
+    if crate::raw_preview::is_bounded_raw(file_path) {
+        let (bytes, container_orientation) = match source_lease {
+            Some(source) => {
+                crate::raw_preview::embedded_preview_from_source(file_path, source, operation)
+            }
+            None => crate::raw_preview::embedded_preview(file_path, operation),
+        }
+        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
+        return decode_embedded_jpeg(
+            &bytes,
+            operation,
+            preview_max_dimension,
+            container_orientation,
+        );
+    }
+
+    let owned_source;
+    let source = match source_lease {
+        Some(source) => source,
+        None => {
+            owned_source = image_resource_policy::ImageSource::open(file_path, operation).map_err(
+                |error| {
+                    image_resource_policy::record_rejection(operation);
+                    image::ImageError::IoError(std::io::Error::other(error))
+                },
+            )?;
+            &owned_source
+        }
+    };
+
+    if let Some(max_dimension) = preview_max_dimension {
+        if is_jpeg_path(file_path) {
+            image_resource_policy::validate_decoder_input_reservation(
+                source.encoded_len(),
+                operation,
+            )
+            .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
+            let source_bytes = source.read_bytes().map_err(|error| {
+                image_resource_policy::record_rejection(operation);
+                image::ImageError::IoError(std::io::Error::other(error))
+            })?;
+            match try_decode_reduced_jpeg_bytes(&source_bytes, operation, max_dimension, None)? {
+                ReducedJpegDecode::Reduced(image) => {
+                    record_jpeg_reduced_decode(operation, image.width(), image.height());
+                    return Ok(image);
+                }
+                ReducedJpegDecode::Fallback => {
+                    record_jpeg_fallback();
+                }
+                ReducedJpegDecode::NotApplicable => {}
+            }
+            // Reuse the already-read JPEG bytes directly instead of opening and reading the
+            // file from disk a second time on non-reduced or fallback JPEG decode paths.
+            let decoder = image_resource_policy::decoder_for_bytes(&source_bytes, operation)?;
+            return finish_full_decode(
+                decoder,
+                source.encoded_len(),
+                operation,
+                preview_max_dimension,
+                None,
+                true,
+            );
+        }
+    }
+
+    let decoder = image_resource_policy::decoder_for_source(source, operation)?;
+    finish_full_decode(
+        decoder,
+        source.encoded_len(),
+        operation,
+        preview_max_dimension,
+        None,
+        is_jpeg_path(file_path),
+    )
 }
 
 fn embedded_jpeg_decoder(
@@ -1564,7 +1904,7 @@ fn embedded_jpeg_decoder(
         .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
     let mut reader =
         ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
-    let policy = image_resource_policy::PolicyLimits::for_operation(operation);
+    let policy = image_resource_policy::PolicyLimits::for_active_operation(operation);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(policy.max_dimension);
     limits.max_image_height = Some(policy.max_dimension);
@@ -1575,33 +1915,69 @@ fn embedded_jpeg_decoder(
 
 fn load_embedded_raw_image(
     path: &Path,
+    source_lease: Option<&image_resource_policy::ImageSource>,
     operation: OperationClass,
     max_dimension: Option<u32>,
 ) -> Result<(DynamicImage, Option<Vec<u8>>), image::ImageError> {
-    let (bytes, container_orientation) = crate::raw_preview::embedded_preview(path, operation)
-        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
+    let (bytes, container_orientation) = match source_lease {
+        Some(source) => crate::raw_preview::embedded_preview_from_source(path, source, operation),
+        None => crate::raw_preview::embedded_preview(path, operation),
+    }
+    .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
     let mut decoder = embedded_jpeg_decoder(&bytes, operation)?;
+    let (width, height) = decoder.dimensions();
+    let exif_orientation = decoder.orientation()?;
     let profile = decoder.icc_profile()?;
-    if let Some(profile) = &profile {
+    let parsed_turbo = if let Some(profile) = &profile {
         image_resource_policy::validate_metadata_bytes(
             profile.len() as u64,
-            &image_resource_policy::PolicyLimits::for_operation(operation),
+            &image_resource_policy::PolicyLimits::for_active_operation(operation),
         )
         .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
-        let header = libjpeg_turbo_rs::Decoder::new(&bytes).map_err(|error| {
+        let turbo = libjpeg_turbo_rs::Decoder::new(&bytes).map_err(|error| {
             image::ImageError::IoError(std::io::Error::other(error.to_string()))
         })?;
         if matches!(
-            header.jpeg_color_space(),
+            turbo.jpeg_color_space(),
             libjpeg_turbo_rs::ColorSpace::Cmyk | libjpeg_turbo_rs::ColorSpace::Ycck
         ) {
             return Err(image::ImageError::IoError(std::io::Error::other(
                 "Embedded RAW CMYK/YCCK profile cannot be preserved after RGB decoding",
             )));
         }
+        Some(turbo)
+    } else {
+        None
+    };
+
+    if let Some(bound) = max_dimension {
+        match try_decode_reduced_jpeg_bytes_with_parsed(
+            &bytes,
+            Some((width, height, exif_orientation)),
+            parsed_turbo,
+            operation,
+            bound,
+            container_orientation,
+        )? {
+            ReducedJpegDecode::Reduced(image) => {
+                drop(decoder);
+                record_jpeg_reduced_decode(operation, image.width(), image.height());
+                return Ok((image, profile));
+            }
+            ReducedJpegDecode::Fallback => record_jpeg_fallback(),
+            ReducedJpegDecode::NotApplicable => {}
+        }
     }
-    drop(decoder);
-    let image = decode_embedded_jpeg(&bytes, operation, max_dimension, container_orientation)?;
+
+    let effective_orientation = container_orientation.unwrap_or(exif_orientation);
+    let image = finish_full_decode(
+        decoder,
+        bytes.len() as u64,
+        operation,
+        max_dimension,
+        Some(effective_orientation),
+        true,
+    )?;
     Ok((image, profile))
 }
 
@@ -1637,35 +2013,15 @@ fn decode_embedded_jpeg(
             ReducedJpegDecode::NotApplicable => {}
         }
     }
-    let mut decoder = embedded_jpeg_decoder(bytes, operation)?;
-    let (width, height) = decoder.dimensions();
-    let decoder_bytes = decoder.total_bytes();
-    image_resource_policy::validate_decoder_memory_with_source(
-        width,
-        height,
-        decoder_bytes,
+    let decoder = embedded_jpeg_decoder(bytes, operation)?;
+    finish_full_decode(
+        decoder,
         bytes.len() as u64,
         operation,
+        max_dimension,
+        container_orientation,
+        true,
     )
-    .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
-    let orientation = container_orientation.unwrap_or(decoder.orientation()?);
-    if let Some(bound) = max_dimension {
-        let oriented = oriented_dimensions(width, height, orientation);
-        image_resource_policy::validate_preview_resize_memory(
-            oriented,
-            image_resource_policy::preview_resize_dimensions(oriented.0, oriented.1, bound),
-            u64::from(decoder.color_type().bytes_per_pixel()),
-            bytes.len() as u64,
-            decoder_bytes,
-        )
-        .map_err(|error| reduced_jpeg_policy_error(operation, error))?;
-    }
-    image_checkpoint()?;
-    let mut image = DynamicImage::from_decoder(decoder)?;
-    image_checkpoint()?;
-    image.apply_orientation(orientation);
-    record_jpeg_full_decode(image.width(), image.height());
-    Ok(image)
 }
 
 fn image_checkpoint() -> Result<(), image::ImageError> {
@@ -1745,7 +2101,7 @@ fn raw_tile_bounds(
 
 fn generate_jpeg_tile(source: &[u8], bounds: TileBounds) -> Result<Vec<u8>, String> {
     crate::media_executor::checkpoint()?;
-    let limits = image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile);
+    let limits = image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile);
     image_resource_policy::validate_input_bytes(source.len() as u64, &limits)
         .map_err(|error| policy_error(OperationClass::Tile, error))?;
     let (raw_width, raw_height, orientation) = jpeg_orientation(source)?;
@@ -1940,8 +2296,8 @@ fn validate_jpeg_tile_scratch(source: &[u8], bounds: TileBounds) -> Result<(), S
             .ok_or(ResourcePolicyError::AllocationOverflow)
     };
     let bytes = estimate().map_err(|error| policy_error(OperationClass::Tile, error))?;
-    let max =
-        image_resource_policy::PolicyLimits::for_operation(OperationClass::Tile).max_working_bytes;
+    let max = image_resource_policy::PolicyLimits::for_active_operation(OperationClass::Tile)
+        .max_working_bytes;
     if bytes > max {
         return Err(policy_error(
             OperationClass::Tile,
@@ -2145,28 +2501,127 @@ fn parse_modified_epoch_nanos(value: &str) -> Option<u128> {
     })
 }
 
+/// Validates that `cache_root` is not redirected (symlink/reparse) and that `path` is a
+/// non-symlink, non-reparse regular file canonically contained within `cache_root`.
+pub(crate) fn validate_cached_file_in_root(cache_root: &Path, path: &Path) -> Option<fs::Metadata> {
+    if is_redirected_cache_root(cache_root) {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(cache_root).ok()?;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_file()
+        || is_windows_reparse_point(&metadata)
+    {
+        return None;
+    }
+    let canonical_path = fs::canonicalize(path).ok()?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(metadata)
+}
+
+fn cache_entry_last_activity(metadata: &fs::Metadata) -> SystemTime {
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    match metadata.accessed() {
+        Ok(accessed) if accessed > modified => accessed,
+        _ => modified,
+    }
+}
+
+fn touch_cache_file_best_effort(cache_root: &Path, path: &Path, now: SystemTime) {
+    let Some(expected_meta) = validate_cached_file_in_root(cache_root, path) else {
+        return;
+    };
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        let _ = &expected_meta;
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES (0x0100) updates timestamps without requiring write data access;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) prevents TOCTOU symlink/reparse following.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        options.write(true);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o400000;
+            options.custom_flags(O_NOFOLLOW);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o100000;
+            options.custom_flags(O_NOFOLLOW);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0x0100;
+            options.custom_flags(O_NOFOLLOW);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = &expected_meta;
+        options.write(true);
+    }
+    let Ok(file) = options.open(path) else {
+        return;
+    };
+    let Ok(opened_meta) = file.metadata() else {
+        return;
+    };
+    if opened_meta.file_type().is_symlink()
+        || !opened_meta.file_type().is_file()
+        || is_windows_reparse_point(&opened_meta)
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != expected_meta.dev() || opened_meta.ino() != expected_meta.ino() {
+            return;
+        }
+    }
+    let times = fs::FileTimes::new().set_modified(now).set_accessed(now);
+    let _ = file.set_times(times);
+}
+
 fn cached_asset_from_disk(
     cache_root: &Path,
     cache_hash: &str,
     formats: &[GeneratedImageFormat],
     svg_dimensions: Option<(u32, u32)>,
 ) -> Option<GeneratedImageAsset> {
+    if is_redirected_cache_root(cache_root) {
+        return None;
+    }
     for format in formats {
         let path = cache_root.join(format!("{}.{}", cache_hash, format.extension()));
-        if let Ok(metadata) = fs::metadata(&path) {
-            if !metadata.is_file() {
-                continue;
-            }
-            let dimensions =
-                if *format == GeneratedImageFormat::Svg { svg_dimensions } else { None };
-            return Some(build_generated_image_asset_with_size(
-                &path,
-                cache_hash,
-                *format,
-                dimensions,
-                Some(metadata.len()),
-            ));
+        let Some(metadata) = validate_cached_file_in_root(cache_root, &path) else {
+            continue;
+        };
+        let now = SystemTime::now();
+        let last_activity = cache_entry_last_activity(&metadata);
+        if now.duration_since(last_activity).is_ok_and(|age| age >= CACHE_HIT_TOUCH_INTERVAL) {
+            touch_cache_file_best_effort(cache_root, &path, now);
         }
+        let dimensions = if *format == GeneratedImageFormat::Svg { svg_dimensions } else { None };
+        return Some(build_generated_image_asset_with_size(
+            &path,
+            cache_hash,
+            *format,
+            dimensions,
+            Some(metadata.len()),
+        ));
     }
 
     None
@@ -2298,11 +2753,11 @@ pub(crate) fn temp_generated_asset_root() -> PathBuf {
         {
             return overridden;
         }
-        return std::env::temp_dir().join(format!(
+        std::env::temp_dir().join(format!(
             "lightframe-generated-assets-test-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
+        ))
     }
     #[cfg(not(test))]
     {
@@ -2310,14 +2765,29 @@ pub(crate) fn temp_generated_asset_root() -> PathBuf {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn get_or_create_cached_png_asset(
     file_path: &Path,
     cache_root: &Path,
     cache_key: &str,
     encode_png: impl FnOnce() -> Result<(Vec<u8>, Option<(u32, u32)>), String>,
 ) -> Result<GeneratedImageAsset, String> {
+    let generation = CacheGeneration::capture(cache_root)?;
+    get_or_create_cached_png_asset_with_generation(
+        file_path, cache_root, cache_key, generation, encode_png,
+    )
+}
+
+pub(crate) fn get_or_create_cached_png_asset_with_generation(
+    file_path: &Path,
+    cache_root: &Path,
+    cache_key: &str,
+    generation: CacheGeneration,
+    encode_png: impl FnOnce() -> Result<(Vec<u8>, Option<(u32, u32)>), String>,
+) -> Result<GeneratedImageAsset, String> {
+    generation.ensure_current()?;
     let metadata = resolve_source_metadata(file_path, None, None)?;
-    let generation = CacheGeneration::capture(cache_root)?.with_source(file_path, &metadata)?;
+    let generation = generation.with_source(file_path, &metadata)?;
     let versioned_key =
         format!("{cache_key}|{}|{}", metadata.modified_epoch_nanos, metadata.size_bytes);
     let cache_hash = hash_cache_key(&versioned_key);
@@ -2334,6 +2804,7 @@ pub(crate) fn get_or_create_cached_png_asset(
 
     generation.checkpoint()?;
     let (png_bytes, dimensions) = encode_png()?;
+    generation.ensure_current()?;
     cache_asset_bytes(
         &generation,
         cache_root,
@@ -2512,6 +2983,10 @@ pub fn clear_generated_cache(
     app_cache_dir: &Path,
     scope: GeneratedCacheClearScope,
 ) -> Result<GeneratedCacheSummary, String> {
+    if cache_scope_matches(scope, GeneratedCacheClearScope::AnimationFrames) {
+        crate::animation::clear_animation_decoder_cache();
+    }
+
     for (_, cache_root) in generated_cache_scope_roots(app_cache_dir)
         .into_iter()
         .filter(|(candidate, _)| cache_scope_matches(scope, *candidate))
@@ -2606,7 +3081,7 @@ fn generated_cache_bucket(
 }
 
 fn clear_generated_cache_root(cache_root: &Path) -> Result<(), String> {
-    let state = cache_root_state(cache_root);
+    let (_, state) = cache_root_state(cache_root);
     {
         let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
         if guard.retiring {
@@ -2618,7 +3093,7 @@ fn clear_generated_cache_root(cache_root: &Path) -> Result<(), String> {
     // Retire the namespace before scanning. New publishers cannot enter it until removal
     // finishes, and pre-clear jobs retain the old epoch forever. Preserve unrelated files.
     if cache_root.file_name().is_some_and(|name| name == "tiles") {
-        invalidate_tile_source_cache();
+        invalidate_tile_source_cache_for_root(cache_root);
     }
     let result = (|| {
         for (path, _) in generated_cache_entries(cache_root)? {
@@ -2694,6 +3169,20 @@ fn generated_cache_scope_label(scope: GeneratedCacheClearScope) -> &'static str 
 }
 
 fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
+    cleanup_cache_best_effort_with_limits(
+        cache_root,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_BYTES,
+        ORPHAN_TEMP_FILE_MAX_AGE,
+    )
+}
+
+fn cleanup_cache_best_effort_with_limits(
+    cache_root: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    orphan_temp_max_age: Duration,
+) -> Option<RetainedCache> {
     let Ok(generation) = CacheGeneration::capture(cache_root) else {
         return None;
     };
@@ -2711,21 +3200,85 @@ fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
         Err(_) => return None,
     };
 
-    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    let now = SystemTime::now();
+    let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     let mut total_bytes = 0_u64;
 
-    for entry in read_dir {
-        let entry = entry.ok()?;
+    for entry_result in read_dir {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                crate::logging::warn!(
+                    "thumbnails",
+                    "Skipping unreadable entry during cache sweep in '{}': {}",
+                    crate::logging::redact_path(&root),
+                    error
+                );
+                continue;
+            }
+        };
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
+        let entry_path = entry.path();
+
+        if is_generated_cache_temp_filename(&file_name) {
+            let entry_metadata = match fs::symlink_metadata(&entry_path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        crate::logging::warn!(
+                            "thumbnails",
+                            "Failed to stat temp cache file '{}': {}",
+                            crate::logging::redact_path(&entry_path),
+                            error
+                        );
+                    }
+                    continue;
+                }
+            };
+            if entry_metadata.file_type().is_symlink()
+                || !entry_metadata.file_type().is_file()
+                || is_windows_reparse_point(&entry_metadata)
+            {
+                continue;
+            }
+            let modified = entry_metadata.modified().unwrap_or(UNIX_EPOCH);
+            if now.duration_since(modified).is_ok_and(|age| age >= orphan_temp_max_age) {
+                let state = generation.state.lock().unwrap_or_else(|error| error.into_inner());
+                if generation.validate(&state).is_err() {
+                    return None;
+                }
+                if let Err(error) = fs::remove_file(&entry_path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        crate::logging::warn!(
+                            "thumbnails",
+                            "Failed to reap orphaned temp cache file '{}': {}",
+                            crate::logging::redact_path(&entry_path),
+                            error
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
         if !is_generated_cache_filename(&file_name) {
             continue;
         }
 
-        let entry_path = entry.path();
         let entry_metadata = match fs::symlink_metadata(&entry_path) {
             Ok(metadata) => metadata,
-            Err(_) => return None,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    crate::logging::warn!(
+                        "thumbnails",
+                        "Failed to stat cache entry '{}': {}",
+                        crate::logging::redact_path(&entry_path),
+                        error
+                    );
+                }
+                continue;
+            }
         };
         if entry_metadata.file_type().is_symlink()
             || !entry_metadata.file_type().is_file()
@@ -2736,31 +3289,46 @@ fn cleanup_cache_best_effort(cache_root: &Path) -> Option<RetainedCache> {
 
         let size = entry_metadata.len();
         total_bytes = total_bytes.saturating_add(size);
-        let modified = entry_metadata.modified().unwrap_or(UNIX_EPOCH);
-        entries.push((entry_path, modified, size));
+        let last_activity = cache_entry_last_activity(&entry_metadata);
+        entries.push((entry_path, last_activity, size));
     }
 
-    if entries.len() <= MAX_CACHE_ENTRIES && total_bytes <= MAX_CACHE_BYTES {
+    if entries.len() <= max_entries && total_bytes <= max_bytes {
         generation.checkpoint().ok()?;
         return Some((entries.len(), total_bytes));
     }
 
-    entries.sort_by_key(|(_, modified, _)| *modified);
+    // Evict least-recently-active entries first (LRU via access/throttled-mtime activity).
+    entries.sort_by_key(|(_, last_activity, _)| *last_activity);
     let mut remaining_entries = entries.len();
+    let target_bytes = max_bytes * 9 / 10;
+    let target_entries = max_entries * 9 / 10;
 
     for (path, _, size) in entries {
-        if total_bytes <= MAX_CACHE_BYTES * 9 / 10
-            && remaining_entries <= MAX_CACHE_ENTRIES * 9 / 10
-        {
+        if total_bytes <= target_bytes && remaining_entries <= target_entries {
             break;
         }
         let state = generation.state.lock().unwrap_or_else(|error| error.into_inner());
         if generation.validate(&state).is_err() {
             return None;
         }
-        if fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(size);
-            remaining_entries = remaining_entries.saturating_sub(1);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(size);
+                remaining_entries = remaining_entries.saturating_sub(1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(size);
+                remaining_entries = remaining_entries.saturating_sub(1);
+            }
+            Err(error) => {
+                crate::logging::warn!(
+                    "thumbnails",
+                    "Failed to evict generated cache entry '{}': {}",
+                    crate::logging::redact_path(&path),
+                    error
+                );
+            }
         }
     }
     generation.checkpoint().ok()?;
@@ -2860,6 +3428,11 @@ fn is_generated_cache_filename(file_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lock_tile_source_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|error| error.into_inner())
+    }
 
     #[test]
     fn tiff_family_bounded_native_fixture_operations_and_cache_identity() {
@@ -3572,6 +4145,7 @@ mod tests {
 
     #[test]
     fn queued_generated_assets_keep_admission_generation_across_clear() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
         use crate::media_executor::Priority;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("photo.jpg");
@@ -3818,7 +4392,7 @@ mod tests {
         });
         let decoders = image_resource_policy::DECODER_STARTS.with(|count| count.get());
         let rejections = image_resource_policy::rejection_count();
-        let error = generate_best_thumbnail_jpeg(&path).unwrap_err().to_string();
+        let error = generate_best_thumbnail_jpeg(&path, None).unwrap_err().to_string();
         assert!(error.contains("Encoded image size"));
         assert!(!error.contains(&path.to_string_lossy().to_string()));
         assert!(image_resource_policy::rejection_count() > rejections);
@@ -4080,6 +4654,7 @@ mod tests {
 
     #[test]
     fn oriented_jpeg_tiles_use_displayed_dimensions_and_coordinates() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
         let dir = tempdir().unwrap();
         let image_path = dir.path().join("oriented-large.jpg");
         let cache_dir = dir.path().join("tiles");
@@ -4466,6 +5041,7 @@ mod tests {
             .iter()
             .any(|bucket| bucket.scope == "tempFallback" && bucket.file_count == 1));
 
+        let _anim_lock = crate::animation::lock_decoder_cache_for_test();
         let after = clear_generated_cache(&cache_root, GeneratedCacheClearScope::All).unwrap();
         assert_eq!(after.total_file_count, 0);
         assert_eq!(after.total_size_bytes, 0);
@@ -4700,6 +5276,7 @@ mod tests {
         fs::write(animation_dir.join(cache_file_name_for_index(3, "png")), b"anim").unwrap();
         let summary_with_anim = generated_cache_summary(cache_root);
         assert_eq!(summary_with_anim.total_file_count, 2);
+        let _anim_lock = crate::animation::lock_decoder_cache_for_test();
         let cleared_anim =
             clear_generated_cache(cache_root, GeneratedCacheClearScope::AnimationFrames).unwrap();
         assert_eq!(cleared_anim.total_file_count, 1);
@@ -4796,21 +5373,26 @@ mod tests {
 
     #[test]
     fn test_dynamic_tile_source_cache_limit() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
         let default_limit = get_tile_source_cache_limit();
         set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("fast"));
         assert_eq!(get_tile_source_cache_limit(), 256 * 1024 * 1024);
+        assert_eq!(image_resource_policy::active_performance_mode(), "balanced");
 
         set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("balanced"));
         assert_eq!(get_tile_source_cache_limit(), 128 * 1024 * 1024);
+        assert_eq!(image_resource_policy::active_performance_mode(), "balanced");
 
         set_tile_source_cache_limit(calculate_tile_cache_limit_for_performance_mode("lowMemory"));
         assert_eq!(get_tile_source_cache_limit(), 64 * 1024 * 1024);
+        assert_eq!(image_resource_policy::active_performance_mode(), "lowMemory");
 
         set_tile_source_cache_limit(default_limit);
     }
 
     #[test]
     fn test_trim_tile_source_cache_drops_cached_bytes() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
         let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
         {
             let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
@@ -4828,6 +5410,7 @@ mod tests {
 
     #[test]
     fn test_set_tile_source_cache_limit_evicts_oversized_entry() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
         let default_limit = get_tile_source_cache_limit();
         let cache = JPEG_TILE_SOURCE_CACHE.get_or_init(|| Mutex::new(JpegSourceCache::default()));
         {
@@ -4965,5 +5548,358 @@ mod tests {
             vec![0; 4 * 4 * 2]
         )
         .is_err());
+    }
+
+    #[test]
+    fn cleanup_reaps_old_orphan_tmp_files_and_preserves_fresh_and_unrelated_files() {
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbs");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let old_tmp = cache_dir.join(format!("{}.0.tmp", cache_file_name_for_index(1, "jpg")));
+        let fresh_tmp = cache_dir.join(format!("{}.1.tmp", cache_file_name_for_index(2, "jpg")));
+        let unrelated_tmp = cache_dir.join("user-notes.tmp");
+        let valid_entry = cache_dir.join(cache_file_name_for_index(3, "jpg"));
+
+        fs::write(&old_tmp, b"orphan").unwrap();
+        fs::write(&fresh_tmp, b"in-flight").unwrap();
+        fs::write(&unrelated_tmp, b"keep-me").unwrap();
+        fs::write(&valid_entry, b"valid").unwrap();
+
+        let stale_time = SystemTime::now() - Duration::from_secs(30 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_tmp)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale_time).set_accessed(stale_time))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&unrelated_tmp)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale_time).set_accessed(stale_time))
+            .unwrap();
+
+        let retained = cleanup_cache_best_effort(&cache_dir).unwrap();
+        assert_eq!(retained, (1, 5));
+        assert!(!old_tmp.exists(), "aged orphaned .tmp file should be reaped");
+        assert!(fresh_tmp.exists(), "fresh in-flight .tmp file must be preserved");
+        assert!(unrelated_tmp.exists(), "unrelated .tmp file must be preserved");
+        assert!(valid_entry.exists(), "valid cache entry must remain");
+    }
+
+    #[test]
+    fn cleanup_lru_preserves_recently_hit_entry_over_older_idle_entries() {
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbs");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let source_a = dir.path().join("a.jpg");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30])).save(&source_a).unwrap();
+        let meta_a = resolve_source_metadata(&source_a, None, None).unwrap();
+        let asset_a = get_or_create_thumbnail(&source_a, &meta_a, &cache_dir).unwrap();
+        let path_a = PathBuf::from(&asset_a.file_path);
+
+        let path_b = cache_dir.join(cache_file_name_for_index(10, "jpg"));
+        let path_c = cache_dir.join(cache_file_name_for_index(11, "jpg"));
+        fs::write(&path_b, vec![1u8; 4096]).unwrap();
+        fs::write(&path_c, vec![2u8; 4096]).unwrap();
+
+        // Make A oldest initially (2 hours ago), B 1 hour ago, C 30 minutes ago.
+        let now = SystemTime::now();
+        for (path, mins_ago) in [(&path_a, 120u64), (&path_b, 60), (&path_c, 30)] {
+            let ts = now - Duration::from_secs(mins_ago * 60);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(ts).set_accessed(ts))
+                .unwrap();
+        }
+
+        // Hitting A in cache refreshes its activity timestamp because it is older than
+        // CACHE_HIT_TOUCH_INTERVAL (5 min).
+        let hit_a = get_or_create_thumbnail(&source_a, &meta_a, &cache_dir).unwrap();
+        assert_eq!(hit_a.file_path, asset_a.file_path);
+
+        // Enforce a 2-entry cap so 1 entry must be evicted: B (oldest idle) is evicted while
+        // A (recently hit) and C survive.
+        let retained = cleanup_cache_best_effort_with_limits(
+            &cache_dir,
+            2,
+            1024 * 1024,
+            ORPHAN_TEMP_FILE_MAX_AGE,
+        )
+        .unwrap();
+        assert_eq!(retained.0, 1);
+        assert!(path_a.exists(), "recently hit entry A should survive LRU eviction");
+        assert!(!path_b.exists(), "oldest idle entry B should be evicted first");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_skips_unremovable_entry_and_still_evicts_remaining_stale_entries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbs");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let locked_path = cache_dir.join(cache_file_name_for_index(1, "jpg"));
+        let stale_path = cache_dir.join(cache_file_name_for_index(2, "jpg"));
+        let newest_path = cache_dir.join(cache_file_name_for_index(3, "jpg"));
+
+        fs::write(&locked_path, vec![0u8; 4096]).unwrap();
+        fs::write(&stale_path, vec![1u8; 4096]).unwrap();
+        fs::write(&newest_path, vec![2u8; 4096]).unwrap();
+
+        let now = SystemTime::now();
+        for (path, secs_ago) in [(&locked_path, 3600u64), (&stale_path, 1800), (&newest_path, 60)] {
+            let ts = now - Duration::from_secs(secs_ago);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(ts).set_accessed(ts))
+                .unwrap();
+        }
+
+        // Hold an open handle with FILE_SHARE_READ (no delete share) so removing locked_path fails.
+        let _lock_handle =
+            fs::OpenOptions::new().read(true).share_mode(1).open(&locked_path).unwrap();
+
+        let retained = cleanup_cache_best_effort_with_limits(
+            &cache_dir,
+            2,
+            1024 * 1024,
+            ORPHAN_TEMP_FILE_MAX_AGE,
+        )
+        .unwrap();
+        assert!(locked_path.exists(), "locked entry remains on disk");
+        assert!(!stale_path.exists(), "remaining stale entry must still be evicted");
+        assert_eq!(retained.0, 1);
+    }
+
+    #[test]
+    fn thumbnail_and_preview_cache_hits_do_not_open_source_file() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        image::RgbImage::from_pixel(320, 240, image::Rgb([50, 100, 150])).save(&source).unwrap();
+        let metadata = resolve_source_metadata(&source, None, None).unwrap();
+        let thumb_root = dir.path().join("thumbs");
+        let preview_root = dir.path().join("previews");
+
+        // Warm caches (miss).
+        let _ = get_or_create_thumbnail(&source, &metadata, &thumb_root).unwrap();
+        let _ = get_or_create_preview(&source, &metadata, &preview_root, 200, None).unwrap();
+
+        // Subsequent cache hits must not call ImageSource::open at all.
+        let opens_before = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+        let _ = get_or_create_thumbnail(&source, &metadata, &thumb_root).unwrap();
+        let _ = get_or_create_preview(&source, &metadata, &preview_root, 200, None).unwrap();
+        let opens_after = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+        assert_eq!(opens_after, opens_before, "cache hits must not open the source file");
+    }
+
+    #[test]
+    fn non_reduced_jpeg_decode_reads_file_from_disk_once() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("small.jpg");
+        image::RgbImage::from_pixel(128, 96, image::Rgb([70, 110, 150])).save(&source).unwrap();
+
+        let opens_before = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+        let reads_before = image_resource_policy::SOURCE_RESERVATIONS.with(|c| c.get());
+        let decoded = decode_image_with_orientation_with_preview_limit(
+            &source,
+            OperationClass::Preview,
+            Some(512),
+        )
+        .unwrap();
+        assert_eq!(decoded.dimensions(), (128, 96));
+        assert_eq!(
+            image_resource_policy::SOURCE_OPENS.with(|c| c.get()) - opens_before,
+            1,
+            "non-reduced JPEG preview should open source only once"
+        );
+        assert_eq!(
+            image_resource_policy::SOURCE_RESERVATIONS.with(|c| c.get()) - reads_before,
+            1,
+            "non-reduced JPEG preview should read source bytes only once"
+        );
+    }
+
+    #[test]
+    fn concurrent_tile_source_loads_coalesce_into_single_disk_read() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
+        trim_tile_source_cache();
+
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("coalesce.jpg");
+        image::RgbImage::from_pixel(256, 256, image::Rgb([30, 90, 180])).save(&source).unwrap();
+        let metadata = resolve_source_metadata(&source, None, None).unwrap();
+        let tile_root = dir.path().join("tiles");
+        fs::create_dir_all(&tile_root).unwrap();
+
+        let thread_count = 6;
+        let barrier = Arc::new(std::sync::Barrier::new(thread_count));
+        let total_opens = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..thread_count {
+            let barrier = Arc::clone(&barrier);
+            let total_opens = Arc::clone(&total_opens);
+            let source = source.clone();
+            let metadata = metadata.clone();
+            let tile_root = tile_root.clone();
+            handles.push(std::thread::spawn(move || {
+                let generation =
+                    CacheGeneration::for_source(&tile_root, &source, &metadata).unwrap();
+                let before = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+                barrier.wait();
+                let bytes = get_cached_jpeg_tile_source(&generation, &source, &metadata).unwrap();
+                let after = image_resource_policy::SOURCE_OPENS.with(|c| c.get());
+                total_opens.fetch_add(after - before, Ordering::Relaxed);
+                bytes
+            }));
+        }
+
+        let results: Vec<Arc<Vec<u8>>> =
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        for bytes in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], bytes), "coalesced waiters should share the same Arc");
+        }
+        assert_eq!(
+            total_opens.load(Ordering::Relaxed),
+            1,
+            "concurrent tile source loads must coalesce to a single file open"
+        );
+    }
+
+    #[test]
+    fn clearing_unrelated_tile_root_does_not_invalidate_other_roots_tile_load() {
+        let _tile_cache_guard = lock_tile_source_cache_for_test();
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let root_a = dir_a.path().join("tiles");
+        let root_b = dir_b.path().join("tiles");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let key_a = cache_root_key(&root_a);
+        let key_b = cache_root_key(&root_b);
+        let mut cache = JpegSourceCache::default();
+        let epoch = cache.epoch;
+        let root_epoch_a = cache.root_epoch(&key_a);
+
+        // Clearing an unrelated tile root B must NOT invalidate root A's in-flight publish.
+        cache.invalidate_root(&key_b);
+        assert!(cache
+            .publish_for_root(
+                epoch,
+                Some(&key_a),
+                root_epoch_a,
+                "a-key".to_string(),
+                &Arc::new(vec![1, 2, 3]),
+                1024,
+            )
+            .is_ok());
+
+        // Clearing root A itself MUST reject a stale publish for root A.
+        cache.invalidate_root(&key_a);
+        assert!(cache
+            .publish_for_root(
+                epoch,
+                Some(&key_a),
+                root_epoch_a,
+                "a-stale".to_string(),
+                &Arc::new(vec![4, 5, 6]),
+                1024,
+            )
+            .is_err());
+
+        // Distinct cache roots use distinct in-flight keys even when their epochs and source_key match.
+        let in_flight_key_a: InFlightTileKey = (epoch, key_a, 0, "same-source".to_string());
+        let in_flight_key_b: InFlightTileKey = (epoch, key_b, 0, "same-source".to_string());
+        assert_ne!(in_flight_key_a, in_flight_key_b);
+        let slot_a: InFlightTileSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_b: InFlightTileSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        cache.in_flight.insert(in_flight_key_a.clone(), Arc::clone(&slot_a));
+        cache.in_flight.insert(in_flight_key_b.clone(), Arc::clone(&slot_b));
+        assert_eq!(cache.in_flight.len(), 2);
+        assert!(!Arc::ptr_eq(
+            &cache.in_flight[&in_flight_key_a],
+            &cache.in_flight[&in_flight_key_b]
+        ));
+    }
+
+    #[test]
+    fn cached_asset_and_touch_reject_redirected_roots_and_symlinked_entries() {
+        let dir = tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbs");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("target.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30])).save(&outside_file).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&outside_file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_time).set_accessed(old_time))
+            .unwrap();
+        let original_modified = fs::metadata(&outside_file).unwrap().modified().unwrap();
+
+        // Direct traversal path outside cache_dir is unconditionally rejected on all platforms.
+        assert!(validate_cached_file_in_root(&cache_dir, &outside_file).is_none());
+        touch_cache_file_best_effort(&cache_dir, &outside_file, SystemTime::now());
+        assert_eq!(fs::metadata(&outside_file).unwrap().modified().unwrap(), original_modified);
+
+        // Symlinked cache entry inside cache_dir must neither be served nor touched.
+        let hash = "a".repeat(64);
+        let symlink_entry = cache_dir.join(format!("{hash}.jpg"));
+        #[cfg(unix)]
+        let file_link_ok = std::os::unix::fs::symlink(&outside_file, &symlink_entry).is_ok();
+        #[cfg(windows)]
+        let file_link_ok =
+            std::os::windows::fs::symlink_file(&outside_file, &symlink_entry).is_ok();
+        if file_link_ok {
+            assert!(validate_cached_file_in_root(&cache_dir, &symlink_entry).is_none());
+            assert!(cached_asset_from_disk(&cache_dir, &hash, &[GeneratedImageFormat::Jpeg], None)
+                .is_none());
+            touch_cache_file_best_effort(&cache_dir, &symlink_entry, SystemTime::now());
+            assert_eq!(fs::metadata(&outside_file).unwrap().modified().unwrap(), original_modified);
+        }
+
+        // Symlinked cache root must never be served.
+        let valid_in_outside = outside_dir.join(format!("{hash}.jpg"));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([30, 40, 50]))
+            .save(&valid_in_outside)
+            .unwrap();
+        let symlink_root = dir.path().join("thumbs-link");
+        #[cfg(unix)]
+        let dir_link_ok = std::os::unix::fs::symlink(&outside_dir, &symlink_root).is_ok();
+        #[cfg(windows)]
+        let dir_link_ok = std::os::windows::fs::symlink_dir(&outside_dir, &symlink_root).is_ok();
+        if dir_link_ok {
+            assert!(cached_asset_from_disk(
+                &symlink_root,
+                &hash,
+                &[GeneratedImageFormat::Jpeg],
+                None
+            )
+            .is_none());
+        }
+
+        // Verify the wrapper helper writes and reuses cached PNG assets cleanly.
+        let src_png = dir.path().join("wrapper-src.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3])).save(&src_png).unwrap();
+        let png_bytes = fs::read(&src_png).unwrap();
+        let png_cache = dir.path().join("png-cache");
+        let asset = get_or_create_cached_png_asset(&src_png, &png_cache, "wrap-k", || {
+            Ok((png_bytes.clone(), Some((8, 8))))
+        })
+        .unwrap();
+        assert!(Path::new(&asset.file_path).is_file());
     }
 }

@@ -4,8 +4,10 @@
 //! inspect encoded bytes and dimensions, then validate the allocation they are about to perform.
 
 use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ABSOLUTE_MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
@@ -15,14 +17,59 @@ pub const ABSOLUTE_MAX_OUTPUT_PIXELS: u64 = 160_000_000;
 pub const ABSOLUTE_MAX_WORKING_BYTES: u64 = 1_500 * 1024 * 1024;
 
 static POLICY_REJECTION_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(test))]
+static LOW_MEMORY_MODE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 type BeforeSourceOpenHook = Box<dyn FnOnce(&Path)>;
 #[cfg(test)]
 thread_local! {
     static BEFORE_SOURCE_OPEN: std::cell::RefCell<Option<BeforeSourceOpenHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_LOW_MEMORY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static DECODER_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static SOURCE_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static SOURCE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static SOURCE_VALIDATE_UNCHANGED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Configures whether image policy checks use the reduced `lowMemory` working-memory budget.
+/// Performance mode may lower working-memory budgets, never raise security ceilings.
+pub fn set_performance_mode(performance_mode: &str) {
+    let low_memory = matches!(performance_mode, "lowMemory" | "low_memory");
+    #[cfg(not(test))]
+    {
+        LOW_MEMORY_MODE.store(low_memory, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_LOW_MEMORY_MODE.with(|flag| flag.set(low_memory));
+    }
+}
+
+pub fn active_performance_mode() -> &'static str {
+    #[cfg(not(test))]
+    let low_memory = LOW_MEMORY_MODE.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let low_memory = TEST_LOW_MEMORY_MODE.with(|flag| flag.get());
+    if low_memory {
+        "lowMemory"
+    } else {
+        "balanced"
+    }
+}
+
+#[cfg(test)]
+pub fn with_performance_mode_for_test<T>(mode: &str, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LOW_MEMORY_MODE.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = TEST_LOW_MEMORY_MODE.with(|flag| flag.get());
+    set_performance_mode(mode);
+    let _restore = Restore(previous);
+    run()
 }
 
 #[cfg(all(test, windows))]
@@ -173,6 +220,11 @@ impl PolicyLimits {
         }
         limits
     }
+
+    /// Returns policy limits for `operation` adjusted by the active runtime performance mode.
+    pub fn for_active_operation(operation: OperationClass) -> Self {
+        Self::for_operation_with_performance(operation, active_performance_mode())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,11 +315,14 @@ impl ImageSource {
     }
     pub fn open(path: &Path, operation: OperationClass) -> Result<Self, ResourcePolicyError> {
         #[cfg(test)]
-        BEFORE_SOURCE_OPEN.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook(path);
-            }
-        });
+        {
+            SOURCE_OPENS.with(|count| count.set(count.get() + 1));
+            BEFORE_SOURCE_OPEN.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook(path);
+                }
+            });
+        }
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -278,11 +333,16 @@ impl ImageSource {
                 options.access_mode(0x8000_0000 | 0x0001_0000); // GENERIC_READ | DELETE
             }
         }
-        let file =
-            options.open(path).map_err(|_| ResourcePolicyError::SourceUnavailableOrChanged)?;
+        #[cfg(windows)]
+        let open_path = windows_extended_path_if_needed(path);
+        #[cfg(not(windows))]
+        let open_path = path.to_path_buf();
+        let file = options
+            .open(&open_path)
+            .map_err(|_| ResourcePolicyError::SourceUnavailableOrChanged)?;
         let metadata = file.metadata().map_err(|_| ResourcePolicyError::FileMetadataUnavailable)?;
         let mut source = Self::from_opened_snapshot(file, metadata, operation)?;
-        source.source_path = Some(path.to_path_buf());
+        source.source_path = Some(open_path);
         Ok(source)
     }
 
@@ -317,6 +377,8 @@ impl ImageSource {
     }
 
     pub(crate) fn validate_unchanged(&self) -> Result<(), ResourcePolicyError> {
+        #[cfg(test)]
+        SOURCE_VALIDATE_UNCHANGED_CALLS.with(|count| count.set(count.get() + 1));
         let actual =
             self.file.metadata().map_err(|_| ResourcePolicyError::SourceUnavailableOrChanged)?;
         if actual.len() != self.metadata.len()
@@ -639,7 +701,27 @@ pub fn decoder_for_source(
             .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?,
     )
     .with_guessed_format()?;
-    let policy = PolicyLimits::for_operation(operation);
+    let policy = PolicyLimits::for_active_operation(operation);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(policy.max_dimension);
+    limits.max_image_height = Some(policy.max_dimension);
+    limits.max_alloc = Some(policy.max_working_bytes);
+    reader.limits(limits);
+    reader.into_decoder()
+}
+
+pub fn decoder_for_bytes(
+    bytes: &[u8],
+    operation: OperationClass,
+) -> Result<impl image::ImageDecoder + '_, image::ImageError> {
+    validate_decoder_input_reservation(bytes.len() as u64, operation).map_err(|error| {
+        record_rejection(operation);
+        image::ImageError::IoError(std::io::Error::other(error))
+    })?;
+    #[cfg(test)]
+    DECODER_STARTS.with(|count| count.set(count.get() + 1));
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let policy = PolicyLimits::for_active_operation(operation);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(policy.max_dimension);
     limits.max_image_height = Some(policy.max_dimension);
@@ -798,7 +880,7 @@ pub fn validate_decoder_memory_with_source(
     encoded_bytes: u64,
     operation: OperationClass,
 ) -> Result<u64, ResourcePolicyError> {
-    let limits = PolicyLimits::for_operation(operation);
+    let limits = PolicyLimits::for_active_operation(operation);
     validate_dimensions(width, height, &limits)?;
     let retained_source_bytes = retained_source_bytes(encoded_bytes, operation)?;
     // Include retained samples, same-format rotation, decoder scratch, RGBA8 crop/conversion
@@ -848,7 +930,7 @@ pub fn validate_scaled_decoder_memory(
 ) -> Result<u64, ResourcePolicyError> {
     let (source_width, source_height) = source_dimensions;
     let (decoded_width, decoded_height) = decoded_dimensions;
-    let limits = PolicyLimits::for_operation(operation);
+    let limits = PolicyLimits::for_active_operation(operation);
     validate_dimensions(source_width, source_height, &limits)?;
     // The IDCT frame is an intermediate source for resizing, so it may exceed the final asset
     // limits. Admit its geometry under the source ceilings and its buffers under the memory
@@ -940,7 +1022,7 @@ fn retained_source_bytes(
     encoded_bytes: u64,
     operation: OperationClass,
 ) -> Result<u64, ResourcePolicyError> {
-    let limits = PolicyLimits::for_operation(operation);
+    let limits = PolicyLimits::for_active_operation(operation);
     validate_input_bytes(encoded_bytes, &limits)?;
     // JPEG and several other decoders read the entire source into a growing Vec during
     // `into_decoder`.  Reserve a second source-sized copy before constructing the decoder;
@@ -1010,7 +1092,7 @@ pub fn validate_export_memory_with_source(
 ) -> Result<u64, ResourcePolicyError> {
     let (source_width, source_height) = source_dimensions;
     let (width, height) = output_dimensions;
-    let limits = PolicyLimits::for_operation(OperationClass::ScaledExport);
+    let limits = PolicyLimits::for_active_operation(OperationClass::ScaledExport);
     validate_dimensions(source_width, source_height, &limits)?;
     validate_output_dimensions(width, height, &limits)?;
     let retained_source_bytes = retained_source_bytes(encoded_bytes, OperationClass::ScaledExport)?;
@@ -1045,23 +1127,25 @@ pub fn validate_export_memory_with_source(
     Ok(bytes)
 }
 
-/// Admit the Triangle preview resize before it allocates its RGBA32F vertical-pass buffer.
-pub fn validate_preview_resize_memory(
+/// Admit a Triangle resize for the given operation class before it allocates its RGBA32F
+/// vertical-pass buffer. Uses the active performance mode's working-memory budget.
+pub fn validate_resize_memory(
     source_dimensions: (u32, u32),
     output_dimensions: (u32, u32),
     sample_bytes: u64,
     encoded_bytes: u64,
     decoder_bytes: u64,
+    operation: OperationClass,
 ) -> Result<u64, ResourcePolicyError> {
     let (source_width, source_height) = source_dimensions;
     let (output_width, output_height) = output_dimensions;
-    let limits = PolicyLimits::for_operation(OperationClass::Preview);
+    let limits = PolicyLimits::for_active_operation(operation);
     validate_dimensions(source_width, source_height, &limits)?;
     validate_output_dimensions(output_width, output_height, &limits)?;
-    let retained_source_bytes = retained_source_bytes(encoded_bytes, OperationClass::Preview)?;
+    let retained_source_bytes = retained_source_bytes(encoded_bytes, operation)?;
     // DynamicImage can retain 16-bit and float samples. Triangle's intermediate is RGBA32F,
-    // while source/output retain their actual sample width; account for at least RGBA8.
-    let retained_bytes_per_pixel = sample_bytes.max(8);
+    // while source/output retain their actual sample width; account for at least RGBA8 (4 BPP).
+    let retained_bytes_per_pixel = sample_bytes.max(4);
     let source_pixels = checked_allocation_bytes(
         source_width.into(),
         source_height.into(),
@@ -1090,6 +1174,24 @@ pub fn validate_preview_resize_memory(
     Ok(bytes)
 }
 
+/// Admit the Triangle preview resize before it allocates its RGBA32F vertical-pass buffer.
+pub fn validate_preview_resize_memory(
+    source_dimensions: (u32, u32),
+    output_dimensions: (u32, u32),
+    sample_bytes: u64,
+    encoded_bytes: u64,
+    decoder_bytes: u64,
+) -> Result<u64, ResourcePolicyError> {
+    validate_resize_memory(
+        source_dimensions,
+        output_dimensions,
+        sample_bytes,
+        encoded_bytes,
+        decoder_bytes,
+        OperationClass::Preview,
+    )
+}
+
 pub fn validate_lossless_rotation_memory(
     width: u32,
     height: u32,
@@ -1102,7 +1204,7 @@ pub fn validate_lossless_rotation_memory(
         .and_then(|n| n.checked_add(scratch))
         .and_then(|n| n.checked_add(metadata_bytes))
         .ok_or(ResourcePolicyError::AllocationOverflow)?;
-    let max = PolicyLimits::for_operation(OperationClass::Rotate).max_working_bytes;
+    let max = PolicyLimits::for_active_operation(OperationClass::Rotate).max_working_bytes;
     if bytes > max {
         return Err(ResourcePolicyError::WorkingBytesExceedLimit { bytes, max });
     }
@@ -1116,7 +1218,7 @@ pub fn validate_allocation_for_operation(
     buffer_count: u64,
     operation: OperationClass,
 ) -> Result<usize, ResourcePolicyError> {
-    let limits = PolicyLimits::for_operation(operation);
+    let limits = PolicyLimits::for_active_operation(operation);
     let bytes = validate_working_memory(width, height, bytes_per_pixel, buffer_count, &limits)?;
     usize::try_from(bytes).map_err(|_| ResourcePolicyError::AllocationTooLargeForPlatform)
 }
@@ -1144,6 +1246,21 @@ pub fn record_rejection(_operation: OperationClass) {
 
 pub fn rejection_count() -> usize {
     POLICY_REJECTION_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn windows_extended_path_if_needed(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    if path.as_os_str().encode_wide().count() < 248 {
+        return path.to_path_buf();
+    }
+    crate::atomic_file::encode_windows_api_path(path)
+        .ok()
+        .and_then(|wide| {
+            wide.split_last().map(|(_, chars)| PathBuf::from(OsString::from_wide(chars)))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -1234,7 +1351,7 @@ mod tests {
 
         // The old source_pixels*2 estimate would fit under the budget. At 1/2 scale the codec
         // allocates three padded 4x2048 planes, so the checked model must reject this boundary.
-        let old_estimate = u64::from(encoded_bytes) * 2
+        let old_estimate = encoded_bytes * 2
             + u64::from(source_width) * u64::from(source_height) * 2
             + u64::from(decoded_width) * u64::from(decoded_height) * 3 * 3;
         assert!(old_estimate <= limits.max_working_bytes);
@@ -1432,5 +1549,77 @@ mod tests {
             Err(ResourcePolicyError::WorkingBytesExceedLimit { .. })
         ));
         assert!(validate_lossless_rotation_memory(1, 1, 1).is_ok());
+    }
+
+    #[test]
+    fn resize_memory_uses_operation_limits_and_4bpp_floor_for_8bit() {
+        // 8-bit RGB (3 BPP) uses a 4 BPP RGBA8 floor rather than over-counting at 8 BPP.
+        let bytes_8bit = validate_resize_memory(
+            (4_000, 3_000),
+            (1_600, 1_200),
+            3,
+            0,
+            0,
+            OperationClass::Preview,
+        )
+        .unwrap();
+        let bytes_16bit = validate_resize_memory(
+            (4_000, 3_000),
+            (1_600, 1_200),
+            8,
+            0,
+            0,
+            OperationClass::Preview,
+        )
+        .unwrap();
+        let expected_8bit = 4_000u64 * 3_000 * 4 + 4_000 * 1_200 * 16 + 1_600 * 1_200 * 4;
+        let expected_16bit = 4_000u64 * 3_000 * 8 + 4_000 * 1_200 * 16 + 1_600 * 1_200 * 8;
+        assert_eq!(bytes_8bit, expected_8bit);
+        assert_eq!(bytes_16bit, expected_16bit);
+
+        // OperationClass::Thumbnail enforces Thumbnail's 2048 output ceiling and 512 MiB working
+        // memory budget instead of Preview's 8192 / 1 GiB limits.
+        assert!(matches!(
+            validate_resize_memory(
+                (4_000, 3_000),
+                (3_000, 2_250),
+                4,
+                0,
+                0,
+                OperationClass::Thumbnail,
+            ),
+            Err(ResourcePolicyError::OutputDimensionExceedsLimit { dimension: 3_000, max: 2_048 })
+        ));
+        assert!(validate_resize_memory(
+            (4_000, 3_000),
+            (3_000, 2_250),
+            4,
+            0,
+            0,
+            OperationClass::Preview,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn low_memory_mode_halves_working_budget_in_active_validators() {
+        // 6000x4000 RGB decoded (~72 MB * 2 + 192 MB = 336 MB) fits in balanced Thumbnail (512 MiB)
+        // but exceeds lowMemory Thumbnail (256 MiB).
+        let decoded = 6_000u64 * 4_000 * 3;
+        assert!(validate_decoder_memory(6_000, 4_000, decoded, OperationClass::Thumbnail).is_ok());
+        with_performance_mode_for_test("lowMemory", || {
+            assert_eq!(active_performance_mode(), "lowMemory");
+            assert!(matches!(
+                validate_decoder_memory(6_000, 4_000, decoded, OperationClass::Thumbnail),
+                Err(ResourcePolicyError::WorkingBytesExceedLimit { .. })
+            ));
+            // Preview resize using ~700 MiB fits in balanced (1 GiB) but fails in lowMemory (512 MiB).
+            assert!(matches!(
+                validate_preview_resize_memory((8_000, 6_000), (4_000, 3_000), 4, 0, 0),
+                Err(ResourcePolicyError::WorkingBytesExceedLimit { .. })
+            ));
+        });
+        assert_eq!(active_performance_mode(), "balanced");
+        assert!(validate_preview_resize_memory((8_000, 6_000), (4_000, 3_000), 4, 0, 0).is_ok());
     }
 }
