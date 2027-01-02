@@ -145,7 +145,8 @@ mod tests {
     #[test]
     fn normalize_path_for_key_matches_online_and_offline_paths() {
         let dir = tempdir().unwrap();
-        let folder = dir.path().join("album");
+        let canonical_root = dunce::canonicalize(dir.path()).unwrap();
+        let folder = canonical_root.join("album");
         std::fs::create_dir_all(&folder).unwrap();
         let online_key = normalize_path_for_key(&folder);
 

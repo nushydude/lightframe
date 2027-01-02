@@ -22,9 +22,9 @@ fn read(path: &Path) -> Vec<String> {
     if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_BYTES {
         return Vec::new();
     }
-    let Ok(paths) = serde_json::from_slice::<Vec<String>>(&bytes) else { return Vec::new() };
+    let Ok(mut paths) = serde_json::from_slice::<Vec<String>>(&bytes) else { return Vec::new() };
     if paths.len() > MAX_ROOTS {
-        return Vec::new();
+        paths.truncate(MAX_ROOTS);
     }
     paths
 }
@@ -34,9 +34,15 @@ fn record(path: &Path, root: &Path) -> Result<(), String> {
     roots.retain(|path| super::path_key(Path::new(path)) != super::path_key(&canonical));
     roots.insert(0, canonical.to_string_lossy().into_owned());
     roots.truncate(MAX_ROOTS);
-    let content = serde_json::to_string(&roots).map_err(|e| e.to_string())?;
+    let mut content = serde_json::to_string(&roots).map_err(|e| e.to_string())?;
+    // Prune oldest entries (at tail) so the 64 KiB cap never permanently wedges
+    // future folder opens when persisted paths are long.
+    while content.len() as u64 > MAX_BYTES && roots.len() > 1 {
+        roots.pop();
+        content = serde_json::to_string(&roots).map_err(|e| e.to_string())?;
+    }
     if content.len() as u64 > MAX_BYTES {
-        return Err("Native folder history exceeds bounded size".into());
+        return Err("Native folder history entry exceeds bounded size".into());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -138,7 +144,58 @@ mod tests {
         assert_eq!(read(&path).len(), 1);
         fs::write(&path, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
         assert!(read(&path).is_empty());
-        fs::write(&path, serde_json::to_vec(&vec!["x"; MAX_ROOTS + 1]).unwrap()).unwrap();
-        assert!(read(&path).is_empty());
+        fs::write(&path, serde_json::to_vec(&vec!["x"; MAX_ROOTS + 5]).unwrap()).unwrap();
+        assert_eq!(read(&path).len(), MAX_ROOTS);
+    }
+
+    #[test]
+    fn approval_history_prunes_oldest_entries_instead_of_wedging_at_byte_limit() {
+        let store = tempfile::tempdir().unwrap();
+        let newest = tempfile::tempdir().unwrap();
+        let path = store.path().join("approvals.json");
+
+        // Pre-populate history with long entries right up to MAX_BYTES so
+        // inserting one more entry exceeds 64 KiB and forces oldest-entry pruning.
+        let newest_canonical = dunce::canonicalize(newest.path()).unwrap();
+        let newest_serialized_len =
+            serde_json::to_string(&newest_canonical.to_string_lossy()).unwrap().len() + 1;
+        let long_entry = "C:/archive/".to_string() + &"segment/".repeat(250);
+        let mut seeded = Vec::new();
+        for index in 0..MAX_ROOTS {
+            let candidate = format!("{long_entry}folder-{index:02}");
+            seeded.push(candidate);
+            if serde_json::to_string(&seeded).unwrap().len() as u64 > MAX_BYTES {
+                seeded.pop();
+                break;
+            }
+        }
+        // Pad the final entry so that adding `newest` is guaranteed to exceed MAX_BYTES.
+        let current_len = serde_json::to_string(&seeded).unwrap().len();
+        let remaining = (MAX_BYTES as usize).saturating_sub(current_len);
+        if remaining >= newest_serialized_len {
+            let pad = remaining - newest_serialized_len + 16;
+            seeded.last_mut().unwrap().push_str(&"x".repeat(pad));
+        }
+        let seeded_json = serde_json::to_string(&seeded).unwrap();
+        assert!(seeded_json.len() as u64 <= MAX_BYTES);
+        assert!(
+            seeded_json.len() + newest_serialized_len > MAX_BYTES as usize,
+            "seeded history must exceed MAX_BYTES once newest is added"
+        );
+        assert!(seeded.len() >= 2, "expected multiple seeded entries before 64 KiB limit");
+        let oldest_entry = seeded.last().unwrap().clone();
+        fs::write(&path, seeded_json).unwrap();
+
+        record(&path, newest.path()).expect("recording a new folder must prune oldest entries");
+
+        let saved_bytes = fs::read(&path).unwrap();
+        assert!(saved_bytes.len() as u64 <= MAX_BYTES);
+        let reloaded = read(&path);
+        assert!(!reloaded.is_empty());
+        assert_eq!(
+            super::super::path_key(Path::new(&reloaded[0])),
+            super::super::path_key(&dunce::canonicalize(newest.path()).unwrap())
+        );
+        assert!(!reloaded.contains(&oldest_entry), "oldest entry should have been pruned");
     }
 }

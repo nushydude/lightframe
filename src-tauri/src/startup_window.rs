@@ -250,8 +250,10 @@ pub fn restore_main_window_bounds(window: &WebviewWindow, settings: &AppSettings
     let x = plan.bounds.x.round() as i32;
     let y = plan.bounds.y.round() as i32;
 
-    let _ = window.set_size(PhysicalSize::new(width, height));
+    // Move onto the target monitor before sizing so Windows multi-DPI
+    // WM_DPICHANGED scaling does not distort the restored physical dimensions.
     let _ = window.set_position(PhysicalPosition::new(x, y));
+    let _ = window.set_size(PhysicalSize::new(width, height));
 }
 
 pub fn extract_cli_startup_file_arg<I>(args: I) -> Option<PathBuf>
@@ -269,30 +271,58 @@ where
     Some(PathBuf::from(first))
 }
 
+fn startup_prewarm_request() -> MediaRequest {
+    // Align generation_token with the frontend's initial preview request
+    // (mutation version 0 -> "0") so coalescing keys match in MediaExecutor.
+    let mut request = MediaRequest::internal(Priority::CurrentPreview);
+    request.generation_token = Some("0".to_string());
+    request
+}
+
+fn resolve_cli_prewarm_image_path(candidate: &PathBuf) -> Option<PathBuf> {
+    let canonical = dunce::canonicalize(candidate).ok()?;
+    if !canonical.is_file() || !crate::commands::is_supported_image_path(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
 pub fn spawn_cli_preview_prewarm(app: &AppHandle) {
     let Some(candidate) = extract_cli_startup_file_arg(std::env::args_os().skip(1)) else {
         return;
     };
-    let Ok(canonical) = dunce::canonicalize(&candidate) else {
-        return;
-    };
-    if !canonical.is_file() || !crate::commands::is_supported_image_path(&canonical) {
-        return;
-    }
 
     let app_handle = app.clone();
-    let file_path = canonical.to_string_lossy().into_owned();
     tauri::async_runtime::spawn(async move {
+        // Perform canonicalization and file checks off the UI and Tokio worker threads.
+        let Ok(Some(canonical)) = tauri::async_runtime::spawn_blocking(move || {
+            resolve_cli_prewarm_image_path(&candidate)
+        })
+        .await
+        else {
+            return;
+        };
+
+        let file_path = canonical.to_string_lossy().into_owned();
         let executor = app_handle.state::<MediaExecutor>();
-        let _ = crate::commands::get_preview_image(
+        let request = Some(startup_prewarm_request());
+        let scoped_op = app_handle
+            .try_state::<crate::authority::Authority>()
+            .and_then(|authority| authority.current_session_operation_for_path(&canonical));
+
+        let future = crate::commands::get_preview_image(
             app_handle.clone(),
             executor,
-            Some(MediaRequest::internal(Priority::CurrentPreview)),
+            request,
             file_path,
             STARTUP_PREVIEW_MAX_DIMENSION,
             None,
-        )
-        .await;
+        );
+        if let Some(op) = scoped_op {
+            let _ = crate::authority::scope(op, future).await;
+        } else {
+            let _ = future.await;
+        }
     });
 }
 
@@ -466,5 +496,28 @@ mod tests {
             extract_cli_startup_file_arg(vec![OsString::from(r"C:\Photos\hero.jpg")]),
             Some(PathBuf::from(r"C:\Photos\hero.jpg"))
         );
+    }
+
+    #[test]
+    fn startup_prewarm_request_aligns_priority_and_initial_generation_token() {
+        let request = startup_prewarm_request();
+        assert_eq!(request.priority, Priority::CurrentPreview);
+        assert_eq!(request.generation_token.as_deref(), Some("0"));
+        assert!(!request.request_id.is_empty());
+    }
+
+    #[test]
+    fn resolve_cli_prewarm_image_path_accepts_supported_images_and_rejects_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dunce::canonicalize(dir.path()).unwrap();
+        let photo = canonical_dir.join("hero.png");
+        let notes = canonical_dir.join("notes.txt");
+        std::fs::write(&photo, b"png").unwrap();
+        std::fs::write(&notes, b"txt").unwrap();
+
+        assert_eq!(resolve_cli_prewarm_image_path(&photo), Some(photo));
+        assert_eq!(resolve_cli_prewarm_image_path(&notes), None);
+        assert_eq!(resolve_cli_prewarm_image_path(&canonical_dir), None);
+        assert_eq!(resolve_cli_prewarm_image_path(&canonical_dir.join("missing.jpg")), None);
     }
 }

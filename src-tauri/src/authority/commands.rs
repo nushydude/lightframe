@@ -203,6 +203,9 @@ pub async fn apply_folder_delta(
     session_id: String,
     changes: Vec<super::FolderDeltaChange>,
 ) -> Result<Snapshot, String> {
+    if changes.len() > super::MAX_DELTA_CHANGES {
+        return Err("AUTHORITY_BATCH_LIMIT".to_string());
+    }
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let snapshot = state.apply_delta(window.label(), &session_id, &changes)?;
@@ -287,13 +290,16 @@ pub async fn grant_destination(
 ) -> Result<Option<GrantSnapshot>, String> {
     main_only(window.label())?;
     let dialog = state.begin_native(window.label())?;
-    let selected = tauri::async_runtime::spawn_blocking(move || {
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
         let _dialog = dialog;
-        native_selection(&app, folder_path, true, "write images to this folder")
+        native_selection(&app, folder_path, true, "write images to this folder")?
+            .map(|path| state.grant_directory(&label, &path))
+            .transpose()
     })
     .await
-    .map_err(|e| e.to_string())??;
-    selected.map(|path| state.grant_directory(window.label(), &path)).transpose()
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn grant_output(
@@ -304,24 +310,31 @@ pub async fn grant_output(
 ) -> Result<Option<GrantSnapshot>, String> {
     main_only(window.label())?;
     let dialog = state.begin_native(window.label())?;
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
     let name = Path::new(&default_name)
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or("export.png")
         .to_owned();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let _dialog = dialog;
-        app.dialog().file().set_title("Save image copy").set_file_name(name).blocking_save_file()
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Save image copy")
+            .set_file_name(name)
+            .blocking_save_file();
+        selected
+            .map(|path| {
+                path.into_path()
+                    .map_err(|_| "AUTHORITY_PATH_UNAVAILABLE".into())
+                    .and_then(|path| state.grant_output(&label, &path))
+            })
+            .transpose()
     })
     .await
-    .map_err(|e| e.to_string())?;
-    selected
-        .map(|path| {
-            path.into_path()
-                .map_err(|_| "AUTHORITY_PATH_UNAVAILABLE".into())
-                .and_then(|path| state.grant_output(window.label(), &path))
-        })
-        .transpose()
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn grant_external_editor(
@@ -332,13 +345,16 @@ pub async fn grant_external_editor(
 ) -> Result<Option<GrantSnapshot>, String> {
     main_only(window.label())?;
     let dialog = state.begin_native(window.label())?;
-    let selected = tauri::async_runtime::spawn_blocking(move || {
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
         let _dialog = dialog;
-        native_selection(&app, application_path, false, "launch this external editor")
+        native_selection(&app, application_path, false, "launch this external editor")?
+            .map(|path| state.grant_editor(&label, &path))
+            .transpose()
     })
     .await
-    .map_err(|e| e.to_string())??;
-    selected.map(|path| state.grant_editor(window.label(), &path)).transpose()
+    .map_err(|e| e.to_string())?
 }
 
 macro_rules! media_read {
@@ -498,10 +514,17 @@ pub async fn save_cropped_copy(
 ) -> Result<(), String> {
     let mut op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
-    let output = state
-        .destination(window.label(), &destination_grant_id, Some(&file_name), true)?
-        .to_string_lossy()
-        .into_owned();
+    let label = window.label().to_owned();
+    let state_for_dest = state.inner().clone();
+    let grant_for_dest = destination_grant_id.clone();
+    let name_for_dest = file_name.clone();
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        state_for_dest
+            .destination(&label, &grant_for_dest, Some(&name_for_dest), true)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     op.destination = Some((destination_grant_id.clone(), Some(file_name), true));
     let result = super::scope(
         op,
@@ -531,10 +554,17 @@ pub async fn save_scaled_copy(
 ) -> Result<(), String> {
     let mut op = operation(&state, &window, &session_id, vec![image_id], true, false)?;
     let path = source(&op)?;
-    let output = state
-        .destination(window.label(), &destination_grant_id, Some(&file_name), true)?
-        .to_string_lossy()
-        .into_owned();
+    let label = window.label().to_owned();
+    let state_for_dest = state.inner().clone();
+    let grant_for_dest = destination_grant_id.clone();
+    let name_for_dest = file_name.clone();
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        state_for_dest
+            .destination(&label, &grant_for_dest, Some(&name_for_dest), true)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     op.destination = Some((destination_grant_id.clone(), Some(file_name), true));
     let result = super::scope(
         op,
@@ -558,11 +588,14 @@ pub async fn move_to_trash(
 ) -> Result<(), String> {
     let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let path = source(&op)?;
+        op.run_validated(|validated| {
+            let path = validated
+                .paths
+                .into_iter()
+                .next()
+                .ok_or_else(|| "AUTHORITY_IMAGE_DENIED".to_string())?;
             trash::delete(&path).map_err(|e| e.to_string())?;
-            let _ =
-                op.authority.record_deleted_image(&op.window, &op.session_id, PathBuf::from(path));
+            let _ = op.authority.record_deleted_image(&op.window, &op.session_id, path);
             Ok(())
         })
     })
@@ -596,22 +629,18 @@ pub async fn transfer_images_to_folder(
     destination_grant_id: String,
     mode: legacy::ImageTransferMode,
 ) -> Result<legacy::ImageTransferResult, String> {
+    if image_ids.len() > super::MAX_IPC_IMAGE_BATCH {
+        return Err("AUTHORITY_BATCH_LIMIT".to_string());
+    }
     let mut op = operation(&state, &window, &session_id, image_ids, true, true)?;
-    op.destination = Some((destination_grant_id.clone(), None, true));
+    op.destination = Some((destination_grant_id, None, true));
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let paths = op
-                .image_ids
-                .iter()
-                .map(|image| {
-                    op.authority
-                        .image(&op.window, &op.session_id, image, true)
-                        .map(|p| p.to_string_lossy().into_owned())
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let destination = op
-                .authority
-                .destination(&op.window, &destination_grant_id, None, true)?
+        op.run_validated(|validated| {
+            let paths =
+                validated.paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let destination = validated
+                .destination
+                .ok_or_else(|| "AUTHORITY_GRANT_DENIED".to_string())?
                 .to_string_lossy()
                 .into_owned();
             Ok(legacy::transfer_images_to_folder_blocking(paths, destination, mode))
@@ -629,16 +658,22 @@ pub async fn open_in_external_application(
     external_editor_grant_id: String,
 ) -> Result<(), String> {
     let mut op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
-    op.editor = Some(external_editor_grant_id.clone());
+    op.editor = Some(external_editor_grant_id);
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            legacy::open_in_external_application_blocking(
-                source(&op)?,
-                op.authority
-                    .editor(&op.window, &external_editor_grant_id)?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+        op.run_validated(|validated| {
+            let target = validated
+                .paths
+                .into_iter()
+                .next()
+                .ok_or_else(|| "AUTHORITY_IMAGE_DENIED".to_string())?
+                .to_string_lossy()
+                .into_owned();
+            let editor = validated
+                .editor
+                .ok_or_else(|| "AUTHORITY_EDITOR_DENIED".to_string())?
+                .to_string_lossy()
+                .into_owned();
+            legacy::open_in_external_application_blocking(target, editor)
         })
     })
     .await
@@ -654,7 +689,13 @@ pub async fn reveal_image(
 ) -> Result<(), String> {
     let op = operation(&state, &window, &session_id, vec![image_id], true, true)?;
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| crate::file_manager::reveal_item(&app, Path::new(&source(&op)?)))
+        // Perform cached LightCommander discovery outside Authority.operation.read().
+        let detected_exe = crate::file_manager::detect_lightcommander_exe_cached();
+        op.run_validated(|validated| {
+            let target =
+                validated.paths.first().ok_or_else(|| "AUTHORITY_IMAGE_DENIED".to_string())?;
+            crate::file_manager::reveal_item_with_detected(&app, target, detected_exe.as_deref())
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -668,9 +709,14 @@ pub async fn reveal_folder(
 ) -> Result<(), String> {
     let op = operation(&state, &window, &session_id, Vec::new(), true, false)?;
     tauri::async_runtime::spawn_blocking(move || {
-        op.run(|| {
-            let root = op.authority.root(&op.window, &op.session_id)?;
-            crate::file_manager::reveal_item(&app, &root)
+        // Perform cached LightCommander discovery outside Authority.operation.read().
+        let detected_exe = crate::file_manager::detect_lightcommander_exe_cached();
+        op.run_validated(|validated| {
+            crate::file_manager::reveal_item_with_detected(
+                &app,
+                &validated.root,
+                detected_exe.as_deref(),
+            )
         })
     })
     .await
@@ -708,6 +754,9 @@ pub async fn read_curation_metadata_for_paths(
     session_id: String,
     image_ids: Vec<String>,
 ) -> Result<HashMap<String, crate::curation::ImageCuration>, String> {
+    if image_ids.len() > super::MAX_IPC_IMAGE_BATCH {
+        return Err("AUTHORITY_BATCH_LIMIT".to_string());
+    }
     let op = operation(&state, &window, &session_id, image_ids, false, false)?;
     tauri::async_runtime::spawn_blocking(move || {
         op.run_curation_read(|paths| {
@@ -733,12 +782,14 @@ async fn best_effort_sync_xmp_sidecars(
         if !enabled {
             return;
         }
-        let _ = op.run(|| {
-            let root = op.authority.root(&op.window, &op.session_id)?;
+        let _ = op.run_validated(|validated| {
             for (path, rating, favorite) in updates {
-                if let Err(error) =
-                    crate::xmp_sidecar::upsert_xmp_curation_sidecar(&root, &path, rating, favorite)
-                {
+                if let Err(error) = crate::xmp_sidecar::upsert_xmp_curation_sidecar(
+                    &validated.root,
+                    &path,
+                    rating,
+                    favorite,
+                ) {
                     crate::logging::warn!(
                         "authority",
                         "Failed to sync XMP sidecar for '{}': {}",
@@ -793,6 +844,9 @@ pub async fn write_image_curation_batch(
     session_id: String,
     updates: Vec<CurationUpdate>,
 ) -> Result<(), String> {
+    if updates.len() > super::MAX_IPC_IMAGE_BATCH {
+        return Err("AUTHORITY_BATCH_LIMIT".to_string());
+    }
     let op = operation(
         &state,
         &window,
@@ -844,18 +898,21 @@ pub async fn save_diagnostics_snapshot(
     if content.len() > 4 * 1024 * 1024 {
         return Err("Diagnostics export is unexpectedly large".into());
     }
-    let selected = tauri::async_runtime::spawn_blocking(move || {
+    let state = state.inner().clone();
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
         let _dialog = dialog;
-        app.dialog().file().set_file_name("lightframe-diagnostics.json").blocking_save_file()
+        let selected =
+            app.dialog().file().set_file_name("lightframe-diagnostics.json").blocking_save_file();
+        let Some(selected) = selected else { return Ok(false) };
+        let path = selected.into_path().map_err(|_| "AUTHORITY_PATH_UNAVAILABLE")?;
+        let grant = state.grant_output(&label, &path)?;
+        let name = path.file_name().and_then(|v| v.to_str()).ok_or("AUTHORITY_OUTPUT_NAME")?;
+        state.write_approved_output(&label, &grant.grant_id, name, content.as_bytes())?;
+        Ok(true)
     })
     .await
-    .map_err(|e| e.to_string())?;
-    let Some(selected) = selected else { return Ok(false) };
-    let path = selected.into_path().map_err(|_| "AUTHORITY_PATH_UNAVAILABLE")?;
-    let grant = state.grant_output(window.label(), &path)?;
-    let name = path.file_name().and_then(|v| v.to_str()).ok_or("AUTHORITY_OUTPUT_NAME")?;
-    state.write_approved_output(window.label(), &grant.grant_id, name, content.as_bytes())?;
-    Ok(true)
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -941,6 +998,9 @@ pub async fn search_folder_captions(
     session_id: String,
     query: String,
 ) -> Result<Vec<String>, String> {
+    if query.len() > super::MAX_CAPTION_QUERY_BYTES {
+        return Err("AUTHORITY_QUERY_TOO_LONG".to_string());
+    }
     let state = state.inner().clone();
     let label = window.label().to_owned();
     tauri::async_runtime::spawn_blocking(move || {

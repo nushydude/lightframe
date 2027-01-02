@@ -1330,14 +1330,141 @@ fn write_high_quality_image(
     encoder.encode_image(&rgb_image).map_err(|e| format!("{}: {}", error_prefix, e))
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempFileGuard path accessed after disarm")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+const OUTPUT_EXISTS_ERROR: &str = "Output path already exists; choose a new file name";
+
+fn publish_temp_copy_no_overwrite(
+    temp_path: &Path,
+    output_path: &Path,
+    error_prefix: &str,
+) -> Result<(), String> {
+    if fs::symlink_metadata(output_path).is_ok() {
+        return Err(OUTPUT_EXISTS_ERROR.to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let temp_wide = crate::atomic_file::encode_windows_api_path(temp_path)?;
+        let output_wide = crate::atomic_file::encode_windows_api_path(output_path)?;
+        // SAFETY: both buffers are null-terminated UTF-16 paths alive across the call.
+        // Passing `MOVE_FILE_FLAGS(0)` (without `MOVEFILE_REPLACE_EXISTING`) guarantees an atomic
+        // same-volume rename that refuses to overwrite an existing destination file or symlink.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(temp_wide.as_ptr()),
+                PCWSTR(output_wide.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(|err| {
+            if err.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                || err.code() == ERROR_FILE_EXISTS.to_hresult()
+            {
+                OUTPUT_EXISTS_ERROR.to_string()
+            } else {
+                format!("{error_prefix}: {err}")
+            }
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        match fs::hard_link(temp_path, output_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(temp_path);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(OUTPUT_EXISTS_ERROR.to_string())
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::CrossesDevices
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match copy_file_exclusive(temp_path, output_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(temp_path);
+                        Ok(())
+                    }
+                    Err(ExclusiveWriteError::AlreadyExists) => Err(OUTPUT_EXISTS_ERROR.to_string()),
+                    Err(ExclusiveWriteError::Other(copy_err)) => {
+                        Err(format!("{error_prefix}: {copy_err}"))
+                    }
+                }
+            }
+            Err(err) => Err(format!("{error_prefix}: {err}")),
+        }
+    }
+}
+
+fn persist_temp_copy(
+    temp_guard: &mut TempFileGuard,
+    output_path: &Path,
+    allow_existing: bool,
+    error_prefix: &str,
+) -> Result<(), String> {
+    let result = if !allow_existing {
+        publish_temp_copy_no_overwrite(temp_guard.path(), output_path, error_prefix)
+    } else if fs::symlink_metadata(output_path).is_ok() {
+        replace_file_safely(temp_guard.path(), output_path)
+    } else {
+        fs::rename(temp_guard.path(), output_path).map_err(|err| format!("{error_prefix}: {err}"))
+    };
+    if result.is_ok() {
+        temp_guard.disarm();
+    }
+    result
+}
+
 fn restore_normal_orientation(
     metadata: Option<&[u8]>,
-    output_path: &Path,
+    temp_guard: &mut TempFileGuard,
     context: &str,
 ) -> Result<(), String> {
     if let Some(metadata) = metadata {
-        crate::image_metadata::write_edit_exif(output_path, metadata)
-            .map_err(|error| format!("Failed to preserve metadata after {context}: {error}"))?;
+        if let Err(error) = crate::image_metadata::write_edit_exif(temp_guard.path(), metadata) {
+            if error.starts_with("Unable to finalize owned metadata output:")
+                && !error.ends_with("; original recovery: restored")
+            {
+                // `write_edit_exif` moved our temp file to a backup and could not confirm clean
+                // rollback; do not delete a concurrent file that may now occupy this path.
+                temp_guard.disarm();
+            }
+            return Err(format!("Failed to preserve metadata after {context}: {error}"));
+        }
     }
 
     Ok(())
@@ -1452,21 +1579,9 @@ fn write_bytes_atomically_to_copy(
     bytes: &[u8],
     error_prefix: &str,
 ) -> Result<(), String> {
-    let temp_path = build_crop_temp_path(output_path)?;
-    if let Err(err) = fs::write(&temp_path, bytes) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("{error_prefix}: {err}"));
-    }
-    let replace_result = if output_path.exists() {
-        replace_file_safely(&temp_path, output_path)
-    } else {
-        fs::rename(&temp_path, output_path).map_err(|err| format!("{error_prefix}: {err}"))
-    };
-    if let Err(err) = replace_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    Ok(())
+    let mut temp_guard = TempFileGuard::new(build_crop_temp_path(output_path)?);
+    fs::write(temp_guard.path(), bytes).map_err(|err| format!("{error_prefix}: {err}"))?;
+    persist_temp_copy(&mut temp_guard, output_path, false, error_prefix)
 }
 
 fn try_lossless_jpeg_rotation_bytes(
@@ -1762,6 +1877,44 @@ fn paths_match(left: &Path, right: &Path) -> bool {
     left_key == right_key
 }
 
+fn read_full_chunk<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buffer.len() {
+        match reader.read(&mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(count) => total += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
+fn readers_match_by_content<L: Read, R: Read>(
+    left: &mut L,
+    right: &mut R,
+) -> Result<bool, (bool, io::Error)> {
+    let mut left_buffer = [0_u8; 8192];
+    let mut right_buffer = [0_u8; 8192];
+    loop {
+        let left_read = read_full_chunk(left, &mut left_buffer).map_err(|error| (true, error))?;
+        let right_read =
+            read_full_chunk(right, &mut right_buffer).map_err(|error| (false, error))?;
+
+        if left_read != right_read {
+            return Ok(false);
+        }
+
+        if left_read == 0 {
+            return Ok(true);
+        }
+
+        if left_buffer[..left_read] != right_buffer[..right_read] {
+            return Ok(false);
+        }
+    }
+}
+
 fn files_match_by_content(left: &Path, right: &Path) -> Result<bool, String> {
     let left_metadata = fs::metadata(left).map_err(|error| {
         format!("Failed to inspect source file '{}': {}", left.display(), error)
@@ -1780,28 +1933,13 @@ fn files_match_by_content(left: &Path, right: &Path) -> Result<bool, String> {
         format!("Failed to open destination file '{}': {}", right.display(), error)
     })?;
 
-    let mut left_buffer = [0_u8; 8192];
-    let mut right_buffer = [0_u8; 8192];
-    loop {
-        let left_read = io::Read::read(&mut left_file, &mut left_buffer).map_err(|error| {
+    readers_match_by_content(&mut left_file, &mut right_file).map_err(|(is_left, error)| {
+        if is_left {
             format!("Failed to read source file '{}': {}", left.display(), error)
-        })?;
-        let right_read = io::Read::read(&mut right_file, &mut right_buffer).map_err(|error| {
+        } else {
             format!("Failed to read destination file '{}': {}", right.display(), error)
-        })?;
-
-        if left_read != right_read {
-            return Ok(false);
         }
-
-        if left_read == 0 {
-            return Ok(true);
-        }
-
-        if left_buffer[..left_read] != right_buffer[..right_read] {
-            return Ok(false);
-        }
-    }
+    })
 }
 
 fn next_destination_candidate(
@@ -1837,8 +1975,13 @@ fn existing_matching_destination(
     // the native-selected directory (including an existing reparse-point file).
     let resolved = dunce::canonicalize(&preferred_path).map_err(|error| error.to_string())?;
     let parent = dunce::canonicalize(destination_folder).map_err(|error| error.to_string())?;
+    let expected_direct_child = preferred_path
+        .file_name()
+        .map(|file_name| parent.join(file_name))
+        .ok_or_else(|| "AUTHORITY_OUTPUT_ALIAS".to_string())?;
     if !crate::authority::contained(&parent, &resolved)
-        || crate::authority::path_key(&resolved) != crate::authority::path_key(&preferred_path)
+        || crate::authority::path_key(&resolved)
+            != crate::authority::path_key(&expected_direct_child)
     {
         return Err("AUTHORITY_OUTPUT_ALIAS".into());
     }
@@ -2206,18 +2349,16 @@ fn save_rotated_image_blocking(file_path: String, rotation_degrees: i32) -> Resu
                         metadata.as_deref(),
                     )
                 }
-                Ok(Some(temp_path)) => {
+                Ok(Some(mut temp_guard)) => {
                     restore_normal_orientation(
                         metadata.as_deref(),
-                        &temp_path,
+                        &mut temp_guard,
                         "lossless rotation",
                     )?;
-                    let result = checkpoint_before_edit_publish(&temp_path)
-                        .and_then(|()| source.replace(&temp_path, path));
-                    if result.is_err() {
-                        let _ = fs::remove_file(temp_path);
-                    }
-                    result
+                    crate::media_executor::checkpoint()?;
+                    source.replace(temp_guard.path(), path)?;
+                    temp_guard.disarm();
+                    Ok(())
                 }
             }
         }
@@ -2242,7 +2383,7 @@ fn try_lossless_jpeg_rotation(
     source: &image_resource_policy::ImageSource,
     path: &Path,
     rotation_degrees: i32,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<TempFileGuard>, String> {
     let operation = image_resource_policy::OperationClass::Rotate;
     let jpeg_bytes = source.read_bytes().map_err(|error| policy_error(operation, error))?;
     if has_non_normal_exif_orientation(&jpeg_bytes) {
@@ -2250,13 +2391,13 @@ fn try_lossless_jpeg_rotation(
     }
     let rotated_bytes = try_lossless_jpeg_rotation_bytes(&jpeg_bytes, rotation_degrees)?;
     crate::media_executor::checkpoint()?;
-    let temp_path = build_unique_sibling_path(path, "lightframe-rotate")?;
+    let temp_guard = TempFileGuard::new(build_unique_sibling_path(path, "lightframe-rotate")?);
 
-    fs::write(&temp_path, rotated_bytes)
+    fs::write(temp_guard.path(), rotated_bytes)
         .map_err(|e| format!("Failed to write temporary rotated JPEG: {}", e))?;
     drop(jpeg_bytes);
 
-    Ok(Some(temp_path))
+    Ok(Some(temp_guard))
 }
 
 fn save_rotated_image_by_reencoding(
@@ -2271,28 +2412,17 @@ fn save_rotated_image_by_reencoding(
             .map_err(|error| format!("Failed to open image for saving: {error}"))?;
     let rotated = apply_rotation(img, rotation_degrees)?;
     crate::media_executor::checkpoint()?;
-    let temp_path = build_unique_sibling_path(path, "lightframe-rotate")?;
+    let mut temp_guard = TempFileGuard::new(build_unique_sibling_path(path, "lightframe-rotate")?);
 
-    write_dynamic_image(&rotated, &temp_path, "Failed to save rotated image")?;
+    write_dynamic_image(&rotated, temp_guard.path(), "Failed to save rotated image")?;
     drop(rotated);
 
-    restore_normal_orientation(metadata, &temp_path, context_label)?;
-
-    if let Err(err) =
-        checkpoint_before_edit_publish(&temp_path).and_then(|()| source.replace(&temp_path, path))
-    {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    restore_normal_orientation(metadata, &mut temp_guard, context_label)?;
+    crate::media_executor::checkpoint()?;
+    source.replace(temp_guard.path(), path)?;
+    temp_guard.disarm();
 
     Ok(())
-}
-
-/// Cancellation may abort before publication. Once replacement starts it runs to completion.
-fn checkpoint_before_edit_publish(temp_path: &Path) -> Result<(), String> {
-    crate::media_executor::checkpoint().inspect_err(|_| {
-        let _ = fs::remove_file(temp_path);
-    })
 }
 
 fn validate_crop_rect(
@@ -2552,25 +2682,12 @@ fn save_scaled_copy_blocking(
     crate::media_executor::checkpoint()?;
     let scaled = apply_resize_adjustments(img, width, height, smoothing, sharpening);
     crate::media_executor::checkpoint()?;
-    let temp_path = build_unique_sibling_path(output_path_ref, "lightframe-scale")?;
+    let mut temp_guard =
+        TempFileGuard::new(build_unique_sibling_path(output_path_ref, "lightframe-scale")?);
 
-    if let Err(err) = write_high_quality_image(&scaled, &temp_path, "Failed to save scaled copy") {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-
-    checkpoint_before_edit_publish(&temp_path)?;
-    let replace_result = if output_path_ref.exists() {
-        replace_file_safely(&temp_path, output_path_ref)
-    } else {
-        fs::rename(&temp_path, output_path_ref)
-            .map_err(|e| format!("Failed to write scaled copy: {}", e))
-    };
-
-    if let Err(err) = replace_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    write_high_quality_image(&scaled, temp_guard.path(), "Failed to save scaled copy")?;
+    crate::media_executor::checkpoint()?;
+    persist_temp_copy(&mut temp_guard, output_path_ref, true, "Failed to write scaled copy")?;
 
     Ok(())
 }
@@ -2620,7 +2737,10 @@ fn save_cropped_copy_blocking(
     )?;
 
     crate::media_executor::checkpoint()?;
-    write_cropped_image(cropped, output_path_ref, "Failed to save cropped copy")?;
+    let mut temp_guard = TempFileGuard::new(build_crop_temp_path(output_path_ref)?);
+    write_cropped_image(cropped, temp_guard.path(), "Failed to save cropped copy")?;
+    crate::media_executor::checkpoint()?;
+    persist_temp_copy(&mut temp_guard, output_path_ref, false, "Failed to save cropped copy")?;
 
     Ok(())
 }
@@ -2651,17 +2771,12 @@ fn overwrite_with_crop_blocking(
             rotation_degrees.unwrap_or(0),
             image_resource_policy::OperationClass::Overwrite,
         )? {
-            let temp_path = build_crop_temp_path(input_path)?;
-            if let Err(err) = fs::write(&temp_path, &lossless_bytes) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!("Failed to write temporary cropped image: {err}"));
-            }
-            if let Err(err) = checkpoint_before_edit_publish(&temp_path)
-                .and_then(|()| source.replace(&temp_path, input_path))
-            {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err);
-            }
+            let mut temp_guard = TempFileGuard::new(build_crop_temp_path(input_path)?);
+            fs::write(temp_guard.path(), &lossless_bytes)
+                .map_err(|err| format!("Failed to write temporary cropped image: {err}"))?;
+            crate::media_executor::checkpoint()?;
+            source.replace(temp_guard.path(), input_path)?;
+            temp_guard.disarm();
             return Ok(());
         }
     }
@@ -2676,23 +2791,13 @@ fn overwrite_with_crop_blocking(
         image_resource_policy::OperationClass::Overwrite,
     )?;
 
-    let temp_path = build_crop_temp_path(input_path)?;
+    let mut temp_guard = TempFileGuard::new(build_crop_temp_path(input_path)?);
 
-    if let Err(err) =
-        write_cropped_image(cropped, &temp_path, "Failed to write temporary cropped image")
-    {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-
-    restore_normal_orientation(metadata.as_deref(), &temp_path, "crop")?;
-
-    if let Err(err) = checkpoint_before_edit_publish(&temp_path)
-        .and_then(|()| source.replace(&temp_path, input_path))
-    {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    write_cropped_image(cropped, temp_guard.path(), "Failed to write temporary cropped image")?;
+    restore_normal_orientation(metadata.as_deref(), &mut temp_guard, "crop")?;
+    crate::media_executor::checkpoint()?;
+    source.replace(temp_guard.path(), input_path)?;
+    temp_guard.disarm();
 
     Ok(())
 }
@@ -5117,5 +5222,162 @@ mod tests {
                 "clipboard orient3 bottom-right",
             );
         }
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_chunk: usize,
+        inject_interrupt: bool,
+    }
+
+    impl<'a> ChunkedReader<'a> {
+        fn new(data: &'a [u8], max_chunk: usize, inject_interrupt: bool) -> Self {
+            Self { data, pos: 0, max_chunk, inject_interrupt }
+        }
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.inject_interrupt {
+                self.inject_interrupt = false;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let remaining = self.data.len() - self.pos;
+            let count = remaining.min(buf.len()).min(self.max_chunk);
+            buf[..count].copy_from_slice(&self.data[self.pos..self.pos + count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn readers_match_by_content_handles_short_partial_reads_and_interrupts() {
+        let payload: Vec<u8> = (0..20_000_usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut left = ChunkedReader::new(&payload, 7, true);
+        let mut right = ChunkedReader::new(&payload, 113, false);
+        assert!(readers_match_by_content(&mut left, &mut right).unwrap());
+
+        let mut single_byte_left = ChunkedReader::new(&payload, 1, false);
+        let mut full_chunk_right = ChunkedReader::new(&payload, 8192, true);
+        assert!(readers_match_by_content(&mut single_byte_left, &mut full_chunk_right).unwrap());
+
+        let mut different = payload.clone();
+        *different.last_mut().unwrap() ^= 0xFF;
+        let mut diff_left = ChunkedReader::new(&payload, 19, false);
+        let mut diff_right = ChunkedReader::new(&different, 97, false);
+        assert!(!readers_match_by_content(&mut diff_left, &mut diff_right).unwrap());
+
+        let mut shorter_left = ChunkedReader::new(&payload[..19_999], 13, false);
+        let mut full_right = ChunkedReader::new(&payload, 257, false);
+        assert!(!readers_match_by_content(&mut shorter_left, &mut full_right).unwrap());
+
+        let mut empty_left = ChunkedReader::new(&[], 5, false);
+        let mut empty_right = ChunkedReader::new(&[], 11, false);
+        assert!(readers_match_by_content(&mut empty_left, &mut empty_right).unwrap());
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_drop_and_preserves_when_disarmed() {
+        let dir = tempdir().unwrap();
+        let leaked_path = dir.path().join("staged-error.png");
+        fs::write(&leaked_path, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::new(leaked_path.clone());
+        }
+        assert!(!leaked_path.exists(), "armed guard must remove temp file on drop");
+
+        let kept_path = dir.path().join("published.png");
+        fs::write(&kept_path, b"committed").unwrap();
+        {
+            let mut guard = TempFileGuard::new(kept_path.clone());
+            guard.disarm();
+        }
+        assert!(kept_path.exists(), "disarmed guard must preserve committed file");
+    }
+
+    #[test]
+    fn save_cropped_copy_writes_atomically_and_leaves_no_temp_files_on_failure_or_success() {
+        let dir = tempdir().unwrap();
+        let input_path = dir.path().join("source.png");
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([25, 50, 75, 255]))
+            .save(&input_path)
+            .unwrap();
+
+        // Failing encode (unsupported output extension) must leave neither destination nor temp files.
+        let bad_output = dir.path().join("cropped.unsupportedext");
+        let err = save_cropped_copy_blocking(
+            input_path.to_string_lossy().into_owned(),
+            CropRect { x: 4, y: 4, width: 16, height: 16 },
+            bad_output.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Failed to save cropped copy"), "{err}");
+        assert!(!bad_output.exists());
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "failed cropped copy must not leak temp files"
+        );
+
+        // Successful encode leaves only source and final destination (zero temp files).
+        let ok_output = dir.path().join("cropped.png");
+        save_cropped_copy_blocking(
+            input_path.to_string_lossy().into_owned(),
+            CropRect { x: 4, y: 4, width: 16, height: 16 },
+            ok_output.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(image::open(&ok_output).unwrap().dimensions(), (16, 16));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn persist_temp_copy_respects_allow_existing_flag_and_cleans_temp_on_collision() {
+        let dir = tempdir().unwrap();
+        let output_path = dir.path().join("existing.png");
+        fs::write(&output_path, b"original-bytes").unwrap();
+
+        // When allow_existing is false, persist_temp_copy must refuse to overwrite and
+        // drop/delete the staged temp file.
+        let blocked_temp = dir.path().join("staged-blocked.png");
+        fs::write(&blocked_temp, b"new-cropped-bytes").unwrap();
+        let err = {
+            let mut guard = TempFileGuard::new(blocked_temp.clone());
+            persist_temp_copy(&mut guard, &output_path, false, "Failed to save cropped copy")
+                .unwrap_err()
+        };
+        assert_eq!(err, OUTPUT_EXISTS_ERROR);
+        assert_eq!(fs::read(&output_path).unwrap(), b"original-bytes");
+        assert!(!blocked_temp.exists(), "collision error must remove staged temp file");
+
+        // When allow_existing is false and destination does not exist, publish atomically.
+        let fresh_output = dir.path().join("fresh.png");
+        let fresh_temp = dir.path().join("staged-fresh.png");
+        fs::write(&fresh_temp, b"fresh-cropped-bytes").unwrap();
+        {
+            let mut guard = TempFileGuard::new(fresh_temp.clone());
+            persist_temp_copy(&mut guard, &fresh_output, false, "Failed to save cropped copy")
+                .unwrap();
+        }
+        assert_eq!(fs::read(&fresh_output).unwrap(), b"fresh-cropped-bytes");
+        assert!(!fresh_temp.exists());
+
+        // When allow_existing is true, persist_temp_copy replaces the destination atomically.
+        let replace_temp = dir.path().join("staged-replace.png");
+        fs::write(&replace_temp, b"new-scaled-bytes").unwrap();
+        {
+            let mut guard = TempFileGuard::new(replace_temp.clone());
+            persist_temp_copy(&mut guard, &output_path, true, "Failed to write scaled copy")
+                .unwrap();
+        }
+        assert_eq!(fs::read(&output_path).unwrap(), b"new-scaled-bytes");
+        assert!(!replace_temp.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

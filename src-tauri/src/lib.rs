@@ -77,10 +77,9 @@ async fn update_recent_folders_jump_list(
     {
         return Ok(Vec::new());
     }
-    let Some(recent_folders) = authority::history::jump_list_entries(&app, recent_folders)? else {
-        return Ok(Vec::new());
-    };
     tauri::async_runtime::spawn_blocking(move || {
+        let recent_folders =
+            authority::history::jump_list_entries(&app, recent_folders)?.unwrap_or_default();
         windows_jump_list::update_recent_folders_jump_list(recent_folders)
     })
     .await

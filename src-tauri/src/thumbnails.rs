@@ -3495,7 +3495,8 @@ mod tests {
     #[test]
     fn cache_epoch_survives_first_directory_creation_and_changes_on_clear() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("previews");
+        let canonical_dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = canonical_dir.join("previews");
         let first = CacheGeneration::capture(&root).unwrap();
         fs::create_dir_all(&root).unwrap();
         let created = CacheGeneration::capture(&root).unwrap();
